@@ -19,6 +19,9 @@ pub(super) fn egui_navigation_modifiers(modifiers: egui::Modifiers) -> crikey_pl
 pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
     context.data_mut(|data| data.insert_temp(egui::Id::new("crikey-navigation-activate"), false));
     if model.settings_open || model.page.is_some() || model.navigation.inline_arguments.is_some() {
+        // Composition belongs to the covered root/action editor, not the
+        // replacement surface (which may consume its terminal IME event).
+        context.data_mut(|data| data.remove::<bool>(egui::Id::new("crikey-action-ime")));
         return;
     }
     use crate::navigation::NavigationAction;

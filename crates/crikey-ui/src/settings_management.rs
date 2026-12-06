@@ -1074,6 +1074,106 @@ mod tests {
     }
 
     #[test]
+    fn save_receipt_cleans_only_the_submitted_draft_after_metadata_navigation() {
+        for replace_draft in [false, true] {
+            let context = egui::Context::default();
+            let key = "launcher.max-results";
+            let view = Some(ViewId(81));
+            let id = editor_id(view, key, false);
+            let field = Field {
+                key: key.into(),
+                label: "Maximum results".into(),
+                description: String::new(),
+                category: "Launcher".into(),
+                plugin: None,
+                value: "16".into(),
+                source: "user-global".into(),
+                restart: false,
+                secret: false,
+                toggle: None,
+                value_available: true,
+            };
+            let mut panel = Panel {
+                view,
+                config: 1,
+                schema: 1,
+                projection_config: 1,
+                projection_schema: 1,
+                authoritative: true,
+                fields: Arc::from([field.clone()]),
+                ..Default::default()
+            };
+            let _ = paint(&context, &panel, Vec::new(), 0.0);
+            let _ = paint(&context, &panel, vec![egui::Event::Text("7".into())], 1.0);
+            let submitted = context.data(|data| data.get_temp::<Draft>(id)).unwrap().text;
+            let (_, commands) = paint_commands(
+                &context,
+                &panel,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                2.0,
+            );
+            let request = commands
+                .iter()
+                .find_map(|command| match command {
+                    UiCommand::ManageSettings(Request::Edit {
+                        request_id, draft, ..
+                    }) => {
+                        assert_eq!(draft, &submitted);
+                        Some(*request_id)
+                    }
+                    _ => None,
+                })
+                .expect("Enter submits the real editor draft");
+            panel.loading = true;
+            if replace_draft {
+                context.memory_mut(|memory| memory.request_focus(id.with("text")));
+                let _ = paint(&context, &panel, vec![egui::Event::Text("8".into())], 3.0);
+            }
+            let before_receipt = context.data(|data| data.get_temp::<Draft>(id)).unwrap();
+            // Filtering/category navigation can hide the editor while Save is
+            // pending. The receipt must still be consumed when it returns.
+            panel.fields = Arc::from([]);
+            let _ = paint(&context, &panel, Vec::new(), 4.0);
+            panel.config = 2;
+            panel.projection_config = 2;
+            panel.loading = false;
+            panel.acknowledged = Some((key.into(), request));
+            let mut saved = field;
+            saved.value = submitted.clone();
+            panel.fields = Arc::from([saved]);
+            let _ = paint(&context, &panel, Vec::new(), 5.0);
+            let draft = context.data(|data| data.get_temp::<Draft>(id)).unwrap();
+            assert!(draft.pending.is_none());
+            if replace_draft {
+                assert_ne!(before_receipt.text, submitted);
+                assert_eq!(draft.text, before_receipt.text);
+                assert!(draft.changed);
+                assert_eq!(draft.config, 1, "new input still requires an explicit rebase");
+            } else {
+                assert_eq!(draft.text, submitted);
+                assert!(!draft.changed, "persisted input must not falsely conflict");
+                assert_eq!(draft.config, 2);
+            }
+            // A replacement view has a different editor identity and cannot
+            // consume the old receipt as authority for its own new input.
+            panel.view = Some(ViewId(82));
+            let _ = paint(&context, &panel, Vec::new(), 6.0);
+            let _ = paint(&context, &panel, vec![egui::Event::Text("9".into())], 7.0);
+            let replacement = editor_id(panel.view, key, false);
+            let draft = context.data(|data| data.get_temp::<Draft>(replacement)).unwrap();
+            assert!(draft.changed);
+            assert_ne!(draft.text, submitted);
+            assert!(draft.pending.is_none());
+        }
+    }
+
+    #[test]
     fn conflicted_nonsecret_draft_survives_filtering_without_reauthorizing_a_stale_schema() {
         let context = egui::Context::default();
         let key = "plugins.modern.sample.settings.endpoint";
