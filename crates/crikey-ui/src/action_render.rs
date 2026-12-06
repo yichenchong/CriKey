@@ -6,6 +6,9 @@ pub(super) const HEIGHT: f32 = 244.0;
 
 pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
     if model.settings_open || model.page.is_some() {
+        // Composition belongs to the covered root/action editor, not the
+        // replacement surface (which may consume its terminal IME event).
+        context.data_mut(|data| data.remove::<bool>(egui::Id::new("crikey-action-ime")));
         return;
     }
     let id = egui::Id::new("crikey-action-ime");
