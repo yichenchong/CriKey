@@ -167,7 +167,9 @@ text, not action indexes.
 Other command-management controls appear only as their backing services become
 available. Escape/Back first clears action search, then leaves a submenu, then
 closes Actions; the launcher query is unchanged. Settings editors, custom pages
-and IME composition retain their own keyboard input.
+and IME composition retain their own keyboard input. Opening Settings or a
+custom page retires the covered search editor's composition; returning does not
+leave fresh action shortcuts or Enter blocked by that old composition.
 Text edits, action navigation and Back are applied in their input order, even
 when delivered together. A retained input suffix follows an intentional host
 view/focus transition, but is retired on focus loss, dismissal or a stale source.
