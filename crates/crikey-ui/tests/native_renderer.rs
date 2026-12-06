@@ -5792,6 +5792,85 @@ fn ordered_action_composition_navigation_return_and_commit_never_execute() {
 }
 
 #[test]
+fn covered_action_composition_cannot_swallow_fresh_discovery_or_execution() {
+    for settings in [true, false] {
+        for terminal in [egui::ImeEvent::Disabled, egui::ImeEvent::Commit("完成".into())] {
+            let context = create_launcher_context();
+            let mut launcher = action_launcher();
+            launcher.apply(UiCommand::ShowActions);
+            let view = launcher.frame().unwrap();
+            let rows = view.rows.clone();
+            let _ = build_launcher_frame(&context, launcher_input(vec![]), &view);
+            let composing = build_launcher_frame(
+                &context,
+                launcher_input(vec![
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Preedit("完".into())),
+                ]),
+                &view,
+            );
+            for command in composing.commands {
+                launcher.apply(command);
+            }
+            if settings {
+                let opening = build_launcher_frame(
+                    &context,
+                    launcher_input(vec![key_press(egui::Key::Comma, egui::Modifiers::COMMAND)]),
+                    &launcher.frame().unwrap(),
+                );
+                for command in opening.commands {
+                    launcher.apply(command);
+                }
+                assert!(launcher.is_settings_open());
+            } else {
+                assert!(launcher.open_page(page_view(vec![]).page.unwrap()));
+            }
+            let covered = launcher.frame().unwrap();
+            let _ = build_launcher_frame(
+                &context,
+                launcher_input(vec![egui::Event::Ime(terminal)]),
+                &covered,
+            );
+            if settings {
+                launcher.close_settings();
+            } else {
+                launcher.close_page();
+            }
+            assert_eq!(launcher.take_query_refresh().as_deref(), Some("fixture"));
+            launcher.begin_generation(Generation::from_raw(2));
+            launcher.publish(Generation::from_raw(2), rows.to_vec(), false);
+            // Native ingress dispatches root discovery before forwarding later
+            // text to egui; paint the resulting action editor before typing.
+            let (discovered, effects) = drive_ordered_action_input(
+                &context,
+                &mut launcher,
+                vec![key_press(egui::Key::K, egui::Modifiers::COMMAND)],
+            );
+            assert!(discovered.action_panel.is_some());
+            assert!(effects.is_empty());
+            // The discovery driver already drained the model's dirty frame.
+            // Continue with its painted view, as native redraw does.
+            let submitted = build_launcher_frame(
+                &context,
+                launcher_input(vec![
+                    egui::Event::Text("Reveal".into()),
+                    key_press(egui::Key::Enter, egui::Modifiers::NONE),
+                ]),
+                &discovered,
+            );
+            let mut effects = Vec::new();
+            let mut generation = 2;
+            for command in submitted.commands {
+                apply_ordered_test_command(&mut launcher, command, &rows, &mut generation, &mut effects);
+            }
+            let restored = launcher.frame().unwrap_or(discovered);
+            assert_eq!(restored.query, "fixture");
+            assert_eq!(effects, vec![ordered_execution("reveal")]);
+        }
+    }
+}
+
+#[test]
 fn ordered_action_tail_cannot_cross_generation_focus_or_session_retirement() {
     for retirement in ["generation", "focus", "session", "target", "action"] {
         let context = create_launcher_context();
