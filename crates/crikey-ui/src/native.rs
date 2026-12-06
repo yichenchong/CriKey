@@ -532,17 +532,24 @@ fn prepare_action_input(
                 ) {
                     break;
                 }
-                boundary = Some((index, command));
+                let text_key = !modifiers.ctrl
+                    && !modifiers.command
+                    && !modifiers.mac_cmd
+                    && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
+                boundary = Some((index, command, text_key));
                 break;
             }
             _ => {}
         }
     }
-    let Some((index, command)) = boundary else {
+    let Some((index, command, text_key)) = boundary else {
         return (None, false, resumed);
     };
-    let events = input.events.split_off(index + 1);
-    input.events.pop();
+    // egui-winit emits a printable key's Text immediately after its Key.
+    // Both belong to the consumed shortcut, not to the receipt's editor tail.
+    let paired_text = text_key && matches!(input.events.get(index + 1), Some(egui::Event::Text(_)));
+    let events = input.events.split_off(index + 1 + usize::from(paired_text));
+    input.events.truncate(index);
     if !events.is_empty() {
         static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
         let token = NEXT_INPUT
@@ -4073,9 +4080,9 @@ fn navigation_button(
         .ctx()
         .data(|data| data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id()))
         .expect("launcher context owns compiled navigation");
-    let route = navigation_context(model, navigation_owner(ui.ctx(), Some(model)), false);
+    let hint = contextual_navigation_hint(ui.ctx(), model, action, &navigation);
     let mut button = egui::Button::new(label);
-    if let Some(hint) = navigation.hints(action, route).next() {
+    if let Some(hint) = hint {
         button = button.shortcut_text(hint);
     }
     ui.add(button)
@@ -4086,12 +4093,32 @@ fn draw_navigation_hint(ui: &mut egui::Ui, model: &ViewModel, action: crate::nav
         .ctx()
         .data(|data| data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id()))
         .expect("launcher context owns compiled navigation");
-    let route = navigation_context(model, navigation_owner(ui.ctx(), Some(model)), false);
-    let hint = navigation.hints(action, route).next();
+    let hint = contextual_navigation_hint(ui.ctx(), model, action, &navigation);
     if let Some(hint) = hint {
         ui.add(egui::Label::new(egui::RichText::new(hint).small()).truncate())
             .on_hover_text(hint);
     }
+}
+
+fn contextual_navigation_hint<'a>(
+    context: &egui::Context,
+    model: &ViewModel,
+    action: crate::navigation::NavigationAction,
+    navigation: &'a crate::navigation::CompiledNavigation,
+) -> Option<&'a str> {
+    // Page and Settings teardown is host-reserved, not remapped navigation.
+    // Their native dispatch and page adapter always use Escape.
+    if action == crate::navigation::NavigationAction::Cancel && (model.settings_open || model.page.is_some())
+    {
+        return (!egui_popup_open(context)
+            && model
+                .settings_focus
+                .as_deref()
+                .is_none_or(|focus| !focus.starts_with("record:")))
+        .then_some("Escape");
+    }
+    let route = navigation_context(model, navigation_owner(context, Some(model)), false);
+    navigation.hints(action, route).next()
 }
 
 fn navigation_chord(

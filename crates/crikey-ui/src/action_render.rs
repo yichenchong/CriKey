@@ -46,9 +46,15 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
         && context.data(|data| data.get_temp::<bool>(collection_id).unwrap_or(true));
     let mut composing = context.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     let mut submitted = false;
+    let mut consumed_text_key = false;
     context.input_mut(|input| {
         let altgr_text = input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if text.chars().any(|character| !character.is_control())));
         input.events.retain_mut(|event| {
+            let paired_text = consumed_text_key;
+            consumed_text_key = false;
+            if paired_text && matches!(event, egui::Event::Text(_)) {
+                return false;
+            }
             if collection_scope && !submitted && matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)) {
                 collection = false;
             }
@@ -87,6 +93,10 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                                 collection = true;
                             }
                             commands.push(command);
+                            consumed_text_key = !modifiers.ctrl
+                                && !modifiers.command
+                                && !modifiers.mac_cmd
+                                && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
                             return false;
                         }
                     }

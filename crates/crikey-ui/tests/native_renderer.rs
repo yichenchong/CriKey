@@ -5189,6 +5189,154 @@ fn ordered_remapped_navigation_preserves_text_then_navigation_then_activation() 
 }
 
 #[test]
+fn ordered_vim_navigation_consumes_paired_text_but_preserves_later_typing() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for paired_text in [false, true] {
+        let context = create_launcher_context();
+        crikey_ui::set_launcher_navigation(
+            &context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Vim, "{}").unwrap()),
+        );
+        let mut launcher = ordered_action_launcher();
+        let mut events = vec![
+            egui::Event::Text("Copy".into()),
+            key_press(egui::Key::J, egui::Modifiers::ALT),
+        ];
+        if paired_text {
+            events.push(egui::Event::Text("j".into()));
+        }
+        events.extend([
+            key_press(egui::Key::Space, egui::Modifiers::NONE),
+            egui::Event::Text(" ".into()),
+        ]);
+        let (view, effects) = drive_ordered_action_input(&context, &mut launcher, events);
+        assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy ");
+        assert_eq!(view.query, "fixture");
+        assert!(effects.is_empty());
+        let frame = build_launcher_frame(
+            &context,
+            launcher_input(vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)]),
+            &view,
+        );
+        let mut generation = 1;
+        let mut effects = Vec::new();
+        for command in frame.commands {
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
+        }
+        assert_eq!(effects, vec![ordered_execution("reveal")]);
+    }
+}
+
+#[test]
+fn ordered_printable_navigation_preserves_editor_owned_input_on_both_ingress_paths() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for cold_editor in [false, true] {
+        for tail in 0..4 {
+            let context = create_launcher_context();
+            crikey_ui::set_launcher_navigation(
+                &context,
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Vim, r#"{"next":["Alt+J","Ctrl+N"]}"#)
+                        .unwrap(),
+                ),
+            );
+            let mut launcher = ordered_action_launcher();
+            let mut events = vec![if tail == 3 {
+                key_press(egui::Key::N, egui::Modifiers::CTRL)
+            } else {
+                key_press(egui::Key::J, egui::Modifiers::ALT)
+            }];
+            match tail {
+                0 => events.extend([
+                    egui::Event::Text("j".into()),
+                    key_press(egui::Key::C, egui::Modifiers::NONE),
+                    egui::Event::Text("Copy".into()),
+                ]),
+                1 => events.push(egui::Event::Paste("Copy".into())),
+                2 => events.extend([
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Commit("Copy".into())),
+                ]),
+                _ => events.push(egui::Event::Text("Copy".into())),
+            }
+            let (view, effects) = if cold_editor {
+                // Without a previously focused Actions search, the splitter
+                // yields to action_render's ordinary egui keyboard admission.
+                let view = launcher.frame().unwrap();
+                let frame = build_launcher_frame(&context, launcher_input(events), &view);
+                let mut generation = 1;
+                let mut effects = Vec::new();
+                for command in frame.commands {
+                    apply_ordered_test_command(
+                        &mut launcher,
+                        command,
+                        &view.rows,
+                        &mut generation,
+                        &mut effects,
+                    );
+                }
+                (launcher.frame().unwrap(), effects)
+            } else {
+                drive_ordered_action_input(&context, &mut launcher, events)
+            };
+            assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy");
+            assert_eq!(view.query, "fixture");
+            assert!(effects.is_empty());
+            assert_eq!(view.input_receipt.is_some(), !cold_editor);
+            let (_, effects) = drive_ordered_frame_input(
+                &context,
+                &mut launcher,
+                view,
+                vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            assert_eq!(effects, vec![ordered_execution("copy")]);
+        }
+    }
+}
+
+#[test]
+fn reserved_surface_cancel_hint_matches_actual_escape_teardown() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for page in [false, true] {
+        let mut launcher = if page {
+            page_launcher(page_view(vec![]))
+        } else {
+            let mut launcher = action_launcher();
+            launcher.apply(UiCommand::OpenSettings);
+            launcher
+        };
+        let mut frames = Frames::new();
+        crikey_ui::set_launcher_navigation(
+            &frames.context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Default, r#"{"cancel":["F9"]}"#).unwrap()),
+        );
+        let view = launcher.frame().unwrap();
+        let initial = frames.settle(&view);
+        assert!(painted(&initial, "Escape"));
+        assert!(!painted(&initial, "F9"));
+        let (retained, _) = drive_ordered_frame_input(
+            &frames.context,
+            &mut launcher,
+            view,
+            vec![key_press(egui::Key::F9, egui::Modifiers::NONE)],
+        );
+        assert_eq!(retained.page.is_some(), page);
+        assert_eq!(retained.settings_open, !page);
+        let (closed, effects) = drive_ordered_frame_input(
+            &frames.context,
+            &mut launcher,
+            retained,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(closed.page.is_none());
+        assert!(!closed.settings_open);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, crikey_ui::UiEffect::Execute { .. })));
+    }
+}
+
+#[test]
 fn ordered_tail_retires_on_navigation_or_editor_owner_replacement() {
     use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
     for replace_navigation in [false, true] {
