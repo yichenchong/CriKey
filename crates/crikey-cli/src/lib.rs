@@ -4940,6 +4940,7 @@ mod tests {
         let mut model = LauncherViewModel::new();
         let mut web = web_page_runtime();
         let owner = PluginId("test.page".into());
+        let appearance = crikey_ui::appearance::ResolvedAppearance::default();
         model.activate();
         for index in 0..32 {
             let before = model.view();
@@ -4950,6 +4951,7 @@ mod tests {
                 &owner,
                 &format!("nested-{index}"),
                 (800, 600),
+                &appearance,
             )
             .unwrap();
             if model.view() == before {
@@ -5003,7 +5005,16 @@ mod tests {
         else {
             panic!("Back restores the preceding custom route");
         };
-        open_plugin_page(&mut search, &mut model, &mut web, &plugin, &page_id, (800, 600)).unwrap();
+        open_plugin_page(
+            &mut search,
+            &mut model,
+            &mut web,
+            &plugin,
+            &page_id,
+            (800, 600),
+            &appearance,
+        )
+        .unwrap();
         let closes = *runtime.closes.lock().unwrap();
         assert!(open_shortcut_settings(&mut search, &mut model, &mut web));
         assert!(search.page_owner().is_none());
