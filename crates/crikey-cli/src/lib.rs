@@ -1486,9 +1486,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                                         prepared_activation = true;
                                     }
                                 }
-                                web_page.close("shortcut opened settings");
-                                search.close_page();
-                                view_model.open_settings(None);
+                                if !open_shortcut_settings(&mut search, &mut view_model, &mut web_page) {
+                                    continue;
+                                }
                                 if let Err(message) = publish_learning(
                                     command_history::Learning::Host(reference, history_clock.advance()),
                                     &mut search,
@@ -2558,6 +2558,22 @@ fn open_typed_input(
         crikey_app::root_publication_identity(&binding.source),
         command,
     )
+}
+
+fn open_shortcut_settings(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+) -> bool {
+    // Admission can refuse at the navigation bound. Keep the current page's
+    // resources until the model has actually accepted its replacement.
+    if view_model.open_settings(None) {
+        web_page.close("shortcut opened settings");
+        search.close_page();
+    }
+    view_model
+        .view()
+        .is_some_and(|(_, kind)| kind == crikey_ui::ViewKind::Settings)
 }
 
 fn activate_launcher_session(
@@ -4296,6 +4312,7 @@ mod tests {
     struct PageRuntime {
         opens: std::sync::Mutex<u32>,
         closes: std::sync::Mutex<u32>,
+        inputs: std::sync::Mutex<Vec<crikey_core::PageInput>>,
     }
 
     impl crikey_app::PluginActionExecutor for PageRuntime {
@@ -4324,6 +4341,91 @@ mod tests {
         fn close_plugin_page(&self) {
             *self.closes.lock().expect("stub state") += 1;
         }
+
+        fn send_plugin_page_input(&self, input: crikey_core::PageInput) -> crikey_core::Result<()> {
+            self.inputs.lock().expect("stub state").push(input);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn settings_shortcut_at_navigation_limit_preserves_the_live_page_until_admitted() {
+        let runtime = Arc::new(PageRuntime::default());
+        let mut search = page_service(&runtime);
+        let mut model = LauncherViewModel::new();
+        let mut web = web_page_runtime();
+        let owner = PluginId("test.page".into());
+        model.activate();
+        for index in 0..32 {
+            let before = model.view();
+            open_plugin_page(
+                &mut search,
+                &mut model,
+                &mut web,
+                &owner,
+                &format!("nested-{index}"),
+                (800, 600),
+            )
+            .unwrap();
+            if model.view() == before {
+                break;
+            }
+        }
+        let frame = model.frame().expect("navigation refusal is visible");
+        assert!(frame.navigation.unavailable.is_some());
+        let view = model.view();
+        let page = search.page_owner().expect("the last admitted page is live");
+        let closes = *runtime.closes.lock().unwrap();
+        let registry = search.command_snapshot();
+        let reference = registry
+            .commands
+            .iter()
+            .find(|(_, command)| {
+                command.declaration.executable_target
+                    == crikey_core::ExecutableTarget::Host(crikey_core::HostCommand::OpenSettings)
+            })
+            .map(|(reference, _)| reference)
+            .unwrap();
+        assert!(matches!(
+            search.invoke_command(reference, None, registry.revision),
+            Ok(crikey_app::CommandSubmission::Host(
+                crikey_core::HostCommand::OpenSettings
+            ))
+        ));
+        assert!(!open_shortcut_settings(&mut search, &mut model, &mut web));
+        assert_eq!(model.view(), view);
+        assert_eq!(search.page_owner(), Some(page.clone()));
+        assert_eq!(model.page().unwrap().page_id, page.1);
+        assert_eq!(*runtime.closes.lock().unwrap(), closes);
+        let input = crikey_core::PageInput {
+            kind: crikey_core::PageInputKind::TextInput,
+            text: "still live".into(),
+            ..Default::default()
+        };
+        let Some(UiEffect::PageInput(delivered)) =
+            model.apply(crikey_ui::UiCommand::PageInput(input.clone()))
+        else {
+            panic!("the retained page still owns input");
+        };
+        search.send_page_input(delivered).unwrap();
+        assert_eq!(*runtime.inputs.lock().unwrap(), vec![input]);
+
+        assert_eq!(model.apply(crikey_ui::UiCommand::Back), Some(UiEffect::ClosePage));
+        web.close("Back");
+        search.close_page();
+        let crikey_ui::NavigationRoute::CustomPage { plugin, page_id, .. } =
+            model.take_page_reopen().unwrap()
+        else {
+            panic!("Back restores the preceding custom route");
+        };
+        open_plugin_page(&mut search, &mut model, &mut web, &plugin, &page_id, (800, 600)).unwrap();
+        let closes = *runtime.closes.lock().unwrap();
+        assert!(open_shortcut_settings(&mut search, &mut model, &mut web));
+        assert!(search.page_owner().is_none());
+        assert!(model.page().is_none());
+        assert_eq!(*runtime.closes.lock().unwrap(), closes + 1);
+        assert!(open_shortcut_settings(&mut search, &mut model, &mut web));
+        assert_eq!(*runtime.closes.lock().unwrap(), closes + 1);
     }
 
     #[test]
