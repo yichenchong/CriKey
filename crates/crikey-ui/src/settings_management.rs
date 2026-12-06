@@ -1090,7 +1090,8 @@ mod tests {
                 source: "user-global".into(),
                 restart: false,
                 secret: false,
-                toggle: None,
+                control: crate::SettingControl::Text,
+                max_bytes: 4096,
                 value_available: true,
             };
             let mut panel = Panel {
