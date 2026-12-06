@@ -258,6 +258,33 @@ fn retire_projection(context: &egui::Context, panel: &Panel, open: bool) {
             )))
         });
     }
+    // Receipts belong to retained drafts, not only to currently drawn fields.
+    // Consume them before filtering can hide a saved editor until another save
+    // replaces the panel's acknowledgement.
+    if same_view {
+        if let Some((key, acknowledged)) = &panel.acknowledged {
+            for editor in &editors.entries {
+                if editor_id(panel.view, key, editor.secret) != editor.id {
+                    continue;
+                }
+                if let Some(mut draft) = context.data_mut(|data| data.remove_temp::<Draft>(editor.id)) {
+                    if let Some((pending, revision)) = draft.pending {
+                        if pending == *acknowledged {
+                            retire_text_state(context, editor.id);
+                            if revision == draft.revision {
+                                draft.changed = false;
+                                if editor.secret {
+                                    draft.text.clear();
+                                }
+                            }
+                            draft.pending = None;
+                        }
+                    }
+                    context.data_mut(|data| data.insert_temp(editor.id, draft));
+                }
+            }
+        }
+    }
     editors.entries.retain(|editor| {
         let visible = same_view
             && panel.fields.iter().any(|field| {
@@ -689,13 +716,6 @@ pub(crate) fn draw(
                     draft.revision = draft.revision.checked_add(1).expect("setting draft revision exhausted");
                 } else {
                     draft.capacity_blocked = true;
-                }
-            }
-            if let (Some((key, acknowledged)), Some((pending, revision))) = (&panel.acknowledged, draft.pending) {
-                if key == &field.key && *acknowledged == pending {
-                    retire_text_state(ui.ctx(), id);
-                    if revision == draft.revision { draft.changed = false; if field.secret { draft.text.clear(); } }
-                    draft.pending = None;
                 }
             }
             if !draft.changed && (draft.config != panel.config || draft.schema != panel.schema || draft.schema_refusal != panel.schema_refusal) {
@@ -1145,6 +1165,10 @@ mod tests {
             panel.projection_config = 2;
             panel.loading = false;
             panel.acknowledged = Some((key.into(), request));
+            // The acknowledgement arrives while this field is still filtered
+            // out, then another setting's receipt replaces it before return.
+            let _ = paint(&context, &panel, Vec::new(), 4.5);
+            panel.acknowledged = Some(("launcher.other-setting".into(), request + 1));
             let mut saved = field;
             saved.value = submitted.clone();
             panel.fields = Arc::from([saved]);
@@ -1527,19 +1551,18 @@ mod tests {
         assert!(context.data(|data| data.get_temp::<Draft>(ordinary_id)).is_none());
     }
 
-    fn deliver_acknowledgement(context: &egui::Context, draft: Draft) -> Draft {
+    fn deliver_acknowledgement(context: &egui::Context, replace_draft: bool) -> Draft {
         let view = Some(ViewId(1));
         let key = "plugins.native.sample.settings.password";
         let id = editor_id(view, key, true);
-        context.data_mut(|data| data.insert_temp(id, draft));
-        let panel = Panel {
+        let submitted = "submitted-private-draft";
+        let mut panel = Panel {
             view,
-            config: 2,
+            config: 1,
             schema: 1,
-            projection_config: 2,
+            projection_config: 1,
             projection_schema: 1,
             authoritative: true,
-            acknowledged: Some((key.into(), 7)),
             fields: Arc::from([Field {
                 key: key.into(),
                 label: "Password".into(),
@@ -1556,9 +1579,51 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let _ = context.run(Default::default(), |context| {
-            egui::CentralPanel::default().show(context, |ui| draw(ui, &panel, &[], None, &mut Vec::new()));
-        });
+        let _ = paint(context, &panel, Vec::new(), 0.0);
+        let output = paint(context, &panel, vec![egui::Event::Text(submitted.into())], 1.0);
+        assert!(!format!("{:?}", output.shapes).contains(submitted));
+        let key_press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, commands) = paint_commands(context, &panel, vec![key_press(egui::Key::Enter)], 2.0);
+        let request_id = commands
+            .iter()
+            .find_map(|command| match command {
+                UiCommand::ManageSettings(Request::Edit {
+                    request_id, draft, ..
+                }) => {
+                    assert_eq!(draft, submitted);
+                    Some(*request_id)
+                }
+                _ => None,
+            })
+            .expect("the painted private draft submits through Enter");
+        panel.loading = true;
+        if replace_draft {
+            let _ = paint(context, &panel, Vec::new(), 2.5);
+            let private_focus = context
+                .data(|data| data.get_temp::<egui::Id>(id.with("private-focus")))
+                .expect("painted private editor");
+            context.memory_mut(|memory| memory.request_focus(private_focus));
+            let mut events = submitted
+                .chars()
+                .map(|_| key_press(egui::Key::Backspace))
+                .collect::<Vec<_>>();
+            events.push(egui::Event::Text("newer-private-draft".into()));
+            let output = paint(context, &panel, events, 3.0);
+            assert!(!format!("{:?}", output.shapes).contains("newer-private-draft"));
+        }
+        panel.loading = false;
+        panel.config = 2;
+        panel.projection_config = 2;
+        panel.acknowledged = Some((key.into(), request_id));
+        let output = paint(context, &panel, Vec::new(), 4.0);
+        assert!(!format!("{:?}", output.shapes).contains(submitted));
+        assert!(!format!("{:?}", output.shapes).contains("newer-private-draft"));
         context
             .data_mut(|data| data.remove_temp::<Draft>(id))
             .expect("editor is retained")
@@ -1566,21 +1631,7 @@ mod tests {
 
     #[test]
     fn earlier_save_does_not_discard_a_newer_private_draft() {
-        let draft = deliver_acknowledgement(
-            &egui::Context::default(),
-            Draft {
-                text: "newer-private-draft".into(),
-                config: 1,
-                schema: 1,
-                schema_refusal: 0,
-                changed: true,
-                rejected: false,
-                capacity_blocked: false,
-                revision: 2,
-                pending: Some((7, 1)),
-                focused: false,
-            },
-        );
+        let draft = deliver_acknowledgement(&egui::Context::default(), true);
         assert_eq!(draft.text, "newer-private-draft");
         assert!(draft.changed);
         assert!(draft.pending.is_none());
@@ -1589,21 +1640,7 @@ mod tests {
 
     #[test]
     fn matching_secret_save_retires_only_the_acknowledged_private_draft() {
-        let draft = deliver_acknowledgement(
-            &egui::Context::default(),
-            Draft {
-                text: "submitted-private-draft".into(),
-                config: 1,
-                schema: 1,
-                schema_refusal: 0,
-                changed: true,
-                rejected: false,
-                capacity_blocked: false,
-                revision: 1,
-                pending: Some((7, 1)),
-                focused: false,
-            },
-        );
+        let draft = deliver_acknowledgement(&egui::Context::default(), false);
         assert!(draft.text.is_empty());
         assert!(!draft.changed);
         assert!(draft.pending.is_none());
