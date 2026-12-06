@@ -316,6 +316,7 @@ pub(crate) struct Management {
     jobs: std::collections::BTreeMap<u64, crikey_ui::settings_management::Job>,
     edit: Option<(String, u64)>,
     query: String,
+    pending_search: Option<super::command_preferences::SettingsOperation>,
     plugin: Option<crikey_core::PluginId>,
     refresh_pending: bool,
     focus: Option<(crikey_ui::ViewId, Option<String>)>,
@@ -328,6 +329,7 @@ impl Management {
             ids: Default::default(),
             jobs: Default::default(),
             edit: None,
+            pending_search: None,
             query: String::new(),
             plugin: None,
             refresh_pending: false,
@@ -342,15 +344,27 @@ impl Management {
         worker: &super::command_preferences::PreferenceWorker,
         expected: Option<(u64, u64)>,
     ) {
+        // Metadata is replace-latest, but a persistence receipt is not. Keep
+        // the accepted edit's correlation until its terminal response arrives.
+        if self.panel.view != Some(view) {
+            self.edit = None;
+            self.pending_search = None;
+        }
         match &operation {
             super::command_preferences::SettingsOperation::Search { text } => {
                 self.query.clone_from(text);
                 self.plugin = None;
-                self.edit = None;
+                if self.edit.is_some() {
+                    self.pending_search = Some(operation);
+                    return;
+                }
             }
             super::command_preferences::SettingsOperation::BrowsePlugin { plugin } => {
                 self.plugin = Some(plugin.clone());
-                self.edit = None;
+                if self.edit.is_some() {
+                    self.pending_search = Some(operation);
+                    return;
+                }
             }
             super::command_preferences::SettingsOperation::Edit { .. } => (),
         }
@@ -368,6 +382,7 @@ impl Management {
             })
             .is_err()
         {
+            self.edit = None;
             self.panel.loading = false;
             self.panel.notice = "Configuration authority is busy or unavailable; no edit was accepted".into();
         }
@@ -403,7 +418,7 @@ impl Management {
             worker,
             None,
         );
-        self.panel.query_reset = self.panel.request;
+        self.panel.query_reset = crikey_ui::next_setting_edit_id();
     }
     pub fn route_focus(
         &mut self,
@@ -441,7 +456,7 @@ impl Management {
             worker,
             None,
         );
-        self.panel.query_reset = self.panel.request;
+        self.panel.query_reset = crikey_ui::next_setting_edit_id();
         true
     }
     fn current_package_target(&self, request: &crikey_ui::settings_management::Request) -> bool {
@@ -497,6 +512,10 @@ impl Management {
             self.panel.notice = "Package inventory changed; refresh and select the operation again".into();
             return;
         }
+        if self.panel.view != Some(view) {
+            self.edit = None;
+            self.pending_search = None;
+        }
         let operation = match request {
             R::Category(category) => {
                 self.select_category(view, category, worker);
@@ -527,6 +546,11 @@ impl Management {
                 config,
                 schema,
             } => {
+                if self.edit.is_some() {
+                    self.panel.edit_notice = "An edit is still awaiting its saved-state receipt".into();
+                    return;
+                }
+                self.panel.view = Some(view);
                 self.edit = Some((key.clone(), request_id));
                 self.search(
                     view,
@@ -612,6 +636,16 @@ impl Management {
         packages: Option<&crikey_app::package_jobs::PackageJobs>,
     ) {
         use super::command_preferences::{SettingsFailure, SettingsPayload};
+        if self.panel.view.is_some()
+            && current != self.panel.view.map(|view| (view, crikey_ui::ViewKind::Settings))
+        {
+            // Persistence remains worker-owned, but a closed view no longer
+            // owns a draft or any metadata deferred on that draft's receipt.
+            self.edit = None;
+            self.pending_search = None;
+            self.panel.loading = false;
+            self.refresh_pending = false;
+        }
         while let Some(response) = worker.take_settings() {
             if current != Some((response.view, crikey_ui::ViewKind::Settings))
                 || self.panel.view != Some(response.view)
@@ -705,6 +739,7 @@ impl Management {
                     self.refresh_pending = true;
                 }
                 Err(failure) => {
+                    self.edit = None;
                     if failure == SettingsFailure::StaleSchema {
                         // The typed refusal itself revokes private editor state,
                         // even when a failed reload retains the last schema revision.
@@ -726,6 +761,14 @@ impl Management {
                         SettingsFailure::Invalid => "Edit rejected by the setting declaration; draft retained",
                         SettingsFailure::PersistedReload => "Setting was saved, but effective reload failed. Do not assume the old value remains on disk",
                     }.into();
+                }
+            }
+        }
+        if !self.panel.loading {
+            if let Some(operation) = self.pending_search.take() {
+                self.refresh_pending = false;
+                if let Some((view, crikey_ui::ViewKind::Settings)) = current {
+                    self.search(view, operation, worker, None);
                 }
             }
         }
@@ -1585,6 +1628,153 @@ mod tests {
             .expect("authority shutdown ticket")
             .join()
             .expect("authority shutdown");
+    }
+
+    #[test]
+    fn accepted_setting_edit_receipt_survives_metadata_navigation_and_view_replacement() {
+        use crate::command_preferences::PreferenceWorker;
+        use crikey_app::package_jobs::PackageJobs;
+        use crikey_app::CommandPreferencesStore;
+        use crikey_ui::settings_management::{Category, Request};
+        use std::time::{Duration, Instant};
+
+        fn receive(
+            management: &mut Management,
+            worker: &PreferenceWorker,
+            view: crikey_ui::ViewId,
+            wakes: &mpsc::Receiver<()>,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                while worker.take().is_some() {}
+                management.drain(Some((view, crikey_ui::ViewKind::Settings)), worker, None);
+                if !management.panel.loading {
+                    return;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("accepted settings request must complete");
+            }
+        }
+
+        let directory = ConfigDir::new("edit-receipt-navigation");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, variable| {
+            environment.set(variable, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment)
+            .expect("isolated settings directories");
+        let (wake, wakes) = mpsc::channel();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(directory.store()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .expect("real configuration worker");
+        let mut jobs = PackageJobs::new(
+            directories,
+            Vec::new(),
+            None,
+            worker.package_configuration(),
+            Arc::new(|| {}),
+        )
+        .expect("real package service");
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.request(Request::Search(String::new()), view, &worker, &jobs);
+        receive(&mut management, &worker, view, &wakes);
+
+        let edit = |management: &Management, request_id, draft: &str| Request::Edit {
+            request_id,
+            key: KEY_MAX_RESULTS.into(),
+            plugin: None,
+            draft: draft.into(),
+            config: management.panel.config,
+            schema: management.panel.schema,
+        };
+        for (request_id, value, navigation) in [
+            (801, "17", Request::Search("max-results".into())),
+            (802, "18", Request::Category(Category::Launcher)),
+        ] {
+            management.request(edit(&management, request_id, value), view, &worker, &jobs);
+            let accepted = management.panel.request;
+            management.request(navigation, view, &worker, &jobs);
+            management.request(Request::Search("appearance".into()), view, &worker, &jobs);
+            management.request(Request::Search("max-results".into()), view, &worker, &jobs);
+            assert_eq!(
+                management.panel.request, accepted,
+                "metadata cannot retire an accepted save"
+            );
+            receive(&mut management, &worker, view, &wakes);
+            assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some(value));
+            assert_eq!(
+                management.panel.acknowledged,
+                Some((KEY_MAX_RESULTS.into(), request_id))
+            );
+            assert!(management.panel.edit_notice.starts_with("Saved."));
+            assert!(management
+                .panel
+                .fields
+                .iter()
+                .any(|field| { field.key == KEY_MAX_RESULTS && field.value == value }));
+            assert_eq!(management.panel.projection_config, management.panel.config);
+        }
+
+        management.request(edit(&management, 803, "invalid"), view, &worker, &jobs);
+        management.request(Request::Search("max-results".into()), view, &worker, &jobs);
+        receive(&mut management, &worker, view, &wakes);
+        assert!(management.panel.edit_notice.starts_with("Edit rejected"));
+        assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some("18"));
+        assert_eq!(management.panel.acknowledged, Some((KEY_MAX_RESULTS.into(), 802)));
+
+        management.request(edit(&management, 804, "19"), view, &worker, &jobs);
+        management.request(Request::Search("appearance".into()), view, &worker, &jobs);
+        model.close_settings();
+        management.drain(None, &worker, None);
+        assert!(!management.panel.loading);
+        assert!(management.edit.is_none());
+        assert!(management.pending_search.is_none());
+        model.open_settings(None);
+        let replacement = model.view().unwrap().0;
+        assert_ne!(view, replacement);
+        management.request(Request::Search("max-results".into()), replacement, &worker, &jobs);
+        receive(&mut management, &worker, replacement, &wakes);
+        assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some("19"));
+        assert_eq!(management.panel.view, Some(replacement));
+        assert_eq!(
+            management.panel.acknowledged,
+            Some((KEY_MAX_RESULTS.into(), 802)),
+            "a retired view's receipt cannot acknowledge replacement input"
+        );
+        assert!(management
+            .panel
+            .fields
+            .iter()
+            .any(|field| { field.key == KEY_MAX_RESULTS && field.value == "19" }));
+        jobs.shutdown().expect("package service shutdown");
+        worker
+            .take_shutdown()
+            .unwrap()
+            .join()
+            .expect("configuration worker shutdown");
     }
 
     /// A private configuration directory, removed on drop, so a test writes a
