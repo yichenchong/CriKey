@@ -51,12 +51,15 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
     let mut submitted = false;
     let mut consumed_text_key = false;
     context.input_mut(|input| {
-        let altgr_text = input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if text.chars().any(|character| !character.is_control())));
-        input.events.retain_mut(|event| {
+        let mut retained = 0;
+        for index in 0..input.events.len() {
+            let altgr_text = matches!(input.events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control()));
+            let event = &mut input.events[index];
+            let keep = 'keep: {
             let paired_text = consumed_text_key;
             consumed_text_key = false;
             if paired_text && matches!(event, egui::Event::Text(_)) {
-                return false;
+                break 'keep false;
             }
             if collection_scope && !submitted && matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_)) {
                 collection = false;
@@ -67,7 +70,7 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                 egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => composing = false,
                 egui::Event::Key { key, modifiers, pressed: true, .. } if !submitted => {
                     let platform_modifiers = egui_navigation_modifiers(*modifiers);
-                    if platform_modifiers.ctrl && platform_modifiers.alt && altgr_text { return true; }
+                    if platform_modifiers.ctrl && platform_modifiers.alt && altgr_text { break 'keep true; }
                     let key_name = match *key {
                         egui::Key::ArrowUp => "Up",
                         egui::Key::ArrowDown => "Down",
@@ -82,7 +85,7 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                     let route = navigation_context(model, owner, false);
                     let action = chord.and_then(|chord| navigation.resolve(chord, route));
                     if composing && (action.is_some() || *key == egui::Key::Enter) {
-                        return false;
+                        break 'keep false;
                     }
                     if let Some(action) = action {
                         if action == NavigationAction::Activate {
@@ -100,14 +103,20 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                                 && !modifiers.command
                                 && !modifiers.mac_cmd
                                 && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
-                            return false;
+                            break 'keep false;
                         }
                     }
                 }
                 _ => {}
             }
             true
-        });
+            };
+            if keep {
+                input.events.swap(retained, index);
+                retained += 1;
+            }
+        }
+        input.events.truncate(retained);
     });
     context.data_mut(|data| {
         data.insert_temp(id, composing);

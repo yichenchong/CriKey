@@ -5295,6 +5295,74 @@ fn ordered_printable_navigation_preserves_editor_owned_input_on_both_ingress_pat
 }
 
 #[test]
+fn ordered_control_alt_navigation_does_not_borrow_later_keys_text() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for cold_editor in [false, true] {
+        for adjacent_text in [false, true] {
+            let context = create_launcher_context();
+            crikey_ui::set_launcher_navigation(
+                &context,
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Default, r#"{"next":["Ctrl+Alt+N"]}"#)
+                        .unwrap(),
+                ),
+            );
+            let mut launcher = ordered_action_launcher();
+            launcher.apply(UiCommand::SetActionQuery(
+                if adjacent_text { "Cop" } else { "Copy" }.into(),
+            ));
+            let mut events = vec![key_press(
+                egui::Key::N,
+                egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..egui::Modifiers::NONE
+                },
+            )];
+            if adjacent_text {
+                // This key's own text identifies AltGr; the later Space is
+                // still a separate ordinary key on both admission paths.
+                events.push(egui::Event::Text("y".into()));
+            }
+            events.extend([
+                key_press(egui::Key::Space, egui::Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ]);
+            let (view, effects) = if cold_editor {
+                let view = launcher.frame().unwrap();
+                let frame = build_launcher_frame(&context, launcher_input(events), &view);
+                let mut generation = 1;
+                let mut effects = Vec::new();
+                for command in frame.commands {
+                    apply_ordered_test_command(
+                        &mut launcher,
+                        command,
+                        &view.rows,
+                        &mut generation,
+                        &mut effects,
+                    );
+                }
+                (launcher.frame().unwrap(), effects)
+            } else {
+                drive_ordered_action_input(&context, &mut launcher, events)
+            };
+            assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy ");
+            assert!(effects.is_empty());
+            let (_, effects) = drive_ordered_frame_input(
+                &context,
+                &mut launcher,
+                view,
+                vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            assert_eq!(
+                effects,
+                vec![ordered_execution(if adjacent_text { "copy" } else { "reveal" })],
+            );
+        }
+    }
+}
+
+#[test]
 fn reserved_surface_cancel_hint_matches_actual_escape_teardown() {
     use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
     for page in [false, true] {

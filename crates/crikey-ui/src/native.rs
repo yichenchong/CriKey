@@ -488,9 +488,6 @@ fn prepare_action_input(
         data.get_temp::<bool>(egui::Id::new("crikey-action-ime"))
             .unwrap_or(false)
     });
-    let altgr_text = input.events.iter().any(|event| {
-        matches!(event, egui::Event::Text(text) if text.chars().any(|character| !character.is_control()))
-    });
     let mut owner = navigation_owner(context, Some(model));
     let collection_query = is_standard_collection(model)
         && model.action_panel.is_none()
@@ -515,6 +512,9 @@ fn prepare_action_input(
                 pressed: true,
                 ..
             } if !composing => {
+                // AltGr belongs to this key's text, not unrelated typing later
+                // in the same coalesced native batch.
+                let altgr_text = matches!(input.events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control()));
                 if modifiers.ctrl && modifiers.alt && altgr_text {
                     continue;
                 }
