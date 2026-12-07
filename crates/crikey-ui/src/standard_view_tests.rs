@@ -611,22 +611,61 @@ fn removed_selection_never_executes_the_replacement_first_item() {
 
 #[test]
 fn grid_sections_start_new_spatial_rows_and_are_not_targets() {
-    let headers = vec![SectionHeader {
-        row: 2,
-        owner: owner(),
-        id: crikey_core::result_presentation::SectionId("next".into()),
-        label: "Next".into(),
-    }];
-    assert_eq!(grid_neighbor(1, 7, 3, &headers, 2), 3);
-    assert_eq!(grid_neighbor(3, 7, 3, &headers, -2), 1);
-    assert_eq!(grid_neighbor(2, 7, 3, &headers, -1), 2);
-    assert_eq!(grid_neighbor(4, 7, 3, &headers, 1), 4);
-    let ragged = vec![SectionHeader {
-        row: 5,
-        ..headers[0].clone()
-    }];
-    assert_eq!(grid_neighbor(2, 8, 3, &ragged, 2), 4);
-    assert_eq!(grid_neighbor(4, 8, 3, &ragged, 2), 6);
+    assert_eq!(grid_neighbor(1, 7, 3, [2].into_iter(), 2), 3);
+    assert_eq!(grid_neighbor(3, 7, 3, [2].into_iter(), -2), 1);
+    assert_eq!(grid_neighbor(2, 7, 3, [2].into_iter(), -1), 2);
+    assert_eq!(grid_neighbor(4, 7, 3, [2].into_iter(), 1), 4);
+    assert_eq!(grid_neighbor(2, 8, 3, [5].into_iter(), 2), 4);
+    assert_eq!(grid_neighbor(4, 8, 3, [5].into_iter(), 2), 6);
+}
+
+#[test]
+fn unsectioned_grid_items_start_a_new_painted_and_keyboard_row() {
+    use crikey_core::result_presentation::{Section, SectionId};
+
+    let mut descriptor = (*descriptor(5)).clone();
+    let StandardView::Grid(grid) = &mut descriptor.view else {
+        unreachable!()
+    };
+    let section = SectionId("named".into());
+    grid.collection.sections.push(Section {
+        id: section.clone(),
+        label: "Named".into(),
+    });
+    for item in &mut Arc::make_mut(&mut grid.collection.items)[..2] {
+        item.section = Some(section.clone());
+    }
+    grid.collection.initial_selection = Some(target(1));
+    let descriptor = Arc::new(descriptor);
+    let mut model = LauncherViewModel::new();
+    model.activate();
+    let mut context = open(&mut model, "mixed-sections", descriptor.clone());
+    let admission = RouteAdmission::worker(
+        RouteIdentity {
+            owner: owner(),
+            route: context.route.clone(),
+            incarnation: NonZeroU64::new(7).unwrap(),
+        },
+        context.surface(),
+    )
+    .unwrap();
+    descriptor.validate(&admission).unwrap();
+
+    let renderer = create_launcher_context();
+    let painted = paint_route(&renderer, &model.frame().unwrap(), 0.0, vec![]);
+    let first = visible_label(&painted.output, "Item 0").unwrap();
+    let unsectioned = visible_label(&painted.output, "Item 2").unwrap();
+    assert!(unsectioned.top() > first.bottom());
+    assert!((unsectioned.center().x - first.center().x).abs() < 1.0);
+
+    model.apply(UiCommand::StandardHorizontal(true));
+    assert_eq!(model.standard_host_state().selected, Some(target(1)));
+    model.apply(UiCommand::SelectNext);
+    assert_eq!(model.standard_host_state().selected, Some(target(3)));
+    context.revision = NonZeroU64::new(12).unwrap();
+    assert!(model.publish_standard_view(owner(), 7, ViewReply { context, descriptor }));
+    model.apply(UiCommand::SelectPrevious);
+    assert_eq!(model.standard_host_state().selected, Some(target(1)));
 }
 
 #[test]

@@ -213,18 +213,20 @@ pub(super) fn draw(
             // Follow selection/layout changes, not repaints: wheel and scrollbar
             // gestures must be free to leave the selected entry off screen.
             let (selection_changed, new_panel) = ui.ctx().data_mut(|data| {
-                let previous = data.get_temp_mut_or_default::<(u64, u64, Option<ActionIdentity>)>(
+                let previous = data.get_temp_mut_or_default::<(u64, u64, u64, Option<ActionIdentity>)>(
                     egui::Id::new("crikey-action-scroll-selection"),
                 );
                 // Opening establishes a baseline, not a navigation intent.
                 // Management controls may intentionally precede the selection.
                 let same_panel = previous.0 == panel.focus_token();
-                let changed =
-                    previous.1 != panel.layout_revision() || previous.2.as_ref() != panel.selected();
+                let changed = previous.1 != panel.layout_revision()
+                    || previous.2 != panel.navigation_revision()
+                    || previous.3.as_ref() != panel.selected();
                 if !same_panel || changed {
                     *previous = (
                         panel.focus_token(),
                         panel.layout_revision(),
+                        panel.navigation_revision(),
                         panel.selected().cloned(),
                     );
                 }

@@ -270,8 +270,10 @@ fn retire_projection(context: &egui::Context, panel: &Panel, open: bool) {
                 if let Some(mut draft) = context.data_mut(|data| data.remove_temp::<Draft>(editor.id)) {
                     if let Some((pending, revision)) = draft.pending {
                         if pending == *acknowledged {
-                            retire_text_state(context, editor.id);
+                            // Newer input owns the live editor and its focus;
+                            // an older Save must not interrupt that typing.
                             if revision == draft.revision {
+                                retire_text_state(context, editor.id);
                                 draft.changed = false;
                                 if editor.secret {
                                     draft.text.clear();
@@ -411,18 +413,16 @@ fn draw_input(
     }
     // As in the structured editor, plaintext never enters TextEdit/undo state.
     ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id.with("text")));
-    let response = ui
-        .push_id(id.with("private"), |ui| {
-            ui.add(
-                egui::Button::new(if text.is_empty() {
-                    "Enter secret"
-                } else {
-                    "••••••••"
-                })
-                .sense(egui::Sense::click()),
-            )
-        })
-        .inner;
+    // The mask is button-backed, but its keyboard owner must not be an
+    // automatic widget ID: loading/notices can insert widgets before it.
+    let label = if text.is_empty() {
+        "Enter secret"
+    } else {
+        "••••••••"
+    };
+    let mask = ui.add(egui::Button::new(label).sense(egui::Sense::hover()));
+    let response = ui.interact(mask.rect, id.with("private-input"), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
     ui.data_mut(|data| data.insert_temp(id.with("private-focus"), response.id));
     if response.clicked() {
         response.request_focus();
@@ -430,6 +430,11 @@ fn draw_input(
     let mut changed = false;
     let mut rejected = false;
     if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().widgets.inactive.rounding,
+            ui.visuals().selection.stroke,
+        );
         ui.ctx().output_mut(|output| {
             output.ime = Some(egui::output::IMEOutput {
                 rect: response.rect,
@@ -1549,6 +1554,149 @@ mod tests {
         clear_editors(&context);
         assert!(egui::text_edit::TextEditState::load(&context, ordinary_id.with("text")).is_none());
         assert!(context.data(|data| data.get_temp::<Draft>(ordinary_id)).is_none());
+    }
+
+    #[test]
+    fn save_receipt_preserves_typing_in_a_newer_focused_draft() {
+        fn click_label(output: &egui::FullOutput, label: &str) -> Vec<egui::Event> {
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + egui::vec2(2.0, 2.0))
+                    }
+                    _ => None,
+                })
+                .expect("rendered control");
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        for secret in [false, true] {
+            let context = egui::Context::default();
+            let key = "plugins.native.sample.settings.value";
+            let mut panel = Panel {
+                view: Some(ViewId(92)),
+                config: 1,
+                schema: 1,
+                projection_config: 1,
+                projection_schema: 1,
+                authoritative: true,
+                fields: Arc::from([Field {
+                    key: key.into(),
+                    label: "Value".into(),
+                    description: String::new(),
+                    category: "Plugins".into(),
+                    plugin: Some(PluginId("native.sample".into())),
+                    value: String::new(),
+                    source: "user-plugin".into(),
+                    restart: false,
+                    secret,
+                    toggle: None,
+                    value_available: true,
+                }]),
+                ..Default::default()
+            };
+            let _ = paint(&context, &panel, Vec::new(), 0.0);
+            let _ = paint(&context, &panel, vec![egui::Event::Text("submitted".into())], 1.0);
+            let (_, commands) = paint_commands(
+                &context,
+                &panel,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                2.0,
+            );
+            let request_id = commands
+                .iter()
+                .find_map(|command| match command {
+                    UiCommand::ManageSettings(Request::Edit {
+                        request_id, draft, ..
+                    }) => {
+                        assert_eq!(draft, "submitted");
+                        Some(*request_id)
+                    }
+                    _ => None,
+                })
+                .expect("initial Save");
+            panel.loading = true;
+            // Loading adds rows above the field. Hit-test the current paint,
+            // not the editor's pre-submission screen coordinates.
+            let output = paint(&context, &panel, Vec::new(), 2.5);
+            let label = if secret {
+                "••••••••"
+            } else {
+                "submitted"
+            };
+            let _ = paint(&context, &panel, click_label(&output, label), 3.0);
+            // End preserves append semantics for the ordinary editor; private
+            // input already appends and does not retain TextEdit/undo state.
+            let _ = paint(
+                &context,
+                &panel,
+                vec![
+                    egui::Event::Key {
+                        key: egui::Key::End,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Text("-newer".into()),
+                ],
+                4.0,
+            );
+            panel.loading = false;
+            panel.config = 2;
+            panel.projection_config = 2;
+            panel.acknowledged = Some((key.into(), request_id));
+            let _ = paint(&context, &panel, Vec::new(), 5.0);
+            // No refocus after the receipt: this input still belongs to the
+            // newer editor, not to the submission whose receipt just arrived.
+            let output = paint(
+                &context,
+                &panel,
+                vec![egui::Event::Text("-continued".into())],
+                6.0,
+            );
+            if secret {
+                let shapes = format!("{:?}", output.shapes);
+                assert!(!shapes.contains("submitted"));
+                assert!(!shapes.contains("-newer"));
+                assert!(!shapes.contains("-continued"));
+            }
+            let _ = paint(&context, &panel, click_label(&output, "Rebase draft"), 7.0);
+            // Rebase removes the conflict warning and moves the controls on
+            // the next paint; click Save at its settled rendered position.
+            let output = paint(&context, &panel, Vec::new(), 7.5);
+            let (_, commands) = paint_commands(&context, &panel, click_label(&output, "Save"), 8.0);
+            let saved = commands.iter().find_map(|command| match command {
+                UiCommand::ManageSettings(Request::Edit { draft, config: 2, .. }) => Some(draft.as_str()),
+                _ => None,
+            });
+            assert_eq!(
+                saved,
+                Some("submitted-newer-continued"),
+                "secret={secret}, commands={commands:?}",
+            );
+        }
     }
 
     fn deliver_acknowledgement(context: &egui::Context, replace_draft: bool) -> Draft {

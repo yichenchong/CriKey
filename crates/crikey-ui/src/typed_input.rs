@@ -282,19 +282,29 @@ impl TypedEditor {
                         // A fixed mask is the only password text ever painted. Editing is
                         // append/backspace native text input, not a cloneable egui buffer.
                         let enter = ui.input(|state| state.key_pressed(egui::Key::Enter));
-                        let response = ui.add(
-                            egui::Button::new(if password.is_empty() {
-                                "Enter password"
-                            } else {
-                                password.masked()
-                            })
-                            .sense(egui::Sense::click()),
-                        );
+                        let label = if password.is_empty() {
+                            "Enter password"
+                        } else {
+                            password.masked()
+                        };
+                        // Validation labels can change preceding widget counts.
+                        // Paint without focus, then give this editor one stable input owner.
+                        let mask = ui.add(egui::Button::new(label).sense(egui::Sense::hover()));
+                        let id = egui::Id::new(("inline-password", input.revision, &field.id.0));
+                        let response = ui.interact(mask.rect, id, egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                        });
                         if response.clicked() || fresh && index == 0 {
                             response.request_focus();
                         }
                         enter_submit |= enter && response.has_focus();
                         if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                ui.visuals().widgets.inactive.rounding,
+                                ui.visuals().selection.stroke,
+                            );
                             ui.ctx().output_mut(|output| {
                                 output.ime = Some(egui::output::IMEOutput {
                                     rect: response.rect,

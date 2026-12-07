@@ -1658,21 +1658,15 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     }
                     crikey_app::HotkeyDispatch::OpenInput { reference } => {
                         let hidden = !render_handle.is_visible();
-                        activate_launcher_session(&mut search, &mut view_model, &mut web_page);
+                        shortcut_root_query = open_shortcut_input(
+                            &mut search,
+                            &mut view_model,
+                            &mut web_page,
+                            &mut retained,
+                            &reference,
+                        );
                         if hidden && render_handle.request_activation().is_ok() {
                             prepared_activation = true;
-                        }
-                        if let Some(row) = search
-                            .command_management_rows()
-                            .into_iter()
-                            .find(|row| row.target == crikey_ui::ActionTarget::Command(reference.clone()))
-                        {
-                            let query = row.label.clone();
-                            view_model.apply(crikey_ui::UiCommand::SetQuery(query.clone()));
-                            retained.explicit_input = Some(row);
-                            // Use the ordinary query effect so search, catalog
-                            // pipeline, retained rows and model share one admission.
-                            shortcut_root_query = Some(query);
                         }
                     }
                     crikey_app::HotkeyDispatch::Execute { reference } => {
@@ -2969,6 +2963,35 @@ fn open_shortcut_settings(
     view_model
         .view()
         .is_some_and(|(_, kind)| kind == crikey_ui::ViewKind::Settings)
+}
+
+fn open_shortcut_input(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+    retained: &mut RetainedRows,
+    reference: &crikey_core::CommandRef,
+) -> Option<String> {
+    let row = search
+        .command_management_rows()
+        .into_iter()
+        .find(|row| row.target == crikey_ui::ActionTarget::Command(reference.clone()))?;
+    activate_launcher_session(search, view_model, web_page);
+    // Resume can restore Settings or a logical custom route. A deliberate input
+    // shortcut replaces that route rather than submitting an invisible root query.
+    // Activation has already retired the old page resources; do not reopen
+    // intermediate descriptors while returning to the root.
+    while view_model
+        .view()
+        .is_some_and(|(_, kind)| kind != crikey_ui::ViewKind::RootList)
+    {
+        view_model.apply(crikey_ui::UiCommand::Back);
+    }
+    let query = row.label.clone();
+    view_model.apply(crikey_ui::UiCommand::SetQuery(query.clone()));
+    retained.explicit_input = Some(row);
+    // The ordinary query effect keeps every search and catalog generation aligned.
+    Some(query)
 }
 
 fn activate_launcher_session(
@@ -7379,7 +7402,8 @@ mod tests {
 
     #[test]
     fn hidden_required_input_survives_projection_refresh_and_cap_until_user_replaces_it() {
-        let mut search = SearchService::new(App::new());
+        let runtime = Arc::new(PageRuntime::default());
+        let mut search = page_service(&runtime);
         for stage in [
             StartupStage::WindowAndHotkey,
             StartupStage::PersistedCatalog,
@@ -7447,11 +7471,7 @@ mod tests {
             },
         );
         search.publish_command_preferences(preferences);
-        let row = search
-            .command_management_rows()
-            .into_iter()
-            .find(|row| row.target == crikey_ui::ActionTarget::Command(reference.clone()))
-            .unwrap();
+        let mut web = web_page_runtime();
         let mut model = LauncherViewModel::new();
         model.activate();
         let mut retained = RetainedRows {
@@ -7474,10 +7494,38 @@ mod tests {
         )
         .unwrap();
         initial_catalog.expect("ordinary catalog admission before dismissal");
-        model.dismiss();
-        model.activate();
-        model.apply(crikey_ui::UiCommand::SetQuery(item.label.clone()));
-        retained.explicit_input = Some(row);
+        model.set_resume_delay(Duration::from_secs(60));
+        for hidden in [false, true] {
+            for page_id in ["first", "second"] {
+                open_plugin_page(
+                    &mut search,
+                    &mut model,
+                    &mut web,
+                    &PluginId("test.page".into()),
+                    page_id,
+                    (800, 600),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::OpenSettings),
+                Some(UiEffect::ClosePage)
+            );
+            search.close_page();
+            if hidden {
+                model.dismiss();
+            }
+            assert_eq!(
+                open_shortcut_input(&mut search, &mut model, &mut web, &mut retained, &reference),
+                Some(item.label.clone())
+            );
+            assert_eq!(model.view().unwrap().1, crikey_ui::ViewKind::RootList);
+            assert!(model.take_page_reopen().is_none());
+            assert!(search.page_owner().is_none());
+            let frame = model.frame().unwrap();
+            assert_eq!(frame.query, item.label);
+            assert!(!frame.navigation.can_go_back);
+        }
         let (generation, catalog) = admit_root_query(
             &mut search,
             &mut catalog_pipeline,

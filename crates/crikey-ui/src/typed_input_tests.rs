@@ -231,6 +231,97 @@ fn native_password_input_is_fixed_masked_move_only_and_excluded_from_drafts() {
 }
 
 #[test]
+fn password_focus_survives_earlier_field_validation_appearing_and_clearing() {
+    let mut fields = password_schema().fields.clone();
+    fields.insert(
+        0,
+        ArgumentField {
+            id: FieldId("text".into()),
+            label: "Text".into(),
+            required: true,
+            placeholder: None,
+            validation_message: Some("Revise this text".into()),
+            kind: FieldKind::Text {
+                min_bytes: 1,
+                max_bytes: 32,
+                default: Some("ready".into()),
+                multiline: false,
+            },
+        },
+    );
+    let mut model = model(Arc::new(ArgumentSchema { fields }));
+    let context = crate::create_launcher_context();
+    let mut editor = TypedEditor::default();
+    let mut draw = |model: &mut LauncherViewModel, events| {
+        let input = model.inline_arguments().unwrap().clone();
+        let (output, commands, submission) = paint(&context, &mut editor, &input, events);
+        for secret in ["alpha", "beta"] {
+            assert!(!contains_text(&output, secret));
+            assert!(!format!("{commands:?}").contains(secret));
+        }
+        for command in commands {
+            model.apply(command);
+        }
+        (output, submission)
+    };
+
+    let (output, _) = draw(&mut model, vec![]);
+    draw(&mut model, click(text_position(&output, "Enter password")));
+    let (output, _) = draw(&mut model, vec![egui::Event::Text("alpha".into())]);
+    let (_, submitted) = draw(&mut model, click(text_position(&output, "Run command")));
+    let submitted = submitted.expect("the first valid form reaches submission");
+    assert!(matches!(
+        submitted.values.0.get(&FieldId("password".into())),
+        Some(StructuredValue::Password(password)) if password.expose_plaintext() == "alpha"
+    ));
+
+    // Refocus the now-empty private editor while the first callback is pending.
+    // Its receipt can still name an earlier field because no new edit occurred.
+    let (output, _) = draw(&mut model, vec![]);
+    draw(&mut model, click(text_position(&output, "Enter password")));
+    model.inline_arguments_completed(
+        submitted.revision,
+        submitted.draft_revision,
+        SubmissionOutcome::InvalidFields(vec![SubmissionFieldFailure {
+            field: FieldId("text".into()),
+            code: SubmissionFieldCode::Rejected,
+        }]),
+    );
+    let (output, _) = draw(&mut model, vec![]);
+    assert!(contains_text(&output, "Revise this text"));
+    draw(&mut model, vec![egui::Event::Text("beta".into())]);
+    assert!(model.inline_arguments().unwrap().outcome.is_none());
+    // Editing retires the receipt and removes its label. Neither layout change
+    // may redirect later raw text away from the focused private editor.
+    draw(&mut model, vec![egui::Event::Text("!".into())]);
+    let (output, _) = draw(&mut model, vec![]);
+    assert!(!contains_text(&output, "Revise this text"));
+    assert!(contains_text(&output, "••••••••"));
+    let (_, submitted) = draw(&mut model, click(text_position(&output, "Run command")));
+    let submitted = submitted.expect("the complete edited form reaches submission");
+    assert!(model.accepts_typed_draft(
+        submitted.revision,
+        submitted.draft_revision,
+        submitted.view,
+        submitted.generation,
+    ));
+    assert!(matches!(
+        submitted.values.0.get(&FieldId("password".into())),
+        Some(StructuredValue::Password(password)) if password.expose_plaintext() == "beta!"
+    ));
+    assert!(matches!(
+        submitted.values.0.get(&FieldId("text".into())),
+        Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "ready"
+    ));
+    assert!(!model
+        .inline_arguments()
+        .unwrap()
+        .draft
+        .values
+        .contains_key(&FieldId("password".into())));
+}
+
+#[test]
 fn native_submit_enforces_required_bounds_and_dropdown_membership() {
     let schema = Arc::new(ArgumentSchema {
         fields: vec![
