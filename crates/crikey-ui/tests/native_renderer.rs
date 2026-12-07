@@ -4035,6 +4035,35 @@ fn action_sheet_wheel_stays_scrolled_until_keyboard_selection_changes() {
 }
 
 #[test]
+fn action_sheet_boundary_navigation_reveals_the_same_selection_after_refresh() {
+    for key in [egui::Key::ArrowUp, egui::Key::PageUp] {
+        let mut launcher = long_action_launcher();
+        let view = launcher.frame().unwrap();
+        let mut frames = Frames::new();
+        let first = frames.settle(&view);
+        let _ = frames.draw(&view, wheel_over_action(&first, "Long action 00"));
+        assert!(!action_text_is_visible(&frames.settle(&view), "Long action 00"));
+
+        let keyboard = frames.draw(&view, vec![key_press(key, egui::Modifiers::NONE)]);
+        for command in keyboard.commands {
+            let _ = launcher.apply(command);
+        }
+        // A provider publication can coalesce with the boundary key, but must
+        // neither erase its reveal intent nor choose a different action.
+        launcher.publish(Generation::from_raw(1), view.rows.to_vec(), false);
+        let revealed = launcher.frame().unwrap();
+        assert_eq!(
+            revealed.action_panel.as_ref().unwrap().selected(),
+            view.action_panel.as_ref().unwrap().selected()
+        );
+        assert!(action_text_is_visible(
+            &frames.settle(&revealed),
+            "Long action 00"
+        ));
+    }
+}
+
+#[test]
 fn action_sheet_search_clamps_a_scrolled_viewport_and_restores_browse_selection() {
     let mut launcher = long_action_launcher();
     let view = launcher.frame().unwrap();
