@@ -7495,6 +7495,7 @@ mod tests {
         .unwrap();
         initial_catalog.expect("ordinary catalog admission before dismissal");
         model.set_resume_delay(Duration::from_secs(60));
+        let appearance = crikey_ui::appearance::ResolvedAppearance::default();
         for hidden in [false, true] {
             for page_id in ["first", "second"] {
                 open_plugin_page(
@@ -7504,6 +7505,7 @@ mod tests {
                     &PluginId("test.page".into()),
                     page_id,
                     (800, 600),
+                    &appearance,
                 )
                 .unwrap();
             }

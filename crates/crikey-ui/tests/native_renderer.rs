@@ -4506,9 +4506,12 @@ fn action_sheet_boundary_navigation_reveals_the_same_selection_after_refresh() {
         assert!(!action_text_is_visible(&frames.settle(&view), "Long action 00"));
 
         let keyboard = frames.draw(&view, vec![key_press(key, egui::Modifiers::NONE)]);
+        let mut generation = 1;
+        let mut effects = Vec::new();
         for command in keyboard.commands {
-            let _ = launcher.apply(command);
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
         }
+        assert!(effects.is_empty());
         // A provider publication can coalesce with the boundary key, but must
         // neither erase its reveal intent nor choose a different action.
         launcher.publish(Generation::from_raw(1), view.rows.to_vec(), false);
