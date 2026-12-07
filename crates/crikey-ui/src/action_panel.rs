@@ -604,6 +604,7 @@ pub struct ActionPanel {
     tree: Arc<ActionTree>,
     focus_token: u64,
     layout_revision: u64,
+    navigation_revision: u64,
     query: String,
     path: Vec<ActionIdentity>,
     selected: Option<ActionIdentity>,
@@ -619,6 +620,7 @@ impl ActionPanel {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
                 .expect("action panel identity exhausted"),
             layout_revision: 0,
+            navigation_revision: 0,
             tree,
             query: String::new(),
             path: Vec::with_capacity(MAX_ACTION_DEPTH),
@@ -637,6 +639,10 @@ impl ActionPanel {
 
     pub(crate) fn layout_revision(&self) -> u64 {
         self.layout_revision
+    }
+
+    pub(crate) fn navigation_revision(&self) -> u64 {
+        self.navigation_revision
     }
 
     pub fn tree(&self) -> &Arc<ActionTree> {
@@ -712,7 +718,8 @@ impl ActionPanel {
         true
     }
 
-    /// Clamped navigation; negative deltas move up. Empty search results have no focus.
+    /// Clamped navigation also reveals the current choice at a boundary.
+    /// Negative deltas move up; empty search results have no focus.
     pub fn move_selection(&mut self, delta: isize) -> bool {
         if self.visible.is_empty() || delta == 0 {
             return false;
@@ -727,7 +734,12 @@ impl ActionPanel {
             None => 0,
         };
         let identity = self.tree.entries[self.visible[next]].identity.clone();
-        self.select(&identity)
+        self.select(&identity);
+        self.navigation_revision = self
+            .navigation_revision
+            .checked_add(1)
+            .expect("action panel navigation revision exhausted");
+        true
     }
 
     /// Escape clears action search first, then backs out of a submenu, then asks
@@ -1186,13 +1198,18 @@ mod tests {
     fn navigation_is_clamped_and_paint_borrows_prepared_metadata() {
         let row = row();
         let mut panel = ActionPanel::new(nested(&row));
-        assert!(!panel.move_selection(isize::MIN));
+        panel.move_selection(isize::MIN);
+        assert_eq!(panel.selected(), Some(&id("open")));
         assert!(panel.move_selection(isize::MAX));
         assert_eq!(
             panel.selected(),
             Some(&ActionIdentity::Host(HostAction::OpenSettings))
         );
-        assert!(!panel.move_selection(1));
+        panel.move_selection(1);
+        assert_eq!(
+            panel.selected(),
+            Some(&ActionIdentity::Host(HostAction::OpenSettings))
+        );
         let clone = panel.clone();
         assert!(Arc::ptr_eq(panel.tree(), clone.tree()));
         let first = panel.visible_entries().next().unwrap();

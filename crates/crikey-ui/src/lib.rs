@@ -560,6 +560,7 @@ impl ActionInputCheckpoint {
             (Some(expected), Some(current)) => {
                 expected.focus_token() == current.focus_token()
                     && expected.layout_revision() == current.layout_revision()
+                    && expected.navigation_revision() == current.navigation_revision()
                     && expected.query() == current.query()
                     && expected.path() == current.path()
                     && expected.selected() == current.selected()
