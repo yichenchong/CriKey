@@ -316,7 +316,7 @@ impl LauncherViewModel {
                     self.selected,
                     self.rows.len(),
                     grid.columns as usize,
-                    &self.section_headers,
+                    grid_section_starts(&grid.collection, self.navigation_scope.as_ref().map(|s| &s.id)),
                     if *forward { 1 } else { -1 },
                 );
                 self.restoration_target = None;
@@ -389,7 +389,10 @@ impl LauncherViewModel {
                             index,
                             self.rows.len(),
                             grid.columns as usize,
-                            &self.section_headers,
+                            grid_section_starts(
+                                &grid.collection,
+                                self.navigation_scope.as_ref().map(|s| &s.id),
+                            ),
                             if forward { 2 } else { -2 },
                         ),
                         _ if forward => index.saturating_add(1),
@@ -1020,27 +1023,41 @@ pub(crate) fn action_tree(
 #[path = "standard_view_tests.rs"]
 pub(crate) mod tests;
 
-pub(crate) fn section_bounds(index: usize, count: usize, headers: &[SectionHeader]) -> (usize, usize) {
-    let start = headers
+/// Every contiguous membership run starts a spatial group, including a return
+/// to unsectioned items. Display headers alone omit those unnamed boundaries.
+pub(crate) fn grid_section_starts<'a>(
+    collection: &'a CollectionView,
+    scope: Option<&'a crikey_core::result_presentation::ScopeId>,
+) -> impl Iterator<Item = usize> + Clone + 'a {
+    let mut previous = None;
+    collection
+        .items
         .iter()
-        .filter(|header| header.row <= index)
-        .map(|header| header.row)
-        .max()
-        .unwrap_or(0);
-    let end = headers
-        .iter()
-        .filter(|header| header.row > index)
-        .map(|header| header.row)
-        .min()
-        .unwrap_or(count);
-    (start, end)
+        .filter(move |item| scope.is_none_or(|scope| item.scopes.contains(scope)))
+        .enumerate()
+        .filter_map(move |(index, item)| {
+            let changed = previous != Some(&item.section);
+            previous = Some(&item.section);
+            changed.then_some(index)
+        })
+}
+
+fn section_bounds(index: usize, count: usize, starts: impl Iterator<Item = usize>) -> (usize, usize) {
+    let mut start = 0;
+    for boundary in starts {
+        if boundary > index {
+            return (start, boundary);
+        }
+        start = boundary;
+    }
+    (start, count)
 }
 
 fn grid_neighbor(
     index: usize,
     count: usize,
     columns: usize,
-    headers: &[SectionHeader],
+    starts: impl Iterator<Item = usize> + Clone,
     direction: i8,
 ) -> usize {
     if count == 0 {
@@ -1049,19 +1066,19 @@ fn grid_neighbor(
     if index >= count {
         return if direction > 0 { 0 } else { count - 1 };
     }
-    let (start, end) = section_bounds(index, count, headers);
+    let (start, end) = section_bounds(index, count, starts.clone());
     let column = (index - start) % columns;
     match direction {
         1 if column + 1 < columns && index + 1 < end => index + 1,
         -1 if column > 0 => index - 1,
         2 if index - column + columns < end => (index + columns).min(end - 1),
         2 if end < count => {
-            let (_, next_end) = section_bounds(end, count, headers);
+            let (_, next_end) = section_bounds(end, count, starts);
             (end + column).min(next_end - 1)
         }
         -2 if index >= start + columns => index - columns,
         -2 if start > 0 => {
-            let (previous_start, _) = section_bounds(start - 1, count, headers);
+            let (previous_start, _) = section_bounds(start - 1, count, starts);
             let last_row = previous_start + (start - 1 - previous_start) / columns * columns;
             (last_row + column).min(start - 1)
         }

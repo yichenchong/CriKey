@@ -76,6 +76,8 @@ pub(super) fn draw(
                 scope.is_none_or(|scope| p.scopes.contains(scope))
             };
             let mut presentations = grid.collection.items.iter().filter(visible);
+            let mut section_starts =
+                crate::standard_view::grid_section_starts(&grid.collection, scope).peekable();
             let textures = preview_images(
                 ui.ctx(),
                 grid.collection
@@ -124,11 +126,10 @@ pub(super) fn draw(
                         .max(1.0);
                     let mut start = 0;
                     while start < model.rows.len() {
-                        let (_, section_end) = crate::standard_view::section_bounds(
-                            start,
-                            model.rows.len(),
-                            &model.navigation.section_headers,
-                        );
+                        while section_starts.peek().is_some_and(|boundary| *boundary <= start) {
+                            section_starts.next();
+                        }
+                        let section_end = section_starts.peek().copied().unwrap_or(model.rows.len());
                         let end = (start + columns).min(section_end);
                         let chunk = &model.rows[start..end];
                         if let Some(header) = model
