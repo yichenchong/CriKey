@@ -241,7 +241,7 @@ impl TypedEditor {
                             .changed();
                     }
                 }
-                FieldKind::Password { .. } => {
+                FieldKind::Password { max_bytes, .. } => {
                     let entry = self.values.0.entry(field.id.clone()).or_insert_with(|| {
                         StructuredValue::Password(Password::new(String::new()).expect("empty password"))
                     });
@@ -282,7 +282,9 @@ impl TypedEditor {
                                     | egui::Event::Paste(text)
                                     | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                                         let end = password.expose_plaintext().len();
-                                        changed |= password.replace_range(end..end, text).is_ok();
+                                        if text.len() <= max_bytes.saturating_sub(end) {
+                                            changed |= password.replace_range(end..end, text).is_ok();
+                                        }
                                         false
                                     }
                                     egui::Event::Key {

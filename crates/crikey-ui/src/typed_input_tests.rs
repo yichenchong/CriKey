@@ -231,6 +231,44 @@ fn native_password_input_is_fixed_masked_move_only_and_excluded_from_drafts() {
 }
 
 #[test]
+fn native_password_edits_respect_schema_utf8_byte_bound_without_poisoning_submission() {
+    let model = model(password_schema());
+    let input = model.inline_arguments().unwrap();
+    let context = crate::create_launcher_context();
+    let mut editor = TypedEditor::default();
+    paint(&context, &mut editor, input, Vec::new());
+    paint(
+        &context,
+        &mut editor,
+        input,
+        vec![egui::Event::Text("ééé".into())],
+    );
+    let (_, commands, _) = paint(
+        &context,
+        &mut editor,
+        input,
+        vec![egui::Event::Paste("abc".into())],
+    );
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::TypedInputActivity { .. })));
+    let (output, _, _) = paint(
+        &context,
+        &mut editor,
+        input,
+        vec![egui::Event::Ime(egui::ImeEvent::Commit("é".into()))],
+    );
+    assert!(!contains_text(&output, "é"));
+    let position = text_position(&output, "Run command");
+    let (_, _, submission) = paint(&context, &mut editor, input, click(position));
+    let submission = submission.expect("overflow refusal preserves a valid password");
+    assert!(
+        matches!(submission.values.0.get(&FieldId("password".into())), Some(StructuredValue::Password(password)) if password.expose_plaintext() == "éééé")
+    );
+    assert!(input.schema.validate_values(&submission.values).is_ok());
+}
+
+#[test]
 fn password_focus_survives_earlier_field_validation_appearing_and_clearing() {
     let mut fields = password_schema().fields.clone();
     fields.insert(
