@@ -274,8 +274,11 @@ impl LauncherViewModel {
                 if index == self.selected {
                     return Some(None);
                 }
-                let pointer_source =
-                    matches!(surface.descriptor.view, StandardView::Grid(_)).then(|| surface.clone());
+                let pointer_source = matches!(
+                    surface.descriptor.view,
+                    StandardView::List(_) | StandardView::Grid(_)
+                )
+                .then(|| surface.clone());
                 self.restoration_target = None;
                 self.select_standard(index, false);
                 self.standard_pointer_source = pointer_source;
