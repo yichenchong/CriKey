@@ -1072,7 +1072,10 @@ fn press(key: egui::Key) -> egui::Event {
     }
 }
 
-fn apply_standard_frame_commands(model: &mut LauncherViewModel, commands: Vec<UiCommand>) -> Vec<UiEffect> {
+pub(crate) fn apply_standard_frame_commands(
+    model: &mut LauncherViewModel,
+    commands: Vec<UiCommand>,
+) -> Vec<UiEffect> {
     let mut effects = Vec::new();
     for command in commands {
         match model.apply(command) {

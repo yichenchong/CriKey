@@ -4261,7 +4261,8 @@ fn draw_launcher(
     // from the egui frame rather than translated out of the raw key event so
     // that the headless frame builder answers to the shortcut exactly as the
     // window does, and so the query field never also receives the comma.
-    let open_settings = model.page.as_ref().is_none_or(|page| page.frame.web.is_none())
+    let open_settings = !egui_popup_open(context)
+        && model.page.as_ref().is_none_or(|page| page.frame.web.is_none())
         && context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma));
     if open_settings && model.navigation.inline_arguments.is_none() {
         commands.push(UiCommand::OpenSettings);
@@ -10513,7 +10514,9 @@ mod popup_keyboard_tests {
     use std::num::NonZeroU64;
 
     #[test]
-    fn native_menu_escape_closes_popup_before_back_and_right_stays_on_route() {
+    fn native_menu_owns_settings_shortcut_and_escape_before_route_navigation() {
+        use crate::standard_view::tests::apply_standard_frame_commands;
+
         let mut model = crate::LauncherViewModel::new();
         model.activate();
         let descriptor = crate::standard_view::tests::descriptor(6);
@@ -10537,11 +10540,14 @@ mod popup_keyboard_tests {
                 descriptor,
             }
         ));
-        let logical = model.standard_surface().unwrap().context.session.logical_view;
+        let route_view = model.view().unwrap();
+        let route_context = model.standard_surface().unwrap().context.clone();
+        let logical = route_context.session.logical_view;
         let renderer = create_launcher_context();
         let frame = model.frame().unwrap();
         let raw = |events| egui::RawInput {
             events,
+            focused: true,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(720.0, 640.0),
@@ -10582,6 +10588,38 @@ mod popup_keyboard_tests {
             &frame,
         );
         assert!(egui_popup_open(&renderer));
+        let command_modifier = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        assert!(translate_keyboard(
+            Key::Character(","),
+            ElementState::Pressed,
+            command_modifier,
+            Some(&frame),
+            egui_popup_open(&renderer),
+            &crate::navigation::CompiledNavigation::default(),
+            crate::navigation::NavigationOwner::Host,
+        )
+        .is_none());
+        // Native ingress leaves this key with the menu. The egui fallback
+        // must not reinterpret the same forwarded event as Open Settings.
+        let popup_shortcut = build_launcher_frame(
+            &renderer,
+            raw(vec![egui::Event::Key {
+                key: egui::Key::Comma,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]),
+            &frame,
+        );
+        apply_standard_frame_commands(&mut model, popup_shortcut.commands);
+        assert!(egui_popup_open(&renderer));
+        assert_eq!(model.view(), Some(route_view));
+        assert_eq!(model.standard_surface().unwrap().context, route_context);
         assert!(translate_keyboard(
             Key::Named(NamedKey::Escape),
             ElementState::Pressed,
@@ -10607,9 +10645,9 @@ mod popup_keyboard_tests {
             .commands
             .iter()
             .any(|command| matches!(command, UiCommand::Cancel | UiCommand::Back)));
-        for command in closed.commands {
-            model.apply(command);
-        }
+        apply_standard_frame_commands(&mut model, closed.commands);
+        assert_eq!(model.view(), Some(route_view));
+        assert_eq!(model.standard_surface().unwrap().context, route_context);
         // Finish the popup's close/repaint lifetime before the next native key.
         build_launcher_frame(&renderer, raw(vec![]), &frame);
         assert!(
@@ -10632,6 +10670,32 @@ mod popup_keyboard_tests {
             logical
         );
         assert_eq!(model.standard_host_state().selected.unwrap().item.0, "item-1");
+        let frame = model.frame().unwrap();
+        assert!(matches!(
+            translate_keyboard(
+                Key::Character(","),
+                ElementState::Pressed,
+                command_modifier,
+                Some(&frame),
+                egui_popup_open(&renderer),
+                &crate::navigation::CompiledNavigation::default(),
+                crate::navigation::NavigationOwner::Host,
+            ),
+            Some(UiCommand::OpenSettings)
+        ));
+        let settings_shortcut = build_launcher_frame(
+            &renderer,
+            raw(vec![egui::Event::Key {
+                key: egui::Key::Comma,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]),
+            &frame,
+        );
+        apply_standard_frame_commands(&mut model, settings_shortcut.commands);
+        assert_eq!(model.view().unwrap().1, crate::ViewKind::Settings);
     }
     #[test]
     fn actual_form_keeps_text_password_and_ime_ownership_with_remapped_navigation() {
