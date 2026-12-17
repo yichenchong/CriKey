@@ -2486,16 +2486,9 @@ fn collection_double_click_activates_exact_selected_or_unselected_target_once() 
         // Native window_event reports the physical press before egui recognizes release.
         assert!(model.apply(UiCommand::PointerActivity).is_none());
         let click = paint_route(&renderer, &frame, 0.1, route_click(position));
-        for command in click.commands {
-            let effect = model.apply(command);
-            assert!(
-                effect.is_none()
-                    || matches!(
-                        effect,
-                        Some(UiEffect::RefreshStandard(ViewRefreshReason::Selection))
-                    )
-            );
-        }
+        assert!(apply_standard_frame_commands(&mut model, click.commands)
+            .iter()
+            .all(|effect| matches!(effect, UiEffect::RefreshStandard(ViewRefreshReason::Selection))));
         assert_eq!(model.standard_refresh_pending, index != 0);
         let pending = model.frame().unwrap_or(frame);
         // Redraw the actual pending surface before the second physical click.
@@ -2503,28 +2496,31 @@ fn collection_double_click_activates_exact_selected_or_unselected_target_once() 
         assert!(visible_label(&waiting.output, &format!("Item {index}")).is_some());
         assert!(model.apply(UiCommand::PointerActivity).is_none());
         let double = paint_route(&renderer, &pending, 0.2, route_click(position));
+        let double_commands = match double.commands.as_slice() {
+            [UiCommand::ApplyInputBatch { commands, .. }] => commands.as_slice(),
+            commands => commands,
+        };
         assert_eq!(
-            double
-                .commands
+            double_commands
                 .iter()
                 .filter(|command| matches!(command, UiCommand::StandardDoubleClick { .. }))
                 .count(),
             1
         );
-        assert!(!double
-            .commands
+        assert!(!double_commands
             .iter()
             .any(|command| matches!(command, UiCommand::StandardSelect { .. })));
         let mut executions = Vec::new();
-        for command in double.commands {
-            if let Some(UiEffect::ExecuteStandard {
+        for effect in apply_standard_frame_commands(&mut model, double.commands) {
+            let UiEffect::ExecuteStandard {
                 context: actual,
                 executable,
                 ..
-            }) = model.apply(command)
-            {
-                executions.push((actual, executable.target));
-            }
+            } = effect
+            else {
+                panic!("unexpected double-click effect");
+            };
+            executions.push((actual, executable.target));
         }
         if index != 0 {
             assert!(executions.is_empty(), "pending definitions cannot execute");
@@ -2764,15 +2760,20 @@ fn pending_collection_double_click_discards_changed_definitions_and_superseding_
         let first = paint_route(&renderer, &frame, 0.0, vec![]);
         let position = visible_label(&first.output, "Item 1").unwrap().center();
         model.apply(UiCommand::PointerActivity);
-        for command in paint_route(&renderer, &frame, 0.1, route_click(position)).commands {
-            model.apply(command);
-        }
+        assert!(apply_standard_frame_commands(
+            &mut model,
+            paint_route(&renderer, &frame, 0.1, route_click(position)).commands,
+        )
+        .iter()
+        .all(|effect| matches!(effect, UiEffect::RefreshStandard(ViewRefreshReason::Selection))));
         let pending = model.frame().unwrap();
         paint_route(&renderer, &pending, 0.15, vec![]);
         model.apply(UiCommand::PointerActivity);
-        for command in paint_route(&renderer, &pending, 0.2, route_click(position)).commands {
-            assert!(model.apply(command).is_none());
-        }
+        assert!(apply_standard_frame_commands(
+            &mut model,
+            paint_route(&renderer, &pending, 0.2, route_click(position)).commands,
+        )
+        .is_empty());
         assert!(model.standard_deferred_activation.is_some());
         let mut replacement = (*collection_descriptor(6)).clone();
         match change {
