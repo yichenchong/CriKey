@@ -2462,11 +2462,21 @@ fn route_click(position: egui::Pos2) -> Vec<egui::Event> {
 }
 
 #[test]
-fn grid_double_click_activates_exact_selected_or_unselected_target_once() {
-    for index in [0, 1] {
+fn collection_double_click_activates_exact_selected_or_unselected_target_once() {
+    for (list, index) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let collection_descriptor = || {
+            let mut value = (*descriptor(6)).clone();
+            if list {
+                let StandardView::Grid(grid) = value.view else {
+                    unreachable!()
+                };
+                value.view = StandardView::List(grid.collection);
+            }
+            Arc::new(value)
+        };
         let mut model = LauncherViewModel::new();
         model.activate();
-        let mut context = open(&mut model, "double-click", descriptor(6));
+        let mut context = open(&mut model, "double-click", collection_descriptor());
         let renderer = create_launcher_context();
         let frame = model.frame().unwrap();
         let first = paint_route(&renderer, &frame, 0.0, vec![]);
@@ -2527,7 +2537,7 @@ fn grid_double_click_activates_exact_selected_or_unselected_target_once() {
                 7,
                 ViewReply {
                     context: context.clone(),
-                    descriptor: descriptor(6),
+                    descriptor: collection_descriptor(),
                 }
             ));
             assert!(
@@ -2541,7 +2551,7 @@ fn grid_double_click_activates_exact_selected_or_unselected_target_once() {
                 7,
                 ViewReply {
                     context: context.clone(),
-                    descriptor: descriptor(6),
+                    descriptor: collection_descriptor(),
                 }
             ));
             let Some(UiEffect::ExecuteStandard {
@@ -2732,11 +2742,23 @@ fn nonfatal_applied_diagnostics_keep_live_collection_input_and_never_clear_route
 }
 
 #[test]
-fn pending_grid_double_click_discards_changed_definitions_and_superseding_intent() {
-    for change in 0..11 {
+fn pending_collection_double_click_discards_changed_definitions_and_superseding_intent() {
+    for case in 0..22 {
+        let list = case >= 11;
+        let change = case % 11;
+        let collection_descriptor = |count| {
+            let mut value = (*descriptor(count)).clone();
+            if list {
+                let StandardView::Grid(grid) = value.view else {
+                    unreachable!()
+                };
+                value.view = StandardView::List(grid.collection);
+            }
+            Arc::new(value)
+        };
         let mut model = LauncherViewModel::new();
         model.activate();
-        let mut context = open(&mut model, "deferred", descriptor(6));
+        let mut context = open(&mut model, "deferred", collection_descriptor(6));
         let renderer = create_launcher_context();
         let frame = model.frame().unwrap();
         let first = paint_route(&renderer, &frame, 0.0, vec![]);
@@ -2752,7 +2774,7 @@ fn pending_grid_double_click_discards_changed_definitions_and_superseding_intent
             assert!(model.apply(command).is_none());
         }
         assert!(model.standard_deferred_activation.is_some());
-        let mut replacement = (*descriptor(6)).clone();
+        let mut replacement = (*collection_descriptor(6)).clone();
         match change {
             0 => Arc::make_mut(&mut replacement.definitions)[1].item.target = "replacement".into(),
             1 => {
@@ -2763,7 +2785,7 @@ fn pending_grid_double_click_discards_changed_definitions_and_superseding_intent
                 };
                 binding.schema = Some(text_schema());
             }
-            2 => replacement = (*descriptor(1)).clone(),
+            2 => replacement = (*collection_descriptor(1)).clone(),
             3 => {
                 model.apply(UiCommand::SetQuery("newer".into()));
             }

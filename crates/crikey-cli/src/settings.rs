@@ -340,6 +340,16 @@ impl Management {
             pending_category: None,
         }
     }
+    pub fn configuration_unavailable(&mut self, schema_rejected: bool) {
+        self.panel.notice =
+            "Configuration authority unavailable; displayed values are last known, edits are not authorized"
+                .into();
+        self.panel.authoritative = false;
+        if schema_rejected && !self.panel.schema_rejected {
+            self.panel.schema_refusal = crikey_ui::next_setting_edit_id();
+            self.panel.schema_rejected = true;
+        }
+    }
     pub fn search(
         &mut self,
         view: crikey_ui::ViewId,
@@ -1677,6 +1687,189 @@ mod tests {
             .expect("authority shutdown ticket")
             .join()
             .expect("authority shutdown");
+    }
+
+    #[test]
+    fn unavailable_schema_retires_private_input_through_the_real_worker_and_renderer() {
+        use crate::command_preferences::{PreferenceWorker, SettingsOperation};
+        use crikey_app::CommandPreferencesStore;
+        use crikey_ui::{build_launcher_frame, create_launcher_context, egui, UiCommand};
+        use std::time::{Duration, Instant};
+
+        fn receive(
+            management: &mut Management,
+            worker: &PreferenceWorker,
+            view: crikey_ui::ViewId,
+            wakes: &mpsc::Receiver<()>,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                while worker.take().is_some() {}
+                management.drain(Some((view, crikey_ui::ViewKind::Settings)), worker, None);
+                if !management.panel.loading {
+                    return;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("real settings response");
+            }
+        }
+
+        fn paint(
+            context: &egui::Context,
+            model: &mut LauncherViewModel,
+            panel: &crikey_ui::settings_management::Panel,
+            view: &mut crikey_ui::ViewModel,
+            events: Vec<egui::Event>,
+        ) -> crikey_ui::NativeUiFrame {
+            model.set_settings_management(panel.clone());
+            if let Some(current) = model.frame() {
+                *view = current;
+            }
+            build_launcher_frame(
+                context,
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                view,
+            )
+        }
+
+        let directory = ConfigDir::new("schema-private-retirement");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, variable| {
+            environment.set(variable, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment)
+            .expect("isolated settings directories");
+        let root = directory.root.join("packages");
+        let package = root.join("fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = concat!(
+            include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+            "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
+        );
+        let manifest_path = package.join("crikey.toml");
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+        let key = format!("plugins.{}.settings.token", plugin.0);
+        let (wake, wakes) = mpsc::channel();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories,
+            Vec::new(),
+            None,
+            vec![root],
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .expect("real configuration authority");
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(Some(&key));
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.search(view, SettingsOperation::BrowsePlugin { plugin }, &worker, None);
+        receive(&mut management, &worker, view, &wakes);
+        assert!(management
+            .panel
+            .fields
+            .iter()
+            .any(|field| field.key == key && field.secret));
+        let schema = management.panel.schema;
+        let context = create_launcher_context();
+        let mut frame = model.frame().unwrap();
+        paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        paint(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Text("retired-private-canary".into())],
+        );
+        let filled = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        assert!(filled.output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == "••••••••"
+        )));
+
+        // Poll must revoke the private editor without waiting for another
+        // settings request, even though the last schema revision is retained.
+        std::fs::write(&manifest_path, "manifest-version = [").unwrap();
+        worker.submit(crate::command_preferences::Request::Poll).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !management.panel.schema_rejected {
+            while let Some(completion) = worker.take() {
+                if completion.state != crate::command_preferences::CompletionState::Authoritative {
+                    management.configuration_unavailable(
+                        completion.state == crate::command_preferences::CompletionState::SchemaUnavailable,
+                    );
+                }
+            }
+            if !management.panel.schema_rejected {
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("schema rejection from the real configuration poll");
+            }
+        }
+        paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        // Refresh must also carry a typed refusal, not merely Unavailable.
+        management.refresh(view, &worker);
+        receive(&mut management, &worker, view, &wakes);
+        assert_eq!(management.panel.schema, schema);
+        assert!(management.panel.schema_rejected);
+        assert!(!management.panel.authoritative);
+        paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+
+        std::fs::write(&manifest_path, manifest).unwrap();
+        management.refresh(view, &worker);
+        receive(&mut management, &worker, view, &wakes);
+        assert!(!management.panel.schema_rejected);
+        assert!(management.panel.authoritative);
+        paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        let enter = || egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let commands = paint(&context, &mut model, &management.panel, &mut frame, vec![enter()]);
+        assert!(!commands.commands.iter().any(|command| matches!(
+            command,
+            UiCommand::ManageSettings(crikey_ui::settings_management::Request::Edit { .. })
+        )));
+        paint(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Text("replacement-private-input".into())],
+        );
+        let commands = paint(&context, &mut model, &management.panel, &mut frame, vec![enter()]);
+        assert!(commands.commands.iter().any(|command| matches!(
+            command,
+            UiCommand::ManageSettings(crikey_ui::settings_management::Request::Edit { draft, .. })
+                if draft == "replacement-private-input"
+        )));
+        worker.take_shutdown().unwrap().join().unwrap();
     }
 
     #[test]

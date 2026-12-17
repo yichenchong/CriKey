@@ -4682,6 +4682,43 @@ fn draw_results(
                     ui.add_sized([ui.available_width(), 24.0], egui::Label::new(&header.label));
                 }
                 let response = draw_result_row(ui, row, model, index == model.selected, commands, colors);
+                let response = if let Some(surface) = &model.navigation.standard {
+                    let response = response.interact(egui::Sense::click());
+                    if let crate::ActionTarget::Result { owner, item } = &row.target {
+                        if response.double_clicked() {
+                            commands.push(UiCommand::StandardDoubleClick {
+                                context: model
+                                    .navigation
+                                    .standard_pointer_source
+                                    .as_ref()
+                                    .unwrap_or(surface)
+                                    .context
+                                    .clone(),
+                                executable: crikey_core::structured_arguments::ExecutableKey {
+                                    target: crikey_core::structured_arguments::OwnedItem {
+                                        owner: owner.clone(),
+                                        item: item.clone(),
+                                    },
+                                    action: row
+                                        .default_action
+                                        .as_ref()
+                                        .map(|action| action.action_id.clone()),
+                                },
+                            });
+                        } else if response.clicked() && !model.navigation.standard_refresh_pending {
+                            commands.push(UiCommand::StandardSelect {
+                                context: surface.context.clone(),
+                                target: crikey_core::structured_arguments::OwnedItem {
+                                    owner: owner.clone(),
+                                    item: item.clone(),
+                                },
+                            });
+                        }
+                    }
+                    response
+                } else {
+                    response
+                };
                 record_collection_focus(ui.ctx(), model, &response);
                 if first_visible.is_none()
                     && response.rect.max.y > scroll_viewport.top()

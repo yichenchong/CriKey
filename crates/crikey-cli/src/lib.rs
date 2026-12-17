@@ -1005,8 +1005,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     command_preferences::CompletionState::Authoritative
                 );
                 if !hotkey_authoritative {
-                    settings_management.panel.notice = "Configuration authority unavailable; displayed values are last known, edits are not authorized".into();
-                    settings_management.panel.authoritative = false;
+                    settings_management.configuration_unavailable(
+                        completion.state == command_preferences::CompletionState::SchemaUnavailable,
+                    );
                 }
                 if let Some(outcome) = completion.command_edit {
                     view_model.command_edit_completed(outcome);
@@ -1030,7 +1031,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 if let Some(store) = completion.config {
                     let revision = store.revision();
-                    if settings_revision.as_ref() != Some(&revision) {
+                    if settings_revision.as_ref() != Some(&revision)
+                        || hotkey_authoritative && settings_management.panel.schema_rejected
+                    {
                         settings_revision = Some(revision);
                         if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
                             settings_management.refresh(view, &preference_worker);

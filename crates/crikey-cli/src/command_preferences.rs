@@ -81,6 +81,7 @@ struct SettingsAuthority {
     config_revision: u64,
     schema_revision: u64,
     validation_error: Option<String>,
+    schema_rejected: bool,
 }
 
 struct PackageConfigurationClient {
@@ -142,6 +143,7 @@ pub(crate) enum Request {
 pub(crate) enum CompletionState {
     Authoritative,
     Unavailable,
+    SchemaUnavailable,
     PersistedReloadRequired,
 }
 pub(crate) struct Completion {
@@ -578,6 +580,9 @@ impl WorkerConfiguration {
 
     fn settings_request(&mut self, request: &SettingsRequest) -> Result<SettingsPayload, SettingsFailure> {
         self.settings.validation_error = None;
+        if self.settings.schema_rejected {
+            return Err(SettingsFailure::StaleSchema);
+        }
         if !self.authoritative {
             return Err(SettingsFailure::Unavailable);
         }
@@ -796,6 +801,8 @@ impl WorkerConfiguration {
         Completion {
             state: if self.authoritative {
                 CompletionState::Authoritative
+            } else if self.settings.schema_rejected {
+                CompletionState::SchemaUnavailable
             } else {
                 CompletionState::Unavailable
             },
@@ -845,6 +852,7 @@ impl WorkerConfiguration {
         };
         let (schemas, problems) = crikey_config::discover_plugin_schemas(&self.settings.roots);
         if !problems.is_empty() {
+            self.settings.schema_rejected = true;
             return self.completion(
                 based_on,
                 None,
@@ -856,6 +864,7 @@ impl WorkerConfiguration {
             .iter()
             .any(|problem| !matches!(problem, ConfigError::Schema { .. }))
         {
+            self.settings.schema_rejected = true;
             return self.completion(
                 based_on,
                 None,
@@ -869,6 +878,7 @@ impl WorkerConfiguration {
                 .is_none_or(|previous| !config.same_discovered_schemas(previous))
         {
             let Some(next) = self.settings.schema_revision.checked_add(1) else {
+                self.settings.schema_rejected = true;
                 return self.completion(
                     based_on,
                     None,
@@ -878,6 +888,7 @@ impl WorkerConfiguration {
             self.settings.schema_revision = next;
         }
         self.settings.schemas = schemas;
+        self.settings.schema_rejected = false;
         let result = store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
