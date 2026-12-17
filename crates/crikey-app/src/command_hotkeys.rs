@@ -462,6 +462,36 @@ struct Desired {
     activation: Option<String>,
 }
 
+impl Desired {
+    fn initialization_failure(&self, error: &str) -> ReconcileReport {
+        let status = |requested: &str| BindingStatus {
+            requested: Some(requested.to_owned()),
+            active: None,
+            problem: Some(HotkeyProblem::Backend(vec![failure(
+                requested,
+                "initialize",
+                error,
+            )])),
+        };
+        let mut bindings = BTreeMap::new();
+        if let Some(activation) = &self.activation {
+            bindings.insert(BindingOwner::Launcher, status(activation));
+        }
+        for record in &self.preferences.preferences.records {
+            if let Some(hotkey) = &record.hotkey {
+                bindings.insert(BindingOwner::Command(record.reference.clone()), status(hotkey));
+            }
+        }
+        ReconcileReport {
+            publication: self.publication,
+            registry_revision: self.registry.revision,
+            preference_revision: self.preferences.revision,
+            bindings,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct Mailbox {
     latest: Option<Desired>,
@@ -505,18 +535,14 @@ impl CommandHotkeys {
                 Err(error) => {
                     let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     state.initialization_error = Some(error.clone());
-                    let (registry_revision, preference_revision) = state
-                        .latest
-                        .as_ref()
-                        .map(|desired| (desired.registry.revision, desired.preferences.revision))
-                        .unwrap_or_default();
-                    state.report = Some(ReconcileReport {
-                        publication: state.publication,
-                        registry_revision,
-                        preference_revision,
-                        cleanup_failures: vec![failure("", "initialize", error)],
-                        ..Default::default()
-                    });
+                    state.report = Some(state.latest.as_ref().map_or_else(
+                        || ReconcileReport {
+                            publication: state.publication,
+                            cleanup_failures: vec![failure("", "initialize", &error)],
+                            ..Default::default()
+                        },
+                        |desired| desired.initialization_failure(&error),
+                    ));
                     drop(state);
                     wake();
                     return Vec::new();
@@ -660,25 +686,20 @@ impl CommandHotkeys {
             valid
         });
         state.events.clear();
-        if let Some(error) = state.initialization_error.clone() {
-            state.report = Some(ReconcileReport {
-                publication,
-                registry_revision: registry.revision,
-                preference_revision: preferences.revision,
-                cleanup_failures: vec![failure("", "initialize", error)],
-                ..Default::default()
-            });
+        let desired = Desired {
+            publication,
+            registry,
+            preferences,
+            activation,
+        };
+        if let Some(error) = &state.initialization_error {
+            state.report = Some(desired.initialization_failure(error));
             return;
         }
         if let Some(cancel) = &state.cancellation {
             cancel.cancel();
         }
-        state.latest = Some(Desired {
-            publication,
-            registry,
-            preferences,
-            activation,
-        });
+        state.latest = Some(desired);
         self.mailbox.1.notify_one();
     }
 
@@ -1215,6 +1236,76 @@ mod tests {
         }
         fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
             self.0.lock().unwrap().set_activation_handler(handler);
+        }
+    }
+
+    #[test]
+    fn process_initialization_failure_reports_each_requested_binding_in_both_startup_orders() {
+        use std::{sync::mpsc, time::Duration};
+        for fail_before_desired in [false, true] {
+            let (release, released) = mpsc::channel();
+            let (wake, wakes) = mpsc::channel();
+            let mut runtime = CommandHotkeys::new(
+                move || {
+                    released.recv().unwrap();
+                    Err("platform hotkeys unavailable".into())
+                },
+                move || {
+                    let _ = wake.send(());
+                },
+            );
+            if fail_before_desired {
+                release.send(()).unwrap();
+                wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+                let _ = runtime.take_report();
+            }
+            let (registry, preferences) = snapshots("Ctrl+A");
+            runtime.reconcile(
+                Arc::new(registry.clone()),
+                Arc::new(preferences.clone()),
+                Some("Ctrl+C".into()),
+            );
+            if !fail_before_desired {
+                release.send(()).unwrap();
+                wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let report = runtime.take_report().unwrap();
+            assert_eq!(report.publication, 1);
+            assert_eq!(report.registry_revision, registry.revision);
+            assert_eq!(report.preference_revision, preferences.revision);
+            assert_eq!(
+                report.bindings,
+                BTreeMap::from([
+                    (
+                        BindingOwner::Launcher,
+                        BindingStatus {
+                            requested: Some("Ctrl+C".into()),
+                            active: None,
+                            problem: Some(HotkeyProblem::Backend(vec![HotkeyFailure {
+                                accelerator: "Ctrl+C".into(),
+                                operation: "initialize",
+                                error: "platform hotkeys unavailable".into(),
+                            }])),
+                        },
+                    ),
+                    (
+                        BindingOwner::Command(reference()),
+                        BindingStatus {
+                            requested: Some("Ctrl+A".into()),
+                            active: None,
+                            problem: Some(HotkeyProblem::Backend(vec![HotkeyFailure {
+                                accelerator: "Ctrl+A".into(),
+                                operation: "initialize",
+                                error: "platform hotkeys unavailable".into(),
+                            }])),
+                        },
+                    ),
+                ])
+            );
+            assert!(report.cleanup_failures.is_empty());
+            assert!(runtime.active_binding(&BindingOwner::Launcher).is_none());
+            assert!(runtime.drain_events().is_empty());
+            assert!(runtime.shutdown().is_empty());
         }
     }
 
