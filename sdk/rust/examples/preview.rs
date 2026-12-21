@@ -35,6 +35,15 @@ impl Plugin for PreviewDemo {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(CoreError::Invalid(error.to_string())),
         };
+        if let Some(witnesses) = &self.witnesses {
+            use std::io::Write as _;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(witnesses.join("starts"))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            writeln!(log, "{}", std::process::id()).map_err(|error| CoreError::Invalid(error.to_string()))?;
+        }
         Ok(())
     }
     fn stop(&mut self, _: &dyn PluginContext) -> Result<()> {
@@ -42,15 +51,86 @@ impl Plugin for PreviewDemo {
     }
     fn build_catalog(&mut self, _: &dyn PluginContext, sink: &mut dyn CatalogSink) -> Result<()> {
         self.prepared = true;
-        sink.emit_batch(items())?;
+        let mut catalog = items();
+        if self
+            .witnesses
+            .as_ref()
+            .is_some_and(|root| root.join("replacement-mode").exists())
+        {
+            catalog[0].metadata.remove("crikey.preview");
+            catalog[0].description = "Catalog detail".into();
+        }
+        if !self.enabled {
+            if let Some(root) = &self.witnesses {
+                let item = &mut catalog[0];
+                item.target = std::env::current_exe()
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?
+                    .to_string_lossy()
+                    .replace('%', "%25");
+                item.actions[0].action_id.0 = "crikey.application.launch".into();
+                item.actions[0].execution_policy = crikey_core::ExecutionPolicy::HostMediated;
+                item.metadata
+                    .insert("application.argument.count".into(), "2".into());
+                item.metadata
+                    .insert("application.argument.0".into(), "--ordinary-witness".into());
+                item.metadata.insert(
+                    "application.argument.1".into(),
+                    root.join("ordinary-executed").to_string_lossy().into(),
+                );
+            }
+        }
+        sink.emit_batch(catalog)?;
         sink.finish()
     }
-    fn suggest(&mut self, query: Query, _: &dyn PluginContext, sink: &mut dyn SuggestionSink) -> Result<()> {
+    fn suggest(
+        &mut self,
+        query: Query,
+        context: &dyn PluginContext,
+        sink: &mut dyn SuggestionSink,
+    ) -> Result<()> {
         if query.text == "catalog-only" {
             return sink.finish();
         }
         self.prepared = true;
-        sink.emit_batch(items())?;
+        if std::path::Path::new("collection-gate").exists() {
+            if let Some(root) = &self.witnesses {
+                std::fs::write(root.join("collection-started"), "")
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                while !root.join("collection-release").exists() {
+                    if context.cancellation().is_cancelled() {
+                        std::fs::write(root.join("collection-cancelled"), "")
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                        return sink.finish();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::fs::write(root.join("collection-terminal"), "")
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            }
+            return sink.finish();
+        }
+        if query.text == "Preview text" {
+            if let Some(root) = &self.witnesses {
+                std::fs::write(root.join("suggest-started"), "")
+                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                while !root.join("suggest-release").exists() {
+                    if context.cancellation().is_cancelled() {
+                        return sink.finish();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        let mut suggestions = items();
+        if self
+            .witnesses
+            .as_ref()
+            .is_some_and(|root| root.join("suggest-metadata").exists())
+        {
+            suggestions[0].metadata.remove("crikey.preview");
+            suggestions[0].description = "Suggestion metadata".into();
+        }
+        sink.emit_batch(suggestions)?;
         sink.finish()
     }
     fn execute(&mut self, request: ExecuteRequest, _: &dyn PluginContext) -> Result<()> {
@@ -84,6 +164,15 @@ impl Plugin for PreviewDemo {
         self.enabled
     }
     fn preview(&mut self, item_id: &str, context: &dyn PluginContext) -> Result<PreviewOutcome> {
+        if let Some(root) = &self.witnesses {
+            use std::io::Write as _;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(root.join("preview-calls"))
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            writeln!(log, "{item_id}").map_err(|error| CoreError::Invalid(error.to_string()))?;
+        }
         if !self.prepared {
             return Err(CoreError::Invalid(
                 "selected item belongs to an unprepared worker".into(),
@@ -181,14 +270,28 @@ impl Plugin for PreviewDemo {
 }
 
 fn main() {
-    let enabled = !std::env::args().any(|arg| arg == "--no-preview");
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--ordinary-witness") {
+        std::fs::write(args.next().expect("witness path"), "ordinary execution")
+            .expect("record actual host-mediated execution");
+        return;
+    }
+    let enabled = !std::env::args().any(|arg| arg == "--no-preview")
+        && !std::path::Path::new("preview-disabled").exists();
     if let Err(error) = serve(
         &mut PreviewDemo {
             enabled,
             prepared: false,
             witnesses: None,
         },
-        ServeConfig::new("preview-demo", "0.1.0"),
+        ServeConfig::new(
+            if std::path::Path::new("collection-gate").exists() {
+                "preview-gate"
+            } else {
+                "preview-demo"
+            },
+            "0.1.0",
+        ),
     ) {
         eprintln!("{error}");
         std::process::exit(1);

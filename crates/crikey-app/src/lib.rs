@@ -1698,6 +1698,13 @@ impl SearchService {
                     command_state: None,
                     label: hit.item.label.clone(),
                     description: hit.item.description.clone(),
+                    deferred_preview: (hit.item.metadata.get("crikey.preview").map(String::as_str)
+                        == Some("deferred"))
+                    .then_some(if hit.ephemeral {
+                        crikey_ui::PreviewSource::Suggestion
+                    } else {
+                        crikey_ui::PreviewSource::Catalog
+                    }),
                     icon: hit
                         .item
                         .icon_reference

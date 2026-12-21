@@ -236,6 +236,7 @@ impl Calculator {
             status: None,
             default_action: Some(copy_action()),
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         };
         self.published = Some(PublishedResult {
             generation,
