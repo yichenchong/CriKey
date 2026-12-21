@@ -3606,14 +3606,49 @@ impl RetainedRows {
         search: &SearchService,
         scope: Option<&crikey_ui::ScopeIdentity>,
     ) -> (Vec<crikey_ui::ResultRow>, Vec<crikey_ui::SectionHeader>) {
-        // Explicit input is not discovery: its captured target survives a zero
-        // result cap until the user's next actual query/selection replacement.
-        let limit = if self.explicit_input.is_some() {
-            None
-        } else {
-            self.max_results
-        };
-        search.project_root_rows(self.merge_rows(), scope, limit)
+        // Explicit invocation is not discovery, including another owner's
+        // retained (or unavailable) scope and a zero discovery result cap.
+        if self.explicit_input.is_some() {
+            return search.project_root_rows(self.merge_rows(), None, None);
+        }
+        if self.alias_query.is_empty() {
+            return search.project_root_rows(self.merge_rows(), scope, self.max_results);
+        }
+        // Section grouping must not pull an ordinary row ahead of a prefix
+        // alias, or a prefix ahead of an exact alias. Group each tier separately
+        // while sharing the one final result budget.
+        let mut tiers: [Vec<crikey_ui::ResultRow>; 3] = Default::default();
+        for row in self.merge_rows() {
+            let tier = row.command_state.as_ref().map_or(2, |state| {
+                let mut tier = 2;
+                for alias in &state.aliases {
+                    let alias = alias.to_lowercase();
+                    if alias == self.alias_query {
+                        return 0;
+                    }
+                    if alias.starts_with(&self.alias_query) {
+                        tier = 1;
+                    }
+                }
+                tier
+            });
+            tiers[tier].push(row);
+        }
+        let mut rows = Vec::new();
+        let mut headers = Vec::new();
+        for tier in tiers {
+            if tier.is_empty() || self.max_results.is_some_and(|limit| rows.len() == limit) {
+                continue;
+            }
+            let limit = self.max_results.map(|limit| limit.saturating_sub(rows.len()));
+            let (members, mut sections) = search.project_root_rows(tier, scope, limit);
+            for section in &mut sections {
+                section.row += rows.len();
+            }
+            rows.extend(members);
+            headers.extend(sections);
+        }
+        (rows, headers)
     }
     fn merge_rows(&self) -> Vec<crikey_ui::ResultRow> {
         if let Some(row) = &self.explicit_input {
@@ -4336,9 +4371,18 @@ mod tests {
         opens: std::sync::Mutex<u32>,
         closes: std::sync::Mutex<u32>,
         inputs: std::sync::Mutex<Vec<crikey_core::PageInput>>,
+        roots: std::sync::Mutex<crikey_app::RootSourceLedger>,
     }
 
     impl crikey_app::PluginActionExecutor for PageRuntime {
+        fn root_presentations(&self) -> Vec<crikey_app::RootPresentationSnapshot> {
+            self.roots.lock().unwrap().snapshots()
+        }
+
+        fn root_scope_current(&self, scope: &crikey_app::RootScope) -> bool {
+            self.roots.lock().unwrap().scope_current(scope)
+        }
+
         fn submit_plugin_action(
             &self,
             _plugin: &PluginId,
@@ -6495,6 +6539,134 @@ mod tests {
     }
 
     #[test]
+    fn sections_group_only_within_exact_prefix_and_ordinary_precedence_tiers() {
+        use crikey_core::result_presentation::{ItemPresentation, ResultPresentation, Section, SectionId};
+        use crikey_core::structured_arguments::OwnedItem;
+        let runtime = Arc::new(PageRuntime::default());
+        let search = page_service(&runtime);
+        let owner = PluginId("test.page".into());
+        let generation = Generation::from_raw(1);
+        let mut exact = row(&owner.0, "exact");
+        exact.target = crikey_ui::ActionTarget::Command(crikey_core::CommandRef {
+            provider_id: owner.clone(),
+            command_id: "exact".into(),
+        });
+        exact.command_state = Some(crikey_ui::CommandRowState {
+            registry_revision: 1,
+            preference_revision: 1,
+            available: true,
+            unavailable_reason: None,
+            favorite: None,
+            favorite_count: 0,
+            hidden: false,
+            fallback: None,
+            fallback_count: 0,
+            aliases: vec!["GO".into()],
+            hotkey: None,
+            argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+            argument: None,
+            ranking_reset_available: false,
+        });
+        let mut prefix = exact.clone();
+        prefix.target = crikey_ui::ActionTarget::Command(crikey_core::CommandRef {
+            provider_id: owner.clone(),
+            command_id: "prefix".into(),
+        });
+        prefix.source.as_mut().unwrap().item = ItemId("prefix".into());
+        prefix.command_state.as_mut().unwrap().aliases = vec!["gopher".into()];
+        let ordinary = row(&owner.0, "ordinary");
+        let items: Vec<_> = ["exact", "prefix", "ordinary"]
+            .into_iter()
+            .map(|id| Item {
+                stable_id: ItemId(id.into()),
+                plugin_id: owner.clone(),
+                category: crikey_core::Category::Command,
+                label: id.into(),
+                description: String::new(),
+                target: String::new(),
+                search_terms: Vec::new(),
+                icon_reference: None,
+                argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+                hit_policy: crikey_core::HitPolicy::Ignored,
+                score_hint: 0,
+                metadata: Default::default(),
+                actions: Vec::new(),
+            })
+            .collect();
+        runtime
+            .roots
+            .lock()
+            .unwrap()
+            .publish(
+                owner.clone(),
+                crikey_app::RootSource::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+                &items,
+                ResultPresentation {
+                    sections: vec![
+                        Section {
+                            id: SectionId("shared".into()),
+                            label: "Shared".into(),
+                        },
+                        Section {
+                            id: SectionId("prefix".into()),
+                            label: "Prefix".into(),
+                        },
+                    ],
+                    items: items
+                        .iter()
+                        .map(|item| ItemPresentation {
+                            target: OwnedItem {
+                                owner: owner.clone(),
+                                item: item.stable_id.clone(),
+                            },
+                            section: Some(SectionId(
+                                if item.stable_id.0 == "prefix" {
+                                    "prefix"
+                                } else {
+                                    "shared"
+                                }
+                                .into(),
+                            )),
+                            scopes: Vec::new(),
+                            image: None,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut retained = RetainedRows::default();
+        retained.set_builtin(generation, vec![ordinary.clone()]);
+        retained.set_commands(generation, vec![exact.clone(), prefix.clone()]);
+        retained.alias_query = "go".into();
+        let (rows, headers) = retained.project_rows(&search, None);
+        assert_eq!(
+            rows.iter().map(|row| &row.target).collect::<Vec<_>>(),
+            [&exact.target, &prefix.target, &ordinary.target]
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .map(|header| (header.row, header.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "Shared"), (1, "Prefix"), (2, "Shared")]
+        );
+        retained.max_results = Some(2);
+        let (rows, headers) = retained.project_rows(&search, None);
+        assert_eq!(
+            rows.iter().map(|row| &row.target).collect::<Vec<_>>(),
+            [&exact.target, &prefix.target]
+        );
+        assert_eq!(
+            headers.iter().map(|header| header.row).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[test]
     fn fallback_requires_current_terminal_empty_evidence_and_retains_literal_argument() {
         use crikey_app::OrdinaryProviderState;
         let mut model = LauncherViewModel::new();
@@ -6828,7 +7000,7 @@ mod tests {
                             reference: reference.clone(),
                             label: item.label.clone(),
                             executable_target: crikey_core::ExecutableTarget::Item {
-                                item_id: item.stable_id,
+                                item_id: item.stable_id.clone(),
                                 action_id: None,
                             },
                             availability: crikey_core::CommandAvailability::Available,
@@ -6851,6 +7023,48 @@ mod tests {
         let mut web = web_page_runtime();
         let mut model = LauncherViewModel::new();
         model.activate();
+        // Another provider's discovery scope is retained across shortcut
+        // activation. It must not filter this explicitly requested B target.
+        let discovery_owner = PluginId("test.page".into());
+        let discovery_item = Item {
+            stable_id: ItemId("discovery".into()),
+            plugin_id: discovery_owner.clone(),
+            argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+            ..item.clone()
+        };
+        runtime
+            .roots
+            .lock()
+            .unwrap()
+            .publish(
+                discovery_owner.clone(),
+                crikey_app::RootSource::Suggestion {
+                    generation: source_generation,
+                    producer: 9,
+                },
+                &[discovery_item.clone()],
+                crikey_core::result_presentation::ResultPresentation {
+                    scopes: vec![crikey_core::result_presentation::Scope {
+                        id: crikey_core::result_presentation::ScopeId("only-a".into()),
+                        label: "Only provider A".into(),
+                    }],
+                    items: vec![crikey_core::result_presentation::ItemPresentation {
+                        target: crikey_core::structured_arguments::OwnedItem {
+                            owner: discovery_owner,
+                            item: discovery_item.stable_id,
+                        },
+                        section: None,
+                        scopes: vec![crikey_core::result_presentation::ScopeId("only-a".into())],
+                        image: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let scope = search.root_scope_choices().into_iter().next().unwrap();
+        let mut restoration = model.navigation_restoration();
+        restoration.scope = Some(scope.identity.clone());
+        model.restore_navigation_state(restoration);
         let mut retained = RetainedRows {
             max_results: Some(0),
             ..RetainedRows::default()
@@ -6940,6 +7154,7 @@ mod tests {
             crikey_ui::ActionTarget::Command(reference.clone())
         );
         assert!(frame.action_panel.is_some());
+        assert_eq!(frame.navigation.selected_scope, Some(scope.identity));
         assert_eq!(
             frame.rows[0].command_state.as_ref().unwrap().argument_policy,
             crikey_core::ArgumentPolicy::Required

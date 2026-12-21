@@ -21,8 +21,17 @@ fn password_schema() -> Arc<ArgumentSchema> {
         }],
     })
 }
+#[derive(Debug)]
+struct FixedNavigationClock;
+impl crate::NavigationClock for FixedNavigationClock {
+    fn now(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
 fn model(schema: Arc<ArgumentSchema>) -> LauncherViewModel {
     let mut model = LauncherViewModel::new();
+    model.set_navigation_clock(Arc::new(FixedNavigationClock));
     model.activate();
     model.apply(UiCommand::SetQuery("typed command".into()));
     model.begin_generation(Generation::from_raw(1));
@@ -55,6 +64,7 @@ fn paint(
     let mut commands = Vec::new();
     let mut submission = None;
     let mut first = true;
+    editor.capture_input_focus(context);
     let output = context.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -190,6 +200,441 @@ fn ordered_native_input_cannot_cancel_a_replacement_typed_context() {
         model.finish_input_batch(42);
         assert!(model.inline_arguments().is_none());
     }
+}
+
+fn mixed_schema() -> Arc<ArgumentSchema> {
+    let mut fields = password_schema().fields.clone();
+    fields.insert(
+        0,
+        ArgumentField {
+            id: FieldId("text".into()),
+            label: "Text".into(),
+            required: false,
+            placeholder: Some("Public text".into()),
+            validation_message: None,
+            kind: FieldKind::Text {
+                min_bytes: 0,
+                max_bytes: 64,
+                default: None,
+                multiline: false,
+            },
+        },
+    );
+    Arc::new(ArgumentSchema { fields })
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn native_text_select_all_paste_undo_and_redo_preserve_rendered_values_and_drafts() {
+    for mixed in [false, true] {
+        for command in [
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND,
+        ] {
+            // Pinned egui's Shift+Command+Z branch is shadowed by its Undo
+            // match even without typed routing. Cover supported Command+Y.
+            let redo_key = egui::Key::Y;
+            let mut schema = (*mixed_schema()).clone();
+            if !mixed {
+                schema
+                    .fields
+                    .retain(|field| matches!(field.kind, FieldKind::Text { .. }));
+            }
+            let FieldKind::Text { default, .. } = &mut schema.fields[0].kind else {
+                unreachable!();
+            };
+            *default = Some("original".into());
+            let mut model = model(Arc::new(schema));
+            let context = crate::create_launcher_context();
+            let mut editor = TypedEditor::default();
+            let input = model.inline_arguments().unwrap().clone();
+            let (output, _, _) = paint(&context, &mut editor, &input, Vec::new());
+            assert!(contains_text(&output, "original"));
+            for (stage, (events, expected)) in [
+                (
+                    vec![
+                        key(egui::Key::A, command),
+                        egui::Event::Paste("replacement".into()),
+                    ],
+                    "replacement",
+                ),
+                (vec![key(egui::Key::Z, command)], "original"),
+                (vec![key(redo_key, command)], "replacement"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let input = model.inline_arguments().unwrap().clone();
+                let (output, commands, submission) = paint(&context, &mut editor, &input, events);
+                assert!(submission.is_none());
+                assert!(contains_text(&output, expected),
+                    "mixed={mixed}, command={command:?}, redo={redo_key:?}, stage={stage}, expected={expected:?}, value={:?}, painted={:?}",
+                    editor.values.0.get(&FieldId("text".into())),
+                    output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text()),
+                        _ => None,
+                    }).collect::<Vec<_>>(),
+                );
+                assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+                    Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == expected));
+                for command in commands {
+                    model.apply(command);
+                }
+                assert_eq!(
+                    model
+                        .inline_arguments()
+                        .unwrap()
+                        .draft
+                        .values
+                        .get(&FieldId("text".into())),
+                    Some(&NonSecretValue::Text(expected.into())),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn password_paste_before_pointer_transfer_stays_private_through_back_and_resume() {
+    for cover in [false, true] {
+        let mut model = model(mixed_schema());
+        model.set_resume_delay(std::time::Duration::from_secs(60));
+        let context = crate::create_launcher_context();
+        let mut editor = TypedEditor::default();
+        let input = model.inline_arguments().unwrap().clone();
+        let (output, _, _) = paint(&context, &mut editor, &input, vec![]);
+        paint(
+            &context,
+            &mut editor,
+            &input,
+            click(text_position(&output, "Enter password")),
+        );
+        let mut events = vec![egui::Event::Paste("canary".into())];
+        events.extend(click(text_position(&output, "Public text")));
+        events.push(egui::Event::Text("public".into()));
+        let (output, commands, _) = paint(&context, &mut editor, &input, events);
+        assert!(!contains_text(&output, "canary"));
+        assert!(!format!("{commands:?}").contains("canary"));
+        assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+            Some(StructuredValue::Password(password)) if password.expose_plaintext() == "canary"));
+        assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+            Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "public"));
+        for command in commands {
+            model.apply(command);
+        }
+        let (_, commands, _) = paint(
+            &context,
+            &mut editor,
+            model.inline_arguments().unwrap(),
+            vec![egui::Event::Text("!".into())],
+        );
+        for command in commands {
+            model.apply(command);
+        }
+        assert_eq!(
+            model
+                .inline_arguments()
+                .unwrap()
+                .draft
+                .values
+                .get(&FieldId("text".into())),
+            Some(&NonSecretValue::Text("public!".into()))
+        );
+        assert_eq!(model.inline_arguments().unwrap().draft.values.len(), 1);
+        if cover {
+            model.open_settings(None);
+            editor.retire_unless(model.inline_arguments());
+            model.apply(UiCommand::Back);
+        } else {
+            model.dismiss();
+            editor.retire_unless(model.inline_arguments());
+            model.activate();
+        }
+        let restored = model.inline_arguments().expect("nonsecret draft restored");
+        assert_eq!(
+            restored.draft.values.get(&FieldId("text".into())),
+            Some(&NonSecretValue::Text("public!".into()))
+        );
+        let (output, _, _) = paint(&context, &mut editor, restored, vec![]);
+        assert!(!contains_text(&output, "canary"));
+        assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+            Some(StructuredValue::Password(password)) if password.is_empty()));
+    }
+}
+
+#[test]
+fn pointer_and_tab_transfers_keep_both_sides_at_the_event_time_owner() {
+    for reverse_fields in [false, true] {
+        for keyboard in [false, true] {
+            let mut schema = (*mixed_schema()).clone();
+            if reverse_fields {
+                schema.fields.reverse();
+            }
+            let model = model(Arc::new(schema));
+            let input = model.inline_arguments().unwrap();
+            let context = crate::create_launcher_context();
+            context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+            let mut editor = TypedEditor::default();
+            let (output, _, _) = paint(&context, &mut editor, input, vec![]);
+            paint(
+                &context,
+                &mut editor,
+                input,
+                click(text_position(&output, "Public text")),
+            );
+            let transfer = |to_password: bool, output: &egui::FullOutput| {
+                if keyboard {
+                    let backward = to_password == reverse_fields;
+                    vec![key(
+                        egui::Key::Tab,
+                        if backward {
+                            egui::Modifiers::SHIFT
+                        } else {
+                            egui::Modifiers::NONE
+                        },
+                    )]
+                } else {
+                    click(text_position(
+                        output,
+                        if to_password { "Enter password" } else { "public" },
+                    ))
+                }
+            };
+            let mut events = vec![egui::Event::Text("public".into())];
+            events.extend(transfer(true, &output));
+            events.push(egui::Event::Paste("secret".into()));
+            let (output, commands, _) = paint(&context, &mut editor, input, events);
+            assert!(!contains_text(&output, "secret"));
+            assert!(!format!("{commands:?}").contains("secret"));
+            assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+                Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "public"));
+            assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+                Some(StructuredValue::Password(password)) if password.expose_plaintext() == "secret"));
+            let password_id = egui::Id::new(("inline-password", input.revision, "password"));
+            // Outside Context::run, read_response can resolve the previous
+            // pass. These are the responses recorded by this actual paint.
+            let password_rect = editor
+                .fields
+                .iter()
+                .find_map(|(id, rect)| (*id == password_id).then_some(*rect))
+                .expect("current rendered password control");
+            assert!(password_rect.contains(text_position(&output, "••••••••")));
+            let ime = output
+                .platform_output
+                .ime
+                .as_ref()
+                .expect("private owner publishes IME output");
+            assert_eq!(context.memory(|memory| memory.focused()), Some(password_id));
+            assert_eq!(ime.rect, password_rect);
+            assert_eq!(ime.cursor_rect, password_rect);
+            let mut events = vec![egui::Event::Text("!".into())];
+            events.extend(transfer(false, &output));
+            events.push(key(egui::Key::End, egui::Modifiers::NONE));
+            events.push(egui::Event::Text("after".into()));
+            let (output, commands, _) = paint(&context, &mut editor, input, events);
+            assert!(!contains_text(&output, "secret"));
+            assert!(!format!("{commands:?}").contains("secret"));
+            assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+                Some(StructuredValue::Password(password)) if password.expose_plaintext() == "secret!"));
+            assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+                Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "publicafter"));
+            let text_id = egui::Id::new(("inline-text", input.revision, "text"));
+            let text_rect = editor
+                .fields
+                .iter()
+                .find_map(|(id, rect)| (*id == text_id).then_some(*rect))
+                .expect("current rendered text control");
+            assert!(text_rect.contains(text_position(&output, "publicafter")));
+            let ime = output
+                .platform_output
+                .ime
+                .as_ref()
+                .expect("public owner publishes IME output");
+            assert_eq!(context.memory(|memory| memory.focused()), Some(text_id));
+            assert!(text_rect.contains_rect(ime.rect));
+            assert!(text_rect.contains(ime.cursor_rect.center()));
+        }
+    }
+}
+
+#[test]
+fn first_typed_paint_routes_tab_input_using_schema_field_order() {
+    let model = model(mixed_schema());
+    let input = model.inline_arguments().unwrap();
+    let context = crate::create_launcher_context();
+    let mut editor = TypedEditor::default();
+    let (output, commands, _) = paint(
+        &context,
+        &mut editor,
+        input,
+        vec![
+            egui::Event::Text("public".into()),
+            key(egui::Key::Tab, egui::Modifiers::NONE),
+            egui::Event::Paste("secret".into()),
+        ],
+    );
+    assert!(!contains_text(&output, "secret"));
+    assert!(!format!("{commands:?}").contains("secret"));
+    assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+        Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "public"));
+    assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+        Some(StructuredValue::Password(password)) if password.expose_plaintext() == "secret"));
+}
+
+#[test]
+fn temporary_text_focus_does_not_publish_ime_for_dropdown_or_run_button() {
+    for control in ["Choose…", "Run command"] {
+        let mut schema = (*mixed_schema()).clone();
+        schema
+            .fields
+            .retain(|field| matches!(field.kind, FieldKind::Text { .. }));
+        schema.fields.push(ArgumentField {
+            id: FieldId("choice".into()),
+            label: "Choice".into(),
+            required: false,
+            placeholder: None,
+            validation_message: None,
+            kind: FieldKind::Dropdown {
+                options: vec![DropdownOption {
+                    id: OptionId("one".into()),
+                    label: "One".into(),
+                }],
+                default: None,
+            },
+        });
+        let mut model = model(Arc::new(schema));
+        let input = model.inline_arguments().unwrap().clone();
+        let context = crate::create_launcher_context();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut editor = TypedEditor::default();
+        let (output, _, _) = paint(&context, &mut editor, &input, Vec::new());
+        let mut events = vec![egui::Event::Text("public".into())];
+        events.extend(click(text_position(&output, control)));
+        let (output, commands, submission) = paint(&context, &mut editor, &input, events);
+        assert!(contains_text(&output, "public"));
+        assert!(output.platform_output.ime.is_none());
+        if control == "Choose…" {
+            assert!(context.memory(|memory| memory.any_popup_open()));
+            assert!(submission.is_none());
+        } else {
+            assert!(!context.memory(|memory| memory.any_popup_open()));
+            let submitted = submission.expect("real Run button submits the edited value");
+            assert!(matches!(submitted.values.0.get(&FieldId("text".into())),
+                Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "public"));
+        }
+        for command in commands {
+            model.apply(command);
+        }
+        assert_eq!(
+            model
+                .inline_arguments()
+                .unwrap()
+                .draft
+                .values
+                .get(&FieldId("text".into())),
+            Some(&NonSecretValue::Text("public".into())),
+        );
+    }
+}
+
+#[test]
+fn typed_dropdown_escape_closes_only_popup_and_popup_click_does_not_edit_underneath() {
+    let mut schema = (*mixed_schema()).clone();
+    schema.fields.push(ArgumentField {
+        id: FieldId("choice".into()),
+        label: "Choice".into(),
+        required: false,
+        placeholder: None,
+        validation_message: None,
+        kind: FieldKind::Dropdown {
+            options: vec![DropdownOption {
+                id: OptionId("one".into()),
+                label: "One".into(),
+            }],
+            default: None,
+        },
+    });
+    let mut model = model(Arc::new(schema));
+    let context = crate::create_launcher_context();
+    let mut editor = TypedEditor::default();
+    let input = model.inline_arguments().unwrap().clone();
+    let (output, _, _) = paint(&context, &mut editor, &input, vec![]);
+    paint(
+        &context,
+        &mut editor,
+        &input,
+        click(text_position(&output, "Enter password")),
+    );
+    let (output, commands, _) = paint(
+        &context,
+        &mut editor,
+        &input,
+        vec![egui::Event::Text("private".into())],
+    );
+    for command in commands {
+        model.apply(command);
+    }
+    paint(
+        &context,
+        &mut editor,
+        &input,
+        click(text_position(&output, "Choose…")),
+    );
+    assert!(context.memory(|memory| memory.any_popup_open()));
+    let (_, commands, _) = paint(
+        &context,
+        &mut editor,
+        &input,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::Cancel)));
+    assert!(matches!(editor.values.0.get(&FieldId("password".into())),
+        Some(StructuredValue::Password(password)) if password.expose_plaintext() == "private"));
+    assert!(model.inline_arguments().is_some());
+
+    let (output, _, _) = paint(&context, &mut editor, &input, vec![]);
+    paint(
+        &context,
+        &mut editor,
+        &input,
+        click(text_position(&output, "Choose…")),
+    );
+    let mut events = click(text_position(&output, "Public text"));
+    events.push(egui::Event::Text("popup".into()));
+    let (output, commands, _) = paint(&context, &mut editor, &input, events);
+    assert!(!contains_text(&output, "private"));
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::SetTypedDraft { .. })));
+    assert!(matches!(editor.values.0.get(&FieldId("text".into())),
+        Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text.is_empty()));
+    let (_, commands, _) = paint(
+        &context,
+        &mut editor,
+        &input,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::Cancel)));
+    for command in commands {
+        model.apply(command);
+    }
+    editor.retire_unless(model.inline_arguments());
+    assert!(model.inline_arguments().is_none());
+    assert!(editor.values.0.is_empty());
 }
 
 #[test]

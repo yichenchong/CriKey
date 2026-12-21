@@ -539,6 +539,7 @@ fn build_launcher_frame_with_transparency(
     let mut commands = Vec::new();
     let mut pass_commands = Vec::new();
     let mut first_pass = true;
+    editor.capture_input_focus(context);
     let output = context.run(input, |context| {
         pass_commands.clear();
         draw_launcher(
@@ -2244,11 +2245,16 @@ where
                     is_synthetic: false,
                     ..
                 } if self.active_session.is_some() && !self.ime.composing => {
-                    if self
-                        .graphics
-                        .as_ref()
-                        .is_some_and(|graphics| has_action_input(&graphics.egui_context))
-                    {
+                    if self.graphics.as_ref().is_some_and(|graphics| {
+                        has_action_input(&graphics.egui_context)
+                            || graphics.egui_context.memory(|memory| memory.any_popup_open())
+                            || defer_scope_key(
+                                &graphics.egui_context,
+                                event.logical_key.as_ref(),
+                                self.modifiers,
+                                self.frame.as_ref(),
+                            )
+                    }) {
                         None
                     } else {
                         translate_keyboard(event, self.modifiers, self.frame.as_ref())
@@ -3579,6 +3585,9 @@ fn translate_logical_key(
             return matches!(key, Key::Named(NamedKey::Escape)).then_some(UiCommand::LeavePreview);
         }
     }
+    if scope_shortcut(key.clone(), modifiers, model) {
+        return None;
+    }
     match key {
         Key::Named(NamedKey::ArrowDown) => Some(UiCommand::SelectNext),
         Key::Named(NamedKey::ArrowUp)
@@ -3658,6 +3667,217 @@ struct TypedInputPass<'a> {
     admit_input: bool,
 }
 
+#[cfg(test)]
+mod scope_ingress_tests {
+    use super::*;
+
+    #[test]
+    fn native_scope_chord_preserves_plain_tab_query_completion() {
+        for available in [false, true] {
+            let mut state = crate::LauncherViewModel::new();
+            state.activate();
+            state.apply(UiCommand::SetQuery("scope".into()));
+            let generation = crikey_core::Generation::from_raw(1);
+            let identity = crate::ScopeIdentity {
+                owner: crikey_core::PluginId("scope.owner".into()),
+                id: crikey_core::result_presentation::ScopeId("private".into()),
+                source: crate::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+            };
+            let mut restoration = state.navigation_restoration();
+            restoration.scope = Some(identity.clone());
+            state.restore_navigation_state(restoration);
+            state.begin_generation(generation);
+            state.set_root_presentation(
+                generation,
+                if available {
+                    vec![crate::ScopeChoice {
+                        identity,
+                        label: "Private".into(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+                Vec::new(),
+            );
+            let frame = state.frame().unwrap();
+            assert!(translate_logical_key(
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::ALT,
+                Some(&frame)
+            )
+            .is_none());
+            let context = create_launcher_context();
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::ALT,
+                Some(&frame)
+            ));
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::empty(),
+                Some(&frame)
+            ));
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::Enter),
+                ModifiersState::empty(),
+                Some(&frame)
+            ));
+            assert!(matches!(
+                translate_logical_key(Key::Named(NamedKey::Tab), ModifiersState::empty(), Some(&frame)),
+                Some(UiCommand::Complete)
+            ));
+        }
+    }
+}
+
+fn scope_shortcut(key: Key<&str>, modifiers: ModifiersState, model: Option<&ViewModel>) -> bool {
+    matches!(key, Key::Named(NamedKey::ArrowDown))
+        && modifiers == ModifiersState::ALT
+        && model.is_some_and(|model| {
+            !model.settings_open
+                && model.page.is_none()
+                && model.action_panel.is_none()
+                && model.navigation.inline_arguments.is_none()
+                && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some())
+        })
+}
+
+/// Latch ingress before redraw, so arrows queued after Alt+Down cannot still
+/// become list commands while the popup's opening key waits in egui input.
+fn defer_scope_key(
+    context: &egui::Context,
+    key: Key<&str>,
+    modifiers: ModifiersState,
+    model: Option<&ViewModel>,
+) -> bool {
+    if scope_shortcut(key, modifiers, model) {
+        context.data_mut(|data| data.insert_temp(scope_picker_id(), 0usize));
+    }
+    scope_owns_keyboard(context)
+}
+
+fn scope_picker_id() -> egui::Id {
+    egui::Id::new("crikey-scope-picker")
+}
+
+fn scope_owns_keyboard(context: &egui::Context) -> bool {
+    let (cursor, id) = context.data(|data| {
+        (
+            data.get_temp::<usize>(scope_picker_id()),
+            data.get_temp::<egui::Id>(scope_picker_id()),
+        )
+    });
+    cursor.is_some() || id.is_some_and(|id| egui::ComboBox::is_open(context, id))
+}
+
+/// Alt+Down enters the real scope popup; plain Tab remains query completion.
+/// Keep its keyboard cursor separate from the selected, owner-qualified scope.
+fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
+    let enabled = !model.settings_open
+        && model.page.is_none()
+        && model.action_panel.is_none()
+        && model.navigation.inline_arguments.is_none()
+        && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some());
+    let id = context.data(|data| data.get_temp::<egui::Id>(scope_picker_id()));
+    let mut cursor = context.data(|data| data.get_temp::<usize>(scope_picker_id()));
+    if !enabled {
+        if id.is_some_and(|id| egui::ComboBox::is_open(context, id)) {
+            context.memory_mut(|memory| memory.close_popup());
+        }
+        cursor = None;
+    } else if id.is_some_and(|id| !egui::ComboBox::is_open(context, id)) {
+        cursor = None;
+    }
+    let composing = context.data(|data| {
+        data.get_temp::<bool>(egui::Id::new("crikey-action-ime"))
+            .unwrap_or(false)
+    }) || context.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)))
+    });
+    let enter = enabled
+        && !composing
+        && context.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+    if enter {
+        cursor = Some(
+            model
+                .navigation
+                .scopes
+                .iter()
+                .position(|choice| Some(&choice.identity) == model.navigation.selected_scope.as_ref())
+                .map_or(0, |index| index + 1),
+        );
+        if let Some(id) = id {
+            context.memory_mut(|memory| {
+                memory.request_focus(id);
+                memory.open_popup(id.with("popup"));
+            });
+        }
+    }
+    if let Some(mut index) = cursor {
+        index = index.min(model.navigation.scopes.len());
+        let mut close = false;
+        context.input_mut(|input| {
+            input.events.retain(|event| {
+                if close {
+                    return true;
+                }
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.matches_logically(egui::Modifiers::NONE) {
+                    return true;
+                }
+                match key {
+                    egui::Key::ArrowDown => index = (index + 1).min(model.navigation.scopes.len()),
+                    egui::Key::ArrowUp => index = index.saturating_sub(1),
+                    egui::Key::Enter => {
+                        commands.push(UiCommand::SetScope(
+                            index
+                                .checked_sub(1)
+                                .map(|index| model.navigation.scopes[index].identity.clone()),
+                        ));
+                        close = true;
+                    }
+                    egui::Key::Escape => close = true,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if close {
+            context.memory_mut(|memory| {
+                memory.close_popup();
+                memory.request_focus(egui::Id::new("crikey-root-search"));
+            });
+            cursor = None;
+        } else {
+            cursor = Some(index);
+        }
+    }
+    context.data_mut(|data| {
+        data.remove::<usize>(scope_picker_id());
+        if let Some(index) = cursor {
+            data.insert_temp(scope_picker_id(), index);
+        }
+    });
+}
+
 fn draw_launcher(
     context: &egui::Context,
     model: &ViewModel,
@@ -3667,6 +3887,28 @@ fn draw_launcher(
     native_web_input: bool,
 ) {
     let colors = theme::palette();
+    // Admit the query prefix through its real TextEdit before opening the
+    // scope control. Native ingress may coalesce typing, Alt+Down and picker
+    // keys; neither side may steal the other's text.
+    let mut scope_tail = if context
+        .memory(|memory| memory.focused() == Some(egui::Id::new("crikey-root-search")))
+        && !context.memory(|memory| memory.any_popup_open())
+        && scope_shortcut(Key::Named(NamedKey::ArrowDown), ModifiersState::ALT, Some(model))
+    {
+        context.input_mut(|input| {
+            let boundary = input.events.iter().position(|event| {
+                matches!(event,
+                egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, modifiers, .. }
+                    if modifiers.matches_logically(egui::Modifiers::ALT))
+            });
+            boundary.map(|index| input.events.split_off(index))
+        })
+    } else {
+        None
+    };
+    if scope_tail.is_none() {
+        scope_keyboard(context, model, commands);
+    }
     if model.page.is_some() || model.settings_open || !shows_results(model) {
         preview_render::release_texture(context);
     }
@@ -3734,7 +3976,11 @@ fn draw_launcher(
                 .inner_margin(Margin::same(theme::PANEL_MARGIN)),
         )
         .show(context, |ui| {
-            draw_query(ui, model, commands, colors);
+            draw_query(ui, model, commands, colors, scope_tail.is_some());
+            if let Some(events) = scope_tail.take() {
+                ui.input_mut(|input| input.events = events);
+                scope_keyboard(context, model, commands);
+            }
             if !model.settings_open
                 && model.page.is_none()
                 && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some())
@@ -3754,30 +4000,49 @@ fn draw_launcher(
                         if ui.button("All").clicked() {
                             commands.push(UiCommand::SetScope(None));
                         }
-                        if model.navigation.scopes.is_empty() {
-                            return;
-                        }
                     }
                     let label = if unavailable {
                         "Choose scope"
                     } else {
                         available.map_or("All", |choice| choice.label.as_str())
                     };
+                    let id = ui.make_persistent_id(egui::Id::new("root-scope"));
+                    ui.ctx().data_mut(|data| data.insert_temp(scope_picker_id(), id));
+                    let cursor = ui.ctx().data(|data| data.get_temp::<usize>(scope_picker_id()));
+                    if cursor.is_some() {
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(id);
+                            memory.open_popup(id.with("popup"));
+                        });
+                    }
                     egui::ComboBox::from_id_salt("root-scope")
                         .selected_text(label)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(selected.is_none(), "All").clicked() {
+                            if ui
+                                .selectable_label(
+                                    cursor.map_or(selected.is_none(), |index| index == 0),
+                                    "All",
+                                )
+                                .clicked()
+                            {
                                 commands.push(UiCommand::SetScope(None));
                             }
-                            for choice in model.navigation.scopes.iter() {
+                            for (index, choice) in model.navigation.scopes.iter().enumerate() {
                                 if ui
-                                    .selectable_label(selected == Some(&choice.identity), &choice.label)
+                                    .selectable_label(
+                                        cursor.map_or(selected == Some(&choice.identity), |cursor| {
+                                            cursor == index + 1
+                                        }),
+                                        &choice.label,
+                                    )
                                     .clicked()
                                 {
                                     commands.push(UiCommand::SetScope(Some(choice.identity.clone())));
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text("Alt+Down: choose scope; Up/Down: move; Enter: select; Esc: close");
                 });
             }
             if !model.settings_open && model.page.is_none() && model.navigation.inline_arguments.is_some() {
@@ -3869,7 +4134,13 @@ fn draw_launcher(
     }
 }
 
-fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand>, colors: theme::Palette) {
+fn draw_query(
+    ui: &mut egui::Ui,
+    model: &ViewModel,
+    commands: &mut Vec<UiCommand>,
+    colors: theme::Palette,
+    before_scope: bool,
+) {
     // One filled pill, no border: the field is the only thing on the canvas
     // above the list, and at [`theme::TEXT_QUERY`] the text says "type here"
     // more plainly than an outline would. The fill is a whole surface tier
@@ -3894,6 +4165,7 @@ fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand
                     .frame(false)
                     .interactive(
                         !model.settings_open
+                            && (before_scope || !scope_owns_keyboard(ui.ctx()))
                             && model.page.is_none()
                             && model.action_panel.is_none()
                             && model.navigation.inline_arguments.is_none()
@@ -3913,6 +4185,7 @@ fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand
             // event, so the user would type into a query they cannot see
             // instead of into the field the page is showing them.
             if model.page.is_some()
+                || scope_owns_keyboard(ui.ctx())
                 || model.preview.focused
                 || model.action_panel.is_some()
                 || model.navigation.inline_arguments.is_some()
@@ -6404,6 +6677,9 @@ fn draw_status(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiComman
                 ui.label(
                     RichText::new(if web_page {
                         "Tab navigate page   Esc close page"
+                    } else if !model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some()
+                    {
+                        "Alt+Down scope   Tab complete   Esc cancel"
                     } else {
                         "Up/Down navigate   Tab complete   Esc cancel"
                     })

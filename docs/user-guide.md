@@ -322,10 +322,12 @@ it does not introduce plugin score-hint ranking or change command-alias
 precedence.
 
 Choose a scope from the dropdown directly below the query: **All** or an
-owner-qualified declared scope. Scope identity includes its declaration source,
-not just its label. Changing scope retires old results and input before a fresh
-query; only that scope's capable owner receives its scope ID. Other providers
-are nonapplicable, and legacy callback arguments do not change.
+owner-qualified declared scope. From the query, press Alt+Down to open the
+picker, Up/Down to move, Enter to select, or Escape to close without changing
+scope. Tab still completes the query. Scope identity includes its declaration
+source, not just its label. Changing scope retires old results and input before
+a fresh query; only that scope's capable owner receives its scope ID. Other
+providers are nonapplicable, and legacy callback arguments do not change.
 
 Back/resume retains the exact scope source. If it is no longer available, the
 choice remains **Unavailable scope** with a notice; explicitly choose All or
