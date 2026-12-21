@@ -836,6 +836,7 @@ mod tests {
             status: None,
             default_action: Some(action("open", "Open")),
             alternate_actions: vec![action("copy", "Copy"), action("remove", "Delete permanently")],
+            deferred_preview: None,
         }
     }
 
