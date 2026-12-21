@@ -1895,6 +1895,605 @@ mod tests {
     }
 
     #[test]
+    fn private_settings_paste_keeps_event_time_ownership_through_public_focus_and_real_saves() {
+        use crate::command_preferences::{SettingsOperation, SettingsTarget};
+        use crikey_app::CommandPreferencesStore;
+        use crikey_ui::settings_management::Request;
+
+        fn center(frame: &crikey_ui::NativeUiFrame, label: &str) -> egui::Pos2 {
+            frame
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("painted hit target missing: {label}"))
+        }
+        fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+        fn safe(frame: &crikey_ui::NativeUiFrame, canary: &str, secret_key: &str) {
+            assert!(!format!("{:?}", frame.output.shapes).contains(canary));
+            for command in &frame.commands {
+                match command {
+                    UiCommand::ManageSettings(Request::Search(text)) => assert!(!text.contains(canary)),
+                    UiCommand::ManageSettings(Request::Edit { key, draft, .. }) if key != secret_key => {
+                        assert!(!draft.contains(canary));
+                    }
+                    _ => (),
+                }
+            }
+        }
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        for search_destination in [true, false] {
+            let directory = ConfigDir::new(if search_destination {
+                "private-to-search"
+            } else {
+                "private-to-public"
+            });
+            let environment = [
+                "HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "CRIKEY_CONFIG_DIR",
+                "CRIKEY_DATA_DIR",
+                "CRIKEY_CACHE_DIR",
+                "CRIKEY_STATE_DIR",
+            ]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |environment, variable| {
+                environment.set(variable, directory.root.as_os_str())
+            });
+            let directories =
+                StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+            let root = directory.root.join("packages");
+            let package = root.join("fixture");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("crikey.toml"),
+                concat!(
+                    include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+                    "\n[[configuration.field]]\nname = \"endpoint\"\ntype = \"string\"\n",
+                    "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
+                ),
+            )
+            .unwrap();
+            let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+            let public_key = format!("plugins.{}.settings.endpoint", plugin.0);
+            let secret_key = format!("plugins.{}.settings.token", plugin.0);
+            let canary = "settings-private-paste-canary";
+            let suffix = "publicsuffix";
+            let (wake, wakes) = mpsc::channel();
+            let mut worker = PreferenceWorker::spawn(
+                Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+                Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+                directories.clone(),
+                Vec::new(),
+                None,
+                vec![root],
+                move || {
+                    let _ = wake.send(());
+                },
+            )
+            .unwrap();
+            let mut jobs = crikey_app::package_jobs::PackageJobs::new(
+                directories,
+                Vec::new(),
+                None,
+                worker.package_configuration(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut model = LauncherViewModel::new();
+            model.activate();
+            model.open_settings(None);
+            let view = model.view().unwrap().0;
+            let mut management = Management::new();
+            management.search(
+                view,
+                SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+                &worker,
+                None,
+            );
+            receive(&mut management, &worker, view, &wakes);
+            // Give the earlier ordinary field a real persisted value so both
+            // pointer targeting and Undo exercise its actual TextEdit.
+            management.search(
+                view,
+                SettingsOperation::Edit {
+                    key: public_key.clone(),
+                    target: SettingsTarget::PluginUser {
+                        plugin: plugin.clone(),
+                    },
+                    draft: "old-public-value".into(),
+                },
+                &worker,
+                Some((management.panel.config, management.panel.schema)),
+            );
+            receive(&mut management, &worker, view, &wakes);
+            assert!(
+                management
+                    .panel
+                    .fields
+                    .iter()
+                    .position(|field| field.key == public_key)
+                    .unwrap()
+                    < management
+                        .panel
+                        .fields
+                        .iter()
+                        .position(|field| field.key == secret_key)
+                        .unwrap()
+            );
+            let context = create_launcher_context();
+            let mut frame = model.frame().unwrap();
+            paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            let initial = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            let mask = center(&initial, "Enter secret");
+            let destination = center(
+                &initial,
+                if search_destination {
+                    "Search settings by name, description, or plugin"
+                } else {
+                    "old-public-value"
+                },
+            );
+            paint(&context, &mut model, &management.panel, &mut frame, click(mask));
+            let private_input =
+                egui::Id::new(("managed-setting", Some(view.get()), secret_key.as_str(), true))
+                    .with("private-input");
+            assert_eq!(
+                context.memory(|memory| memory.focused()),
+                Some(private_input),
+                "the actual painted mask must own the prefix"
+            );
+            let mut events = vec![egui::Event::Paste(canary.into())];
+            events.extend(click(destination));
+            events.push(key(egui::Key::A, command));
+            events.push(egui::Event::Text(suffix.into()));
+            let routed = paint(&context, &mut model, &management.panel, &mut frame, events);
+            safe(&routed, canary, &secret_key);
+            assert!(
+                routed.output.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == suffix
+                )),
+                "only the destination's distinct suffix may paint publicly"
+            );
+
+            if search_destination {
+                let request = routed
+                    .commands
+                    .into_iter()
+                    .find_map(|command| match command {
+                        UiCommand::ManageSettings(request @ Request::Search(_)) => Some(request),
+                        _ => None,
+                    })
+                    .expect("actual Search must receive its own later text");
+                assert!(matches!(&request, Request::Search(text) if text == suffix));
+                management.request(request, view, &worker, &jobs);
+                receive(&mut management, &worker, view, &wakes);
+                // Filtering may legitimately retire the now-hidden private
+                // draft; do not retain it merely to permit a later save.
+                paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+                let undo = paint(
+                    &context,
+                    &mut model,
+                    &management.panel,
+                    &mut frame,
+                    vec![key(egui::Key::Z, command)],
+                );
+                safe(&undo, canary, &secret_key);
+                assert_eq!(directory.store().get(&secret_key), None);
+            } else {
+                let undo = paint(
+                    &context,
+                    &mut model,
+                    &management.panel,
+                    &mut frame,
+                    vec![key(egui::Key::Z, command)],
+                );
+                safe(&undo, canary, &secret_key);
+                let restored = paint(
+                    &context,
+                    &mut model,
+                    &management.panel,
+                    &mut frame,
+                    vec![key(egui::Key::A, command), egui::Event::Text(suffix.into())],
+                );
+                safe(&restored, canary, &secret_key);
+                // Saving the still-live secret proves the prefix did not just
+                // disappear. The ordinary field has its independent draft.
+                let mask = center(&restored, "••••••••");
+                paint(&context, &mut model, &management.panel, &mut frame, click(mask));
+                let save = paint(
+                    &context,
+                    &mut model,
+                    &management.panel,
+                    &mut frame,
+                    vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                );
+                safe(&save, canary, &secret_key);
+                let request = save
+                    .commands
+                    .into_iter()
+                    .find_map(|command| match command {
+                        UiCommand::ManageSettings(request @ Request::Edit { .. }) => Some(request),
+                        _ => None,
+                    })
+                    .expect("private Enter must reach the real own-file consumer");
+                assert!(matches!(&request, Request::Edit { key, draft, .. }
+                    if key == &secret_key && draft == canary));
+                management.request(request, view, &worker, &jobs);
+                receive(&mut management, &worker, view, &wakes);
+                assert_eq!(directory.store().get(&secret_key), Some(canary));
+                assert_eq!(directory.store().get(&public_key), Some("old-public-value"));
+                let acknowledged = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+                safe(&acknowledged, canary, &secret_key);
+                // A real save changes configuration authority. Preserve the
+                // ordinary draft's required explicit rebase, rather than
+                // silently authorizing it under the newer revision.
+                let rebase = center(&acknowledged, "Rebase draft");
+                let rebased = paint(&context, &mut model, &management.panel, &mut frame, click(rebase));
+                let public = center(&rebased, suffix);
+                paint(&context, &mut model, &management.panel, &mut frame, click(public));
+                let save = paint(
+                    &context,
+                    &mut model,
+                    &management.panel,
+                    &mut frame,
+                    vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                );
+                safe(&save, canary, &secret_key);
+                let request = save
+                    .commands
+                    .into_iter()
+                    .find_map(|command| match command {
+                        UiCommand::ManageSettings(request @ Request::Edit { .. }) => Some(request),
+                        _ => None,
+                    })
+                    .expect("rebased ordinary draft must save through the worker");
+                assert!(matches!(&request, Request::Edit { key, draft, .. }
+                    if key == &public_key && draft == suffix));
+                management.request(request, view, &worker, &jobs);
+                receive(&mut management, &worker, view, &wakes);
+                assert_eq!(directory.store().get(&secret_key), Some(canary));
+                assert_eq!(directory.store().get(&public_key), Some(suffix));
+            }
+            jobs.shutdown().unwrap();
+            worker.take_shutdown().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    fn settings_tab_suffix_and_private_save_receipts_follow_the_actual_focus_owner() {
+        use crate::command_preferences::SettingsOperation;
+        use crikey_app::CommandPreferencesStore;
+        use crikey_ui::settings_management::Request;
+
+        fn center(frame: &crikey_ui::NativeUiFrame, label: &str) -> egui::Pos2 {
+            frame
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing real field/control: {label}"))
+        }
+        fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+        fn key(key: egui::Key, shift: bool) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            }
+        }
+        fn apply(model: &mut LauncherViewModel, command: UiCommand, effects: &mut Vec<UiEffect>) {
+            match model.apply(command) {
+                Some(UiEffect::InputBatch {
+                    continuation,
+                    commands,
+                }) => {
+                    for command in commands {
+                        apply(model, command, effects);
+                    }
+                    if let Some(token) = continuation {
+                        model.finish_input_batch(token);
+                    }
+                }
+                Some(effect) => effects.push(effect),
+                None => (),
+            }
+        }
+        fn deliver(
+            context: &egui::Context,
+            model: &mut LauncherViewModel,
+            panel: &crikey_ui::settings_management::Panel,
+            frame: &mut crikey_ui::ViewModel,
+            events: Vec<egui::Event>,
+        ) -> (crikey_ui::NativeUiFrame, Vec<UiEffect>) {
+            let mut effects = Vec::new();
+            let mut rendered = paint(context, model, panel, frame, events);
+            for command in std::mem::take(&mut rendered.commands) {
+                apply(model, command, &mut effects);
+            }
+            // Drive the real host-receipt and egui focus-resolution turns.
+            // No synthetic focus assignment or replay of the original input.
+            for _ in 0..3 {
+                rendered = paint(context, model, panel, frame, Vec::new());
+                for command in std::mem::take(&mut rendered.commands) {
+                    apply(model, command, &mut effects);
+                }
+            }
+            (rendered, effects)
+        }
+        fn edit(effects: Vec<UiEffect>, key: &str, value: &str) -> Request {
+            effects
+                .into_iter()
+                .find_map(|effect| match effect {
+                    UiEffect::ManageSettings(request @ Request::Edit { .. }) => {
+                        assert!(matches!(&request, Request::Edit { key: actual, draft, .. }
+                        if actual == key && draft == value));
+                        Some(request)
+                    }
+                    _ => None,
+                })
+                .expect("actual editor submission must reach its host save consumer")
+        }
+
+        let directory = ConfigDir::new("tab-and-private-receipts");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, variable| {
+            environment.set(variable, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let root = directory.root.join("packages");
+        let package = root.join("fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("crikey.toml"),
+            concat!(
+                include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+                "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
+                "\n[[configuration.field]]\nname = \"endpoint\"\ntype = \"string\"\n",
+            ),
+        )
+        .unwrap();
+        let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+        let secret_key = format!("plugins.{}.settings.token", plugin.0);
+        let public_key = format!("plugins.{}.settings.endpoint", plugin.0);
+        let (wake, wakes) = mpsc::channel();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            vec![root],
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        let mut jobs = crikey_app::package_jobs::PackageJobs::new(
+            directories,
+            Vec::new(),
+            None,
+            worker.package_configuration(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.search(view, SettingsOperation::BrowsePlugin { plugin }, &worker, None);
+        receive(&mut management, &worker, view, &wakes);
+        let context = create_launcher_context();
+        let mut frame = model.frame().unwrap();
+        let initial = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        let mask = center(&initial, "Enter secret");
+        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+        let private = egui::Id::new(("managed-setting", Some(view.get()), secret_key.as_str(), true))
+            .with("private-input");
+        let public =
+            egui::Id::new(("managed-setting", Some(view.get()), public_key.as_str(), false)).with("text");
+        assert_eq!(context.memory(|memory| memory.focused()), Some(private));
+
+        let (forward, _) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![
+                key(egui::Key::Tab, false),
+                egui::Event::Text("public-after-tab".into()),
+            ],
+        );
+        assert_eq!(context.memory(|memory| memory.focused()), Some(public));
+        center(&forward, "public-after-tab");
+        let (_, effects) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![key(egui::Key::Enter, false)],
+        );
+        let request = edit(effects, &public_key, "public-after-tab");
+        assert_ne!(
+            context.memory(|memory| memory.focused()),
+            Some(public),
+            "submission retires editing focus"
+        );
+        management.request(request, view, &worker, &jobs);
+        receive(&mut management, &worker, view, &wakes);
+        let saved = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        assert_ne!(
+            context.memory(|memory| memory.focused()),
+            Some(public),
+            "matching receipt cannot restore focus"
+        );
+        assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
+        assert_eq!(directory.store().get(&secret_key), None);
+
+        let target = center(&saved, "public-after-tab");
+        deliver(&context, &mut model, &management.panel, &mut frame, click(target));
+        let (backward, _) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![
+                key(egui::Key::Tab, true),
+                egui::Event::Text("private-after-tab".into()),
+            ],
+        );
+        assert_eq!(context.memory(|memory| memory.focused()), Some(private));
+        center(&backward, "••••••••");
+        assert!(!format!("{:?}", backward.output.shapes).contains("private-after-tab"));
+        let (_, effects) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![key(egui::Key::Enter, false)],
+        );
+        let request = edit(effects, &secret_key, "private-after-tab");
+        assert_ne!(
+            context.memory(|memory| memory.focused()),
+            Some(private),
+            "private submission retires focus"
+        );
+        management.request(request, view, &worker, &jobs);
+
+        // Hold the real receipt in the worker mailbox while the user
+        // deliberately refocuses and creates a newer private draft.
+        let (pending, _) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Text("ignored-without-refocus".into())],
+        );
+        let mask = center(&pending, "••••••••");
+        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+        deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Text("-newer".into())],
+        );
+        receive(&mut management, &worker, view, &wakes);
+        let newer = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(private),
+            "an older receipt must not retire the explicitly refocused newer draft"
+        );
+        assert_eq!(directory.store().get(&secret_key), Some("private-after-tab"));
+        assert!(!format!("{:?}", newer.output.shapes).contains("private-after-tab"));
+        let rebase = center(&newer, "Rebase draft");
+        let (rebased, _) = deliver(&context, &mut model, &management.panel, &mut frame, click(rebase));
+        let mask = center(&rebased, "••••••••");
+        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+        let (_, effects) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![key(egui::Key::Enter, false)],
+        );
+        let request = edit(effects, &secret_key, "private-after-tab-newer");
+        assert_ne!(context.memory(|memory| memory.focused()), Some(private));
+        management.request(request, view, &worker, &jobs);
+        receive(&mut management, &worker, view, &wakes);
+        let (acknowledged, _) = deliver(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Text("also-ignored-without-refocus".into())],
+        );
+        assert_ne!(context.memory(|memory| memory.focused()), Some(private));
+        center(&acknowledged, "Enter secret");
+        assert_eq!(
+            directory.store().get(&secret_key),
+            Some("private-after-tab-newer")
+        );
+        assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
+        jobs.shutdown().unwrap();
+        worker.take_shutdown().unwrap().join().unwrap();
+    }
+
+    #[test]
     fn same_revision_recovery_restores_editable_settings_and_retains_ordinary_drafts() {
         use crate::command_preferences::{CompletionState, Request, SettingsOperation};
         use crikey_app::CommandPreferencesStore;
