@@ -6882,6 +6882,7 @@ mod lifecycle_tests {
                 status: None,
                 default_action: None,
                 alternate_actions: Vec::new(),
+                deferred_preview: None,
             }],
             false,
         );
@@ -7278,6 +7279,7 @@ mod label_tests {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         };
 
         assert_eq!(highlighted_label(&row, theme::palette()).text, "(unnamed result)");
@@ -7307,6 +7309,7 @@ mod label_tests {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         };
 
         assert_eq!(highlighted_label(&row, theme::palette()).text, "café");
@@ -7599,6 +7602,7 @@ mod window_geometry_tests {
                 status: None,
                 default_action: None,
                 alternate_actions: Vec::new(),
+                deferred_preview: None,
             })
             .collect();
         ViewModel {
@@ -9709,6 +9713,7 @@ mod preview_admission_tests {
                 status: None,
                 default_action: None,
                 alternate_actions: Vec::new(),
+                deferred_preview: None,
             }],
             false,
         );
