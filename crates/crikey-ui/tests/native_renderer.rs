@@ -56,6 +56,7 @@ fn result_row(index: usize) -> ResultRow {
         status: None,
         default_action: None,
         alternate_actions: Vec::new(),
+        deferred_preview: None,
     }
 }
 

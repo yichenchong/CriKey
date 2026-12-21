@@ -53,6 +53,14 @@ pub use native::{
 /// the one the renderer is built against.
 pub use wgpu;
 
+/// The publication that declared a selected-only deferred preview.
+/// Provider caches validate this source; they never announce UI admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSource {
+    Catalog,
+    Suggestion,
+}
+
 /// One row in the result list (spec 6.4).
 #[derive(Debug, Clone)]
 pub struct ResultRow {
@@ -61,6 +69,7 @@ pub struct ResultRow {
     pub item: ItemId,
     pub label: String,
     pub description: String,
+    pub deferred_preview: Option<PreviewSource>,
     /// What the producing plugin or backend said about this item's icon, which
     /// only the platform that wrote it can interpret (spec 10.1).
     pub icon_reference: Option<String>,
@@ -975,6 +984,17 @@ impl LauncherViewModel {
 
         let rows: Vec<ResultRow> = if self.query.is_empty() { Vec::new() } else { rows };
         let selected = self.resolve_selection(&rows, generation);
+        if self.rows.get(self.selected).map(|row| row.deferred_preview)
+            != rows.get(selected).map(|row| row.deferred_preview)
+        {
+            // Provider publications precede native command reduction. Retire
+            // old-frame link admission now, not at the later service sync.
+            // This changes preview semantics, not logical result selection.
+            self.preview.status = None;
+            self.preview.link_target = None;
+            self.preview.focused = false;
+            self.preview.detail = false;
+        }
         // The first ordinary query publication replaces a prior generation,
         // not a choice already painted for this query. Its generation/index
         // already drive native follow, including direct provider first answers.

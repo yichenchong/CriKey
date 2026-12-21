@@ -96,6 +96,73 @@ class IdleExit(CatalogOnly):
         return super().build_catalog()
 
 
+class UnsupportedCatalog(Plugin):
+    """Marked static catalog remains executable without preview negotiation."""
+
+    def start(self):
+        import pathlib
+
+        self.root = pathlib.Path(
+            pathlib.Path(__file__).with_name("preview-witness-directory")
+            .read_text(encoding="utf-8"))
+        self.pid = os.getpid()
+        with (self.root / "starts").open("a") as log:
+            log.write(str(self.pid) + "\n")
+
+    def build_catalog(self):
+        import sys
+        from crikey_sdk import Action
+
+        # A real host-mediated action does not need to revive the catalog child.
+        return [Item(
+            stable_id="text", label="Publication text",
+            target=sys.executable.replace("%", "%25"),
+            description="Catalog detail", preview_deferred=True,
+            metadata={
+                "application.argument.count": "3",
+                "application.argument.0": "-c",
+                "application.argument.1": (
+                    "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('ordinary execution')"),
+                "application.argument.2": str(self.root / "ordinary-executed"),
+            },
+            actions=[Action("crikey.application.launch", "Launch", execution_policy="host-mediated")])]
+
+
+class DeferredPublication(UnsupportedCatalog):
+    """A later suggestion changes preview semantics, not selected identity."""
+
+    def build_catalog(self):
+        result = super().build_catalog()
+        result[0].preview_deferred = False
+        return result + [Item(
+            stable_id="unmatched", label="Other catalog entry",
+            target="other", preview_deferred=True)]
+
+    def suggest(self, query, context):
+        import time
+
+        (self.root / "suggest-started").write_text(str(self.pid))
+        while not (self.root / "suggest-release").exists():
+            if context.cancelled:
+                return
+            time.sleep(0.001)
+        from crikey_sdk import Action
+        item = Item(
+            stable_id="text", label="Publication text", target="frozen target",
+            preview_deferred=True,
+            actions=[Action("primary", "Primary", execution_policy="plugin")])
+        if (self.root / "suggest-metadata").exists():
+            item.preview_deferred = False
+            item.description = "Suggestion metadata"
+        context.emit(item)
+
+    def preview(self, item, context):
+        assert os.getpid() == self.pid
+        with (self.root / "preview-calls").open("a") as log:
+            log.write(item.stable_id + "\n")
+        return Preview(text=f"Publication preview from {self.pid}")
+
+
 class HandoffPreview(Plugin):
     """Filesystem barriers expose real cancellation versus callback retirement."""
 
