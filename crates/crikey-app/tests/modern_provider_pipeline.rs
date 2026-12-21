@@ -1424,7 +1424,11 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 modern.take_outcome().filter(|frame| {
                     frame.generation == generation
                         && !frame.pending_plugins
-                        && frame.rows.iter().any(|row| row.item == item.stable_id)
+                        && frame.rows.iter().any(|row| {
+                            row.source
+                                .as_ref()
+                                .is_some_and(|source| source.owner == owner && source.item == item.stable_id)
+                        })
                 })
             });
             model.publish(generation, outcome.rows.to_vec(), false);
@@ -1474,10 +1478,12 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 modern.take_outcome().filter(|frame| {
                     frame.generation == generation
                         && !frame.pending_plugins
-                        && frame
-                            .rows
-                            .iter()
-                            .any(|row| row.item == item.stable_id && row.deferred_preview.is_none())
+                        && frame.rows.iter().any(|row| {
+                            row.source
+                                .as_ref()
+                                .is_some_and(|source| source.owner == owner && source.item == item.stable_id)
+                                && row.deferred_preview.is_none()
+                        })
                 })
             });
             // The producer cache has changed, but this row is not admitted yet.

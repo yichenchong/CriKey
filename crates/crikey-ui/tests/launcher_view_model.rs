@@ -2790,7 +2790,7 @@ fn admitted_preview_declaration_retires_queued_links_before_service_synchronizat
         // This click was queued from the old frame. The real host reduces it
         // after publishing provider rows and before synchronizing previews.
         let queued_click = UiCommand::OpenPreviewLink {
-            target,
+            target: Box::new(target),
             url: "https://example.org/".into(),
         };
         selected.deferred_preview = after;

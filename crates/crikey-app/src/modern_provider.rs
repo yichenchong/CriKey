@@ -4208,7 +4208,7 @@ mod preview_origin_tests {
         let generation = Generation::from_raw(1);
         model.begin_generation(generation);
         let row = |id: &str| ResultRow {
-            deferred_preview: Some(crikey_ui::PreviewSource::Suggestion),
+            deferred_preview: Some(crikey_ui::PreviewSource::Catalog),
             target: crikey_ui::ActionTarget::Result {
                 owner: preview_owner.clone(),
                 item: ItemId(id.into()),
@@ -4233,6 +4233,11 @@ mod preview_origin_tests {
         };
         model.publish(generation, vec![row("handoff")], false);
         service.synchronize(&mut model, &search);
+        assert_eq!(
+            model.frame().unwrap().preview.status,
+            Some(crikey_ui::PreviewStatus::Loading),
+            "catalog-only rows must admit their actual catalog producer before waiting for entry"
+        );
         wait_for(|| root.join("preview-entered").exists());
         let receipt = endpoint
             .submit_declared_command_with_receipt(declaration, &action_source, Some("other owner"))
