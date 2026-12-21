@@ -1303,6 +1303,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 hotkeys.reconcile(Arc::clone(&registry), Arc::clone(&preferences), Some(activation));
                 hotkey_inputs = Some(inputs);
             }
+            // Retain recovery until this turn's native command and residency
+            // disposition have settled. A refusal can arrive on CloseRequested
+            // itself, while the native session still reports visible.
+            let mut hotkey_recovery = None;
             if let Some(report) = hotkeys.take_report() {
                 for (owner, status) in &report.bindings {
                     if let Some(problem) = &status.problem {
@@ -1311,17 +1315,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                             status.requested, status.active
                         );
                         eprintln!("crikey: {message}");
-                        view_model.set_navigation_notice(message);
                         if *owner == crikey_app::BindingOwner::Launcher && status.active.is_none() {
-                            let diagnostic = settings::surface_hotkey_failure(
-                                &mut view_model,
-                                status.requested.as_deref().unwrap_or("none"),
-                                &format!("{problem:?}"),
-                            );
-                            if let Err(error) = append_startup_log(&diagnostic) {
-                                eprintln!("crikey: startup log failed: {error}");
-                            }
+                            hotkey_recovery = Some(status.clone());
                         }
+                        view_model.set_navigation_notice(message);
                     }
                 }
                 for failure in &report.cleanup_failures {
@@ -1449,12 +1446,15 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     // A rapid off/on hotkey pair may supersede the queued
                     // dismissal. Reset the old session before opening the new
                     // one so its query and rows cannot cross the boundary.
-                    if prepared_activation {
-                        prepared_activation = false;
-                    } else {
+                    if !prepared_activation {
                         retained.explicit_input = None;
-                        activate_launcher_session(&mut search, &mut view_model, &mut web_page);
                     }
+                    finish_launcher_activation(
+                        &mut search,
+                        &mut view_model,
+                        &mut web_page,
+                        &mut prepared_activation,
+                    );
                     // A new session searches from cold. Within one burst of
                     // typing the filesystem is effectively still, but between
                     // two sessions the user has had time to create the file
@@ -2047,6 +2047,24 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             if quit_after_history_reset && !ranking_reset_pending {
                 let _ = render_handle.request_exit();
             }
+            if !quit_after_history_reset {
+                if let Some(status) = hotkey_recovery {
+                    if let Some(diagnostic) = recover_launcher_hotkey(
+                        &mut search,
+                        &mut view_model,
+                        &mut web_page,
+                        (&crikey_app::BindingOwner::Launcher, &status),
+                        render_handle.is_visible(),
+                        &mut prepared_activation,
+                        || render_handle.request_activation(),
+                    ) {
+                        view_model.set_navigation_notice(diagnostic.clone());
+                        if let Err(error) = append_startup_log(&diagnostic) {
+                            eprintln!("crikey: startup log failed: {error}");
+                        }
+                    }
+                }
+            }
 
             command_projection_dirty |= command_projection_revision != search.command_snapshot().revision;
             let management_revision = (
@@ -2304,6 +2322,49 @@ impl WebPageRuntime {
     fn close(&mut self, _reason: &str) {}
 }
 
+/// Registration is process-scoped and can finish after the initial window was
+/// dismissed. Prepare the recovery session before requesting native activation,
+/// so its queued Activated event must not reset the focused Settings route.
+fn recover_launcher_hotkey(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+    binding: (&crikey_app::BindingOwner, &crikey_app::BindingStatus),
+    visible: bool,
+    prepared_activation: &mut bool,
+    request_activation: impl FnOnce() -> Result<(), crikey_ui::RendererError>,
+) -> Option<String> {
+    let (owner, status) = binding;
+    if *owner != crikey_app::BindingOwner::Launcher || status.active.is_some() {
+        return None;
+    }
+    let problem = status.problem.as_ref()?;
+    if !visible {
+        activate_launcher_session(search, view_model, web_page);
+        match request_activation() {
+            Ok(()) => *prepared_activation = true,
+            Err(error) => eprintln!("crikey: shortcut recovery activation failed: {error}"),
+        }
+    }
+    let previous = view_model.view();
+    let diagnostic = settings::surface_hotkey_failure(
+        view_model,
+        status.requested.as_deref().unwrap_or("none"),
+        &format!("{problem:?}"),
+    );
+    // A visible custom page may refuse replacement at the navigation bound.
+    // Close its real resources only after Settings actually took ownership.
+    if view_model.view() != previous
+        && view_model
+            .view()
+            .is_some_and(|(_, kind)| kind == crikey_ui::ViewKind::Settings)
+    {
+        web_page.close("shortcut recovery opened settings");
+        search.close_page();
+    }
+    Some(diagnostic)
+}
+
 fn open_shortcut_settings(
     search: &mut SearchService,
     view_model: &mut LauncherViewModel,
@@ -2347,6 +2408,19 @@ fn open_shortcut_input(
     retained.explicit_input = Some(row);
     // The ordinary query effect keeps every search and catalog generation aligned.
     Some(query)
+}
+
+fn finish_launcher_activation(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+    prepared_activation: &mut bool,
+) {
+    if *prepared_activation {
+        *prepared_activation = false;
+    } else {
+        activate_launcher_session(search, view_model, web_page);
+    }
 }
 
 fn activate_launcher_session(
@@ -4025,6 +4099,177 @@ mod tests {
         }
     }
 
+    fn refused_launcher_binding() -> crikey_app::BindingStatus {
+        crikey_app::BindingStatus {
+            requested: Some("Ctrl+Alt+Space".into()),
+            active: None,
+            problem: Some(crikey_app::HotkeyProblem::Unavailable),
+        }
+    }
+
+    #[test]
+    fn initial_shortcut_refusal_after_dismissal_activates_focused_recovery_once() {
+        for refusal_on_dismissal_turn in [false, true] {
+            assert_initial_shortcut_refusal_recovers(refusal_on_dismissal_turn);
+        }
+    }
+
+    fn assert_initial_shortcut_refusal_recovers(refusal_on_dismissal_turn: bool) {
+        use std::{cell::Cell, sync::mpsc, time::Duration};
+
+        struct RefusingService {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl crikey_platform::HotkeyService for RefusingService {
+            fn register(&mut self, _: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err(crikey_core::CoreError::Invalid("approval declined".into()))
+            }
+            fn unregister(&mut self, _: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                Ok(())
+            }
+            fn set_activation_handler(&mut self, _: Option<crikey_platform::HotkeyActivationHandler>) {}
+        }
+
+        let runtime = Arc::new(PageRuntime::default());
+        let mut search = page_service(&runtime);
+        let mut model = LauncherViewModel::new();
+        let mut web = web_page_runtime();
+        model.set_settings(settings::rows(None));
+        model.activate();
+        let (entered, entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let mut hotkeys = crikey_app::CommandHotkeys::new(
+            move || {
+                Ok(Box::new(RefusingService {
+                    entered,
+                    release: released,
+                }))
+            },
+            move || {
+                let _ = wake.send(NativeLauncherEvent::ActionCompletion);
+            },
+        );
+        hotkeys.reconcile(
+            search.command_snapshot(),
+            search.command_preferences_snapshot(),
+            Some("Ctrl+Alt+Space".into()),
+        );
+        entries.recv_timeout(Duration::from_secs(3)).unwrap();
+        if !refusal_on_dismissal_turn {
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::Dismiss),
+                Some(UiEffect::Dismissed)
+            );
+            web.close("launcher was dismissed");
+            search.close_page();
+            assert!(model.frame().is_none());
+        }
+        assert!(hotkeys
+            .active_binding(&crikey_app::BindingOwner::Launcher)
+            .is_none());
+        release.send(()).unwrap();
+        assert_eq!(
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap(),
+            NativeLauncherEvent::ActionCompletion
+        );
+        let report = hotkeys.take_report().unwrap();
+        let status = &report.bindings[&crikey_app::BindingOwner::Launcher];
+        assert!(status.active.is_none());
+        assert!(status.problem.is_some());
+        if refusal_on_dismissal_turn {
+            // The report was consumed at the start of a CloseRequested turn,
+            // before native Dismiss and its Hide disposition run. Recovery
+            // must use the settled visibility, not this earlier visible state.
+            assert!(model.frame().is_some());
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::Dismiss),
+                Some(UiEffect::Dismissed)
+            );
+            web.close("launcher was dismissed");
+            search.close_page();
+            assert!(model.frame().is_none());
+        }
+
+        let activations = Cell::new(0);
+        let (activate, activated) = mpsc::channel();
+        let mut prepared = false;
+        let diagnostic = recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, status),
+            false,
+            &mut prepared,
+            || {
+                activations.set(activations.get() + 1);
+                activate.send(NativeLauncherEvent::Activated).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(diagnostic.contains("approval declined"));
+        assert!(prepared);
+        let recovery_view = model.view();
+        assert_eq!(activated.try_recv().unwrap(), NativeLauncherEvent::Activated);
+        // Consume the same prepared-session branch as native Activated. No
+        // manual model activation may supply the side effect under test.
+        finish_launcher_activation(&mut search, &mut model, &mut web, &mut prepared);
+        assert!(!prepared);
+        assert_eq!(model.view(), recovery_view);
+        let frame = model.frame().expect("recovery owes a visible frame");
+        assert_eq!(
+            frame.settings_focus.as_deref(),
+            Some(crikey_config::KEY_ACTIVATION_HOTKEY)
+        );
+        assert!(frame.settings_open);
+        let context = crikey_ui::create_launcher_context();
+        let paint = crikey_ui::build_launcher_frame(&context, Default::default(), &frame);
+        assert!(
+            format!("{:?}", paint.output.shapes).contains("Activation hotkey"),
+            "the recovery control must actually paint"
+        );
+        assert!(
+            context.memory(|memory| memory.focused()).is_some(),
+            "the focused recovery editor must accept keyboard input"
+        );
+
+        // Command-only failures and failed replacement with an old launcher
+        // binding must not reopen a launcher the user subsequently dismisses.
+        model.apply(crikey_ui::UiCommand::Dismiss);
+        let unrelated = crikey_app::BindingOwner::Command(crikey_core::CommandRef {
+            provider_id: PluginId("test.page".into()),
+            command_id: "other".into(),
+        });
+        let mut replacement = status.clone();
+        replacement.active = Some("Ctrl+Space".into());
+        for (owner, status) in [
+            (&unrelated, status),
+            (&crikey_app::BindingOwner::Launcher, &replacement),
+        ] {
+            assert!(recover_launcher_hotkey(
+                &mut search,
+                &mut model,
+                &mut web,
+                (owner, status),
+                false,
+                &mut prepared,
+                || {
+                    activations.set(activations.get() + 1);
+                    Ok(())
+                },
+            )
+            .is_none());
+        }
+        assert_eq!(activations.get(), 1);
+        assert!(model.frame().is_none());
+        assert!(!prepared);
+        assert!(hotkeys.shutdown().is_empty());
+    }
+
     #[test]
     fn settings_shortcut_at_navigation_limit_preserves_the_live_page_until_admitted() {
         let runtime = Arc::new(PageRuntime::default());
@@ -4070,6 +4315,18 @@ mod tests {
             ))
         ));
         assert!(!open_shortcut_settings(&mut search, &mut model, &mut web));
+        let mut prepared = false;
+        assert!(recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, &refused_launcher_binding()),
+            true,
+            &mut prepared,
+            || panic!("visible recovery must not request another activation"),
+        )
+        .is_some());
+        assert!(!prepared);
         assert_eq!(model.view(), view);
         assert_eq!(search.page_owner(), Some(page.clone()));
         assert_eq!(model.page().unwrap().page_id, page.1);
@@ -4097,7 +4354,16 @@ mod tests {
         };
         open_plugin_page(&mut search, &mut model, &mut web, &plugin, &page_id, (800, 600)).unwrap();
         let closes = *runtime.closes.lock().unwrap();
-        assert!(open_shortcut_settings(&mut search, &mut model, &mut web));
+        assert!(recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, &refused_launcher_binding()),
+            true,
+            &mut prepared,
+            || panic!("visible recovery must not request another activation"),
+        )
+        .is_some());
         assert!(search.page_owner().is_none());
         assert!(model.page().is_none());
         assert_eq!(*runtime.closes.lock().unwrap(), closes + 1);
