@@ -50,6 +50,10 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
     let mut composing = context.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
     let mut submitted = false;
     let mut consumed_text_key = false;
+    let native = context.data_mut(|data| {
+        data.remove_temp::<NativeNavigationInput>(native_navigation_input_id())
+            .unwrap_or_default()
+    });
     context.input_mut(|input| {
         let mut retained = 0;
         for index in 0..input.events.len() {
@@ -69,8 +73,8 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                 egui::Event::Ime(egui::ImeEvent::Preedit(text)) => composing |= !text.is_empty(),
                 egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => composing = false,
                 egui::Event::Key { key, modifiers, pressed: true, .. } if !submitted => {
-                    let platform_modifiers = egui_navigation_modifiers(*modifiers);
-                    if platform_modifiers.ctrl && platform_modifiers.alt && altgr_text { break 'keep true; }
+                    let platform_modifiers = native.modifiers(index, *modifiers);
+                    if platform_modifiers.ctrl && platform_modifiers.alt && native.text(index, altgr_text) { break 'keep true; }
                     let key_name = match *key {
                         egui::Key::ArrowUp => "Up",
                         egui::Key::ArrowDown => "Down",
@@ -99,10 +103,10 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                                 collection = true;
                             }
                             commands.push(command);
-                            consumed_text_key = !modifiers.ctrl
+                            consumed_text_key = native.text(index, !modifiers.ctrl
                                 && !modifiers.command
                                 && !modifiers.mac_cmd
-                                && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
+                                && (*key == egui::Key::Space || key.symbol_or_name().len() == 1));
                             break 'keep false;
                         }
                     }

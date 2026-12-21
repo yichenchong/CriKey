@@ -340,6 +340,71 @@ pub fn build_launcher_frame(context: &egui::Context, input: RawInput, model: &Vi
     )
 }
 
+// Indexed alongside the unmodified egui stream, never exposed to document
+// editors. egui-winit 0.29.1 intentionally drops Super off macOS.
+#[derive(Clone, Default)]
+struct NativeNavigationInput(Vec<(usize, crikey_platform::Modifiers, bool)>);
+
+impl NativeNavigationInput {
+    fn record(&mut self, events: &[egui::Event], start: usize, modifiers: ModifiersState) {
+        for (index, event) in events.iter().enumerate().skip(start) {
+            if matches!(event, egui::Event::Key { .. }) {
+                self.0.push((
+                    index,
+                    crikey_platform::Modifiers {
+                        ctrl: modifiers.control_key(),
+                        alt: modifiers.alt_key(),
+                        shift: modifiers.shift_key(),
+                        meta: modifiers.super_key(),
+                    },
+                    // Only Text emitted by this adapter call belongs to the
+                    // Key. Raw KeyEvent.text can be suppressed by egui-winit.
+                    matches!(events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control())),
+                ));
+            }
+        }
+    }
+
+    fn modifiers(&self, index: usize, fallback: egui::Modifiers) -> crikey_platform::Modifiers {
+        self.0.iter().find(|entry| entry.0 == index).map_or_else(
+            || action_render::egui_navigation_modifiers(fallback),
+            |entry| entry.1,
+        )
+    }
+
+    fn text(&self, index: usize, fallback: bool) -> bool {
+        self.0
+            .iter()
+            .find(|entry| entry.0 == index)
+            .map_or(fallback, |entry| entry.2)
+    }
+
+    fn append(&mut self, other: &mut Self, offset: usize) {
+        self.0.extend(
+            other
+                .0
+                .drain(..)
+                .map(|(index, modifiers, text)| (index + offset, modifiers, text)),
+        );
+    }
+
+    fn tail(&mut self, start: usize, end: usize) -> Self {
+        let tail = Self(
+            self.0
+                .iter()
+                .filter(|entry| entry.0 >= start)
+                .map(|&(index, modifiers, text)| (index - start, modifiers, text))
+                .collect(),
+        );
+        self.0.retain(|entry| entry.0 < end);
+        tail
+    }
+}
+
+fn native_navigation_input_id() -> egui::Id {
+    egui::Id::new("crikey-native-navigation-input")
+}
+
 #[derive(Clone)]
 struct DeferredActionInput {
     token: u64,
@@ -348,6 +413,7 @@ struct DeferredActionInput {
     settings_owner: Option<crate::settings_management::FocusOwner>,
     typed_focus: Option<egui::Id>,
     events: Vec<egui::Event>,
+    native: NativeNavigationInput,
     navigation: Arc<crate::navigation::CompiledNavigation>,
     focus: Option<egui::Id>,
     focus_lifetime: Option<crate::ViewId>,
@@ -366,6 +432,7 @@ fn clear_action_input(context: &egui::Context) {
         data.remove::<Option<DeferredActionInput>>(action_input_queue());
         data.remove::<u64>(action_input_queue());
         data.remove::<bool>(egui::Id::new("crikey-action-ime"));
+        data.remove::<NativeNavigationInput>(native_navigation_input_id());
     });
 }
 
@@ -375,6 +442,7 @@ fn prepare_action_input(
     context: &egui::Context,
     input: &mut RawInput,
     model: &ViewModel,
+    native: &mut NativeNavigationInput,
 ) -> (Option<UiCommand>, bool, bool) {
     let editor = egui::Id::new("crikey-action-search");
     let navigation = context
@@ -431,6 +499,7 @@ fn prepare_action_input(
                 typed: model.navigation.inline_arguments.as_ref(),
             });
         if valid {
+            pending.native.append(native, pending.events.len());
             pending.events.append(&mut input.events);
             let new_editor = model.settings_open && owner.view != pending.source.view
                 || owner.typed.is_some() && owner.typed != pending.source.typed;
@@ -458,6 +527,7 @@ fn prepare_action_input(
                 context.memory_mut(|memory| memory.request_focus(query_edit_id()));
             }
             input.events = pending.events;
+            *native = pending.native;
             resumed = true;
         } else {
             // Only the obsolete suffix is retired. Distinct newer keys were
@@ -514,12 +584,13 @@ fn prepare_action_input(
             } if !composing => {
                 // AltGr belongs to this key's text, not unrelated typing later
                 // in the same coalesced native batch.
-                let altgr_text = matches!(input.events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control()));
-                if modifiers.ctrl && modifiers.alt && altgr_text {
+                let platform = native.modifiers(index, *modifiers);
+                let altgr_text = native.text(index, matches!(input.events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control())));
+                if platform.ctrl && platform.alt && altgr_text {
                     continue;
                 }
                 let Some(command) =
-                    deferred_navigation_key(context, *key, *modifiers, model, &navigation, owner)
+                    deferred_navigation_key(context, *key, platform, model, &navigation, owner)
                 else {
                     continue;
                 };
@@ -532,10 +603,13 @@ fn prepare_action_input(
                 ) {
                     break;
                 }
-                let text_key = !modifiers.ctrl
-                    && !modifiers.command
-                    && !modifiers.mac_cmd
-                    && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
+                let text_key = native.text(
+                    index,
+                    !modifiers.ctrl
+                        && !modifiers.command
+                        && !modifiers.mac_cmd
+                        && (*key == egui::Key::Space || key.symbol_or_name().len() == 1),
+                );
                 boundary = Some((index, command, text_key));
                 break;
             }
@@ -548,7 +622,9 @@ fn prepare_action_input(
     // egui-winit emits a printable key's Text immediately after its Key.
     // Both belong to the consumed shortcut, not to the receipt's editor tail.
     let paired_text = text_key && matches!(input.events.get(index + 1), Some(egui::Event::Text(_)));
-    let events = input.events.split_off(index + 1 + usize::from(paired_text));
+    let tail_start = index + 1 + usize::from(paired_text);
+    let events = input.events.split_off(tail_start);
+    let tail_native = native.tail(tail_start, index);
     input.events.truncate(index);
     if !events.is_empty() {
         static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
@@ -573,6 +649,7 @@ fn prepare_action_input(
                     settings_owner,
                     typed_focus: model.navigation.inline_arguments.as_ref().and(focus),
                     events,
+                    native: tail_native,
                     navigation: navigation.clone(),
                     focus,
                     focus_lifetime: model.navigation.focus_lifetime,
@@ -608,8 +685,13 @@ fn build_launcher_frame_with_transparency(
             pointer.position = previous_position;
         }
     }
+    let mut native = context.data_mut(|data| {
+        data.remove_temp::<NativeNavigationInput>(native_navigation_input_id())
+            .unwrap_or_default()
+    });
     let (action_boundary, waiting_for_input, resumed_input) =
-        prepare_action_input(context, &mut input, model);
+        prepare_action_input(context, &mut input, model, &mut native);
+    context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
     // Continuations may transfer keyboard ownership from Actions back to the
     // query before egui runs. Preserve that admitted owner, not the retired
     // editor that held focus before the host receipt was consumed.
@@ -754,6 +836,7 @@ fn build_launcher_frame_with_transparency(
             }];
         }
     }
+    context.data_mut(|data| data.remove::<NativeNavigationInput>(native_navigation_input_id()));
     NativeUiFrame { output, commands }
 }
 
@@ -2540,9 +2623,18 @@ where
                 WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
             );
             if (command.is_none() && !web_consumed && !ime_owned_action_key) || pointer_position_changed {
+                let start = graphics.egui_state.egui_input_mut().events.len();
                 let response = graphics
                     .egui_state
                     .on_window_event(graphics.window.as_ref(), &event);
+                if matches!(&event, WindowEvent::KeyboardInput { .. }) {
+                    let events = &graphics.egui_state.egui_input_mut().events;
+                    graphics.egui_context.data_mut(|data| {
+                        let native = data
+                            .get_temp_mut_or_default::<NativeNavigationInput>(native_navigation_input_id());
+                        native.record(events, start, self.modifiers);
+                    });
+                }
                 // RedrawRequested is serviced below, not another redraw request.
                 if response.repaint
                     && !matches!(&event, WindowEvent::RedrawRequested)
@@ -4198,7 +4290,7 @@ fn navigation_command(action: crate::navigation::NavigationAction, model: &ViewM
 fn deferred_navigation_key(
     context: &egui::Context,
     key: egui::Key,
-    modifiers: egui::Modifiers,
+    modifiers: crikey_platform::Modifiers,
     model: &ViewModel,
     navigation: &crate::navigation::CompiledNavigation,
     owner: crate::navigation::NavigationOwner,
@@ -4206,7 +4298,7 @@ fn deferred_navigation_key(
     if egui_popup_open(context) {
         return None;
     }
-    let platform = action_render::egui_navigation_modifiers(modifiers);
+    let platform = modifiers;
     let mut native = ModifiersState::empty();
     native.set(ModifiersState::CONTROL, platform.ctrl);
     native.set(ModifiersState::ALT, platform.alt);
@@ -8415,6 +8507,467 @@ mod window_geometry_tests {
             !with_overlay(&mailbox, 7, &view("term", false)).settings_open,
             "closing the surface is the host's to say, and it sticks"
         );
+    }
+
+    #[test]
+    fn native_super_cancel_survives_actions_host_batches_without_execution() {
+        use crate::navigation::{CompiledNavigation, NavigationStyle};
+
+        fn apply(
+            launcher: &mut crate::LauncherViewModel,
+            command: UiCommand,
+            effects: &mut Vec<crate::UiEffect>,
+        ) {
+            match launcher.apply(command) {
+                Some(crate::UiEffect::InputBatch {
+                    continuation,
+                    commands,
+                }) => {
+                    for command in commands {
+                        apply(launcher, command, effects);
+                    }
+                    if let Some(token) = continuation {
+                        launcher.finish_input_batch(token);
+                    }
+                }
+                Some(effect) => effects.push(effect),
+                None => {}
+            }
+        }
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 640.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            // Faithful Linux/Windows egui-winit 0.29.1 output: Super
+            // affects neither mac_cmd nor command, and Enter emits no Text.
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (activate, name) in [(egui::Key::Enter, "Enter"), (egui::Key::F8, "F8")] {
+            for prefix in [false, true] {
+                let context = create_launcher_context();
+                set_launcher_navigation(
+                    &context,
+                    Arc::new(
+                        CompiledNavigation::compile(
+                            NavigationStyle::Default,
+                            &format!(r#"{{"activate":["{name}"],"cancel":["Meta+{name}"]}}"#),
+                        )
+                        .unwrap(),
+                    ),
+                );
+                let mut row = view_with_rows(1).rows[0].clone();
+                row.default_action = Some(crikey_core::Action {
+                    action_id: crikey_core::ActionId("run".into()),
+                    label: "Run".into(),
+                    description: String::new(),
+                    applicable_categories: Vec::new(),
+                    icon_reference: None,
+                    execution_policy: crikey_core::ExecutionPolicy::Plugin,
+                });
+                let target = row.target.clone();
+                let mut launcher = crate::LauncherViewModel::new();
+                launcher.activate();
+                launcher.apply(UiCommand::SetQuery("q".into()));
+                launcher.begin_generation(crikey_core::Generation::from_raw(1));
+                launcher.publish(crikey_core::Generation::from_raw(1), vec![row], false);
+                launcher.apply(UiCommand::ShowActions);
+                let mut view = launcher.frame().unwrap();
+                build_launcher_frame(&context, input(vec![]), &view);
+                assert_eq!(
+                    context.memory(|memory| memory.focused()),
+                    Some(action_search_id())
+                );
+
+                let mut events = Vec::new();
+                let mut native = NativeNavigationInput::default();
+                if prefix {
+                    events.push(key(egui::Key::ArrowDown));
+                    native.record(&events, 0, ModifiersState::empty());
+                }
+                let cancel_index = events.len();
+                events.push(key(activate));
+                // This is the same adapter recording operation used immediately
+                // after on_window_event, before another ModifiersChanged arrives.
+                native.record(&events, cancel_index, ModifiersState::SUPER);
+                let activation_index = events.len();
+                events.push(key(activate));
+                native.record(&events, activation_index, ModifiersState::empty());
+                context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+                let mut effects = Vec::new();
+                let frame = build_launcher_frame(&context, input(events), &view);
+                for command in frame.commands {
+                    apply(&mut launcher, command, &mut effects);
+                }
+                assert!(
+                    effects.is_empty(),
+                    "Cancel must never execute: {name}, prefix={prefix}"
+                );
+                if prefix {
+                    view = launcher.frame().unwrap();
+                    assert!(view.action_panel.is_some());
+                    let frame = build_launcher_frame(&context, input(vec![]), &view);
+                    for command in frame.commands {
+                        apply(&mut launcher, command, &mut effects);
+                    }
+                }
+                assert!(effects.is_empty(), "deferred Cancel must never execute");
+                view = launcher.frame().unwrap();
+                assert!(view.action_panel.is_none());
+                let frame = build_launcher_frame(&context, input(vec![]), &view);
+                for command in frame.commands {
+                    apply(&mut launcher, command, &mut effects);
+                }
+                assert_eq!(effects.len(), 1, "the later plain key executes exactly once");
+                assert!(matches!(
+                    (&effects[0], &target),
+                    (crate::UiEffect::Execute { owner, item, action }, crate::ActionTarget::Result { owner: expected_owner, item: expected_item })
+                        if owner == expected_owner && item == expected_item && action.0 == "run"
+                ));
+                // frame() emits only dirty projections. Repaint the retained
+                // host view even if executing did not publish another frame.
+                if let Some(current) = launcher.frame() {
+                    view = current;
+                }
+                let frame = build_launcher_frame(&context, input(vec![]), &view);
+                for command in frame.commands {
+                    apply(&mut launcher, command, &mut effects);
+                }
+                assert_eq!(effects.len(), 1, "repaint cannot replay activation");
+            }
+        }
+    }
+
+    #[test]
+    fn native_actions_retire_only_adapter_paired_text_and_preserve_emacs_paging() {
+        use crate::navigation::{CompiledNavigation, NavigationStyle};
+        fn apply(
+            launcher: &mut crate::LauncherViewModel,
+            command: UiCommand,
+            effects: &mut Vec<crate::UiEffect>,
+        ) {
+            match launcher.apply(command) {
+                Some(crate::UiEffect::InputBatch {
+                    continuation,
+                    commands,
+                }) => {
+                    for command in commands {
+                        apply(launcher, command, effects);
+                    }
+                    if let Some(token) = continuation {
+                        launcher.finish_input_batch(token);
+                    }
+                }
+                Some(effect) => effects.push(effect),
+                None => {}
+            }
+        }
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 640.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        for cancel in [true, false] {
+            for prefix in [false, true] {
+                let context = create_launcher_context();
+                set_launcher_navigation(
+                    &context,
+                    Arc::new(
+                        CompiledNavigation::compile(NavigationStyle::Emacs, r#"{"cancel":["Meta+J"]}"#)
+                            .unwrap(),
+                    ),
+                );
+                let mut row = view_with_rows(1).rows[0].clone();
+                let action = |index| crikey_core::Action {
+                    action_id: crikey_core::ActionId(format!("run-{index}")),
+                    label: format!("Run {index}"),
+                    description: String::new(),
+                    applicable_categories: Vec::new(),
+                    icon_reference: None,
+                    execution_policy: crikey_core::ExecutionPolicy::Plugin,
+                };
+                row.default_action = Some(action(0));
+                row.alternate_actions = (1..20).map(action).collect();
+                let mut launcher = crate::LauncherViewModel::new();
+                launcher.activate();
+                launcher.apply(UiCommand::SetQuery("q".into()));
+                launcher.begin_generation(crikey_core::Generation::from_raw(1));
+                launcher.publish(crikey_core::Generation::from_raw(1), vec![row], false);
+                launcher.apply(UiCommand::ShowActions);
+                let view = launcher.frame().unwrap();
+                build_launcher_frame(&context, input(vec![]), &view);
+                let mut events = Vec::new();
+                let mut native = NativeNavigationInput::default();
+                if prefix {
+                    events.push(key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+                    native.record(&events, 0, ModifiersState::empty());
+                }
+                let start = events.len();
+                if cancel {
+                    // Off macOS, egui-winit emits both Key(j, NONE) and
+                    // Text(j) for a delivered Super+J.
+                    events.push(key(egui::Key::J, egui::Modifiers::NONE));
+                    events.push(egui::Event::Text("j".into()));
+                    native.record(&events, start, ModifiersState::SUPER);
+                } else {
+                    // Native logical n / KeyEvent.text="n" is printable, but
+                    // pinned egui-winit suppresses Text because Ctrl is down.
+                    events.push(key(
+                        egui::Key::N,
+                        egui::Modifiers {
+                            ctrl: true,
+                            alt: true,
+                            command: true,
+                            ..Default::default()
+                        },
+                    ));
+                    native.record(&events, start, ModifiersState::CONTROL | ModifiersState::ALT);
+                }
+                // A distinct native text delivery must not become the preceding
+                // key's pair even though it is adjacent after Ctrl+Alt+N.
+                events.push(egui::Event::Text("z".into()));
+                context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+                let mut effects = Vec::new();
+                let frame = build_launcher_frame(&context, input(events), &view);
+                for command in frame.commands {
+                    apply(&mut launcher, command, &mut effects);
+                }
+                if prefix {
+                    assert!(effects.is_empty());
+                    let frame = build_launcher_frame(&context, input(vec![]), &launcher.frame().unwrap());
+                    for command in frame.commands {
+                        apply(&mut launcher, command, &mut effects);
+                    }
+                }
+                assert!(effects.is_empty(), "neither Cancel nor PageDown executes");
+                let view = launcher.frame().unwrap();
+                if cancel {
+                    assert!(view.action_panel.is_none());
+                    assert_eq!(view.query, "q", "paired j must not reach root");
+                } else {
+                    let panel = view.action_panel.as_ref().unwrap();
+                    assert_ne!(
+                        panel.selected(),
+                        Some(&crate::ActionIdentity::Plugin(crikey_core::ActionId(
+                            if prefix { "run-1" } else { "run-0" }.into()
+                        ))),
+                        "built-in Emacs Ctrl+Alt+N must page the actual panel"
+                    );
+                    assert_eq!(panel.query(), "");
+                }
+                let frame = build_launcher_frame(&context, input(vec![]), &view);
+                for command in frame.commands {
+                    apply(&mut launcher, command, &mut effects);
+                }
+                let view = launcher.frame().unwrap();
+                if cancel {
+                    assert_eq!(view.query, "qz", "only distinct typing reaches root");
+                    assert!(effects
+                        .iter()
+                        .all(|effect| matches!(effect, crate::UiEffect::Query(_))));
+                } else {
+                    assert_eq!(view.action_panel.as_ref().unwrap().query(), "z");
+                    assert!(effects.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_actions_preserve_paired_altgr_text_instead_of_emacs_navigation() {
+        use crate::navigation::{CompiledNavigation, NavigationStyle};
+        let context = create_launcher_context();
+        set_launcher_navigation(
+            &context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Emacs, "{}").unwrap()),
+        );
+        let mut row = view_with_rows(1).rows[0].clone();
+        row.default_action = Some(crikey_core::Action {
+            action_id: crikey_core::ActionId("run".into()),
+            label: "Run".into(),
+            description: String::new(),
+            applicable_categories: Vec::new(),
+            icon_reference: None,
+            execution_policy: crikey_core::ExecutionPolicy::Plugin,
+        });
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        launcher.apply(UiCommand::SetQuery("q".into()));
+        launcher.begin_generation(crikey_core::Generation::from_raw(1));
+        launcher.publish(crikey_core::Generation::from_raw(1), vec![row], false);
+        launcher.apply(UiCommand::ShowActions);
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 640.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let view = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(vec![]), &view);
+        // Exercise the existing paired-text AltGr contract through the actual
+        // renderer, not just the chord resolver. Physical layout delivery is
+        // platform-dependent; no suppressed Text is invented by production.
+        let events = vec![
+            egui::Event::Key {
+                key: egui::Key::N,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                },
+            },
+            egui::Event::Text("ñ".into()),
+        ];
+        let mut native = NativeNavigationInput::default();
+        native.record(&events, 0, ModifiersState::CONTROL | ModifiersState::ALT);
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        let frame = build_launcher_frame(&context, input(events), &view);
+        assert!(!frame.commands.iter().any(|command| matches!(
+            command,
+            UiCommand::PageDown | UiCommand::ApplyInputBatch { .. } | UiCommand::ActivateSelectedAction
+        )));
+        for command in frame.commands {
+            assert!(launcher.apply(command).is_none());
+        }
+        assert_eq!(
+            launcher.frame().unwrap().action_panel.as_ref().unwrap().query(),
+            "ñ"
+        );
+    }
+
+    #[test]
+    fn native_nontext_shortcut_does_not_borrow_later_text_as_altgr() {
+        use crate::navigation::{CompiledNavigation, NavigationStyle};
+        let context = create_launcher_context();
+        set_launcher_navigation(
+            &context,
+            Arc::new(
+                CompiledNavigation::compile(NavigationStyle::Default, r#"{"cancel":["Ctrl+Alt+F8"]}"#)
+                    .unwrap(),
+            ),
+        );
+        let mut row = view_with_rows(1).rows[0].clone();
+        row.default_action = Some(crikey_core::Action {
+            action_id: crikey_core::ActionId("run".into()),
+            label: "Run".into(),
+            description: String::new(),
+            applicable_categories: Vec::new(),
+            icon_reference: None,
+            execution_policy: crikey_core::ExecutionPolicy::Plugin,
+        });
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        launcher.apply(UiCommand::SetQuery("q".into()));
+        launcher.begin_generation(crikey_core::Generation::from_raw(1));
+        launcher.publish(crikey_core::Generation::from_raw(1), vec![row], false);
+        launcher.apply(UiCommand::ShowActions);
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 640.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let view = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(vec![]), &view);
+        let events = vec![
+            egui::Event::Key {
+                key: egui::Key::F8,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    command: true,
+                    ..Default::default()
+                },
+            },
+            // A later IME/plain-text delivery, not F8's native KeyEvent.text.
+            egui::Event::Text("z".into()),
+        ];
+        let mut native = NativeNavigationInput::default();
+        native.record(&events[..1], 0, ModifiersState::CONTROL | ModifiersState::ALT);
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        let frame = build_launcher_frame(&context, input(events), &view);
+        let [UiCommand::ApplyInputBatch {
+            continuation: Some(_),
+            commands,
+            ..
+        }] = frame.commands.as_slice()
+        else {
+            panic!(
+                "native shortcut must be the ordered boundary: {:?}",
+                frame.commands
+            );
+        };
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(command, UiCommand::ActionBack))
+                .count(),
+            1,
+            "the batch must cancel exactly once"
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|command| matches!(command, UiCommand::ActionBack | UiCommand::SetLogicalScroll(_))),
+            "only layout scroll reporting may accompany Cancel: {commands:?}"
+        );
+        for command in frame.commands {
+            let Some(crate::UiEffect::InputBatch {
+                continuation,
+                commands,
+            }) = launcher.apply(command)
+            else {
+                panic!("host must admit the actual Actions batch");
+            };
+            for command in commands {
+                assert!(launcher.apply(command).is_none());
+            }
+            launcher.finish_input_batch(continuation.unwrap());
+        }
+        let view = launcher.frame().unwrap();
+        assert!(view.action_panel.is_none());
+        let frame = build_launcher_frame(&context, input(vec![]), &view);
+        for command in frame.commands {
+            if let Some(effect) = launcher.apply(command) {
+                let crate::UiEffect::InputBatch {
+                    continuation,
+                    commands,
+                } = effect
+                else {
+                    panic!("continuation must use the real host batch");
+                };
+                for command in commands {
+                    assert!(matches!(
+                        launcher.apply(command),
+                        None | Some(crate::UiEffect::Query(_))
+                    ));
+                }
+                if let Some(token) = continuation {
+                    launcher.finish_input_batch(token);
+                }
+            }
+        }
+        assert_eq!(launcher.frame().unwrap().query, "qz");
     }
 
     #[test]
