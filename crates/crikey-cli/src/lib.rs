@@ -956,6 +956,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     });
                 }
             }
+            settings_management.observe_runtime_state(package_owner.gate.state());
             settings_management.drain(view_model.view(), &preference_worker, package_jobs.as_ref());
             if let Ok(result) = shutdown_result.try_recv() {
                 if result.is_err() {
@@ -1022,14 +1023,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 if let Some(store) = completion.config {
                     let revision = store.revision();
-                    if settings_revision.as_ref() != Some(&revision)
-                        || hotkey_authoritative && settings_management.panel.schema_rejected
-                    {
-                        settings_revision = Some(revision);
-                        if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
-                            settings_management.refresh(view, &preference_worker);
-                        }
-                    }
+                    settings_management.configuration_loaded(
+                        settings_revision.as_ref() != Some(&revision),
+                        hotkey_authoritative,
+                        view_model.view(),
+                        &preference_worker,
+                    );
+                    settings_revision = Some(revision);
                     if let Some(configuration) = configuration.as_mut() {
                         configuration.store = store;
                     } else {
@@ -2682,12 +2682,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     }
                 }
             }
-            settings_management.panel.runtime_state = match package_owner.gate.state() {
-                crikey_app::runtime_control::PluginAdmission::Open => crikey_ui::settings_management::RuntimeState::Open,
-                crikey_app::runtime_control::PluginAdmission::Closing { .. } => crikey_ui::settings_management::RuntimeState::Closing,
-                crikey_app::runtime_control::PluginAdmission::Offline { .. } => crikey_ui::settings_management::RuntimeState::Offline,
-                crikey_app::runtime_control::PluginAdmission::FailedClosed { .. } => crikey_ui::settings_management::RuntimeState::FailedClosed,
-            };
+            settings_management.observe_runtime_state(package_owner.gate.state());
             view_model.set_settings_management(settings_management.panel.clone());
             previews.synchronize(&mut view_model, &search);
             if let Some(frame) = view_model.frame() {

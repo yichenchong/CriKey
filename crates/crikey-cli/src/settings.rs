@@ -337,6 +337,28 @@ impl Management {
             pending_category: None,
         }
     }
+    pub(crate) fn observe_runtime_state(&mut self, state: PluginAdmission) {
+        use crikey_ui::settings_management::RuntimeState;
+        self.panel.runtime_state = match state {
+            PluginAdmission::Open => RuntimeState::Open,
+            PluginAdmission::Closing { .. } => RuntimeState::Closing,
+            PluginAdmission::Offline { .. } => RuntimeState::Offline,
+            PluginAdmission::FailedClosed { .. } => RuntimeState::FailedClosed,
+        };
+    }
+    pub(crate) fn configuration_loaded(
+        &mut self,
+        revision_changed: bool,
+        authoritative: bool,
+        current: Option<(crikey_ui::ViewId, crikey_ui::ViewKind)>,
+        worker: &super::command_preferences::PreferenceWorker,
+    ) {
+        if revision_changed || authoritative && !self.panel.authoritative {
+            if let Some((view, crikey_ui::ViewKind::Settings)) = current {
+                self.refresh(view, worker);
+            }
+        }
+    }
     pub fn configuration_unavailable(&mut self, schema_rejected: bool) {
         self.panel.notice =
             "Configuration authority unavailable; displayed values are last known, edits are not authorized"
@@ -865,7 +887,11 @@ impl Management {
                 }
                 if *restart_required {
                     self.panel.notice = if matches!(operation, "install" | "remove") {
-                        "Operation finished. Third-party runtimes remain closed until next launch"
+                        if self.panel.runtime_state == crikey_ui::settings_management::RuntimeState::Offline {
+                            "Operation finished. Third-party runtimes remain closed until next launch"
+                        } else {
+                            "Operation finished. Package changes require the next launch"
+                        }
                     } else {
                         "Configuration saved. The runtime change requires the next launch"
                     }
@@ -876,13 +902,19 @@ impl Management {
             Some(JobOutcome::Failed {
                 error,
                 reconciliation,
-                restart_required,
+                ..
             }) => {
                 // Restart policy is not evidence of a successful configuration write.
                 self.panel.notice = if reconciliation.is_some() {
                     "Reconciliation failed; plugin admission remains failed-closed"
-                } else if *restart_required && matches!(operation, "install" | "remove") {
+                } else if matches!(operation, "install" | "remove")
+                    && self.panel.runtime_state == crikey_ui::settings_management::RuntimeState::Offline
+                {
                     "Package operation failed; third-party runtimes remain closed until next launch"
+                } else if self.panel.runtime_state == crikey_ui::settings_management::RuntimeState::FailedClosed {
+                    "Package operation failed; third-party runtime admission remains failed-closed"
+                } else if self.panel.runtime_state == crikey_ui::settings_management::RuntimeState::Closing {
+                    "Package operation failed; third-party runtime shutdown/reconciliation is still in progress"
                 } else if error.code == "configuration-persisted-reload" {
                     "Configuration was persisted but effective reload failed; next launch required"
                 } else {
@@ -1172,9 +1204,11 @@ impl Drop for ResidentLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command_preferences::PreferenceWorker;
     use crikey_config::ConfigLayer;
     use crikey_platform::{DirectoryConvention, DirectoryEnvironment, StandardDirectories};
-    use crikey_ui::UiCommand;
+    use crikey_ui::{build_launcher_frame, create_launcher_context, egui, UiCommand};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn package_failure_notice_requires_evidence_of_a_persisted_write() {
@@ -1216,6 +1250,7 @@ mod tests {
     fn package_failure_notice_preserves_runtime_closure_and_reconciliation_priority() {
         use crikey_app::package_jobs::{JobOutcome, JobPhase};
         let mut management = Management::new();
+        management.panel.runtime_state = crikey_ui::settings_management::RuntimeState::Offline;
         for operation in ["install", "remove"] {
             let outcome = JobOutcome::Failed {
                 error: JobError::new("install", "original package error"),
@@ -1640,57 +1675,55 @@ mod tests {
             .expect("authority shutdown");
     }
 
+    fn receive(
+        management: &mut Management,
+        worker: &PreferenceWorker,
+        view: crikey_ui::ViewId,
+        wakes: &mpsc::Receiver<()>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while worker.take().is_some() {}
+            management.drain(Some((view, crikey_ui::ViewKind::Settings)), worker, None);
+            if !management.panel.loading {
+                return;
+            }
+            wakes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("real settings response");
+        }
+    }
+
+    fn paint(
+        context: &egui::Context,
+        model: &mut LauncherViewModel,
+        panel: &crikey_ui::settings_management::Panel,
+        view: &mut crikey_ui::ViewModel,
+        events: Vec<egui::Event>,
+    ) -> crikey_ui::NativeUiFrame {
+        model.set_settings_management(panel.clone());
+        if let Some(current) = model.frame() {
+            *view = current;
+        }
+        build_launcher_frame(
+            context,
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            view,
+        )
+    }
+
     #[test]
     fn unavailable_schema_retires_private_input_through_the_real_worker_and_renderer() {
-        use crate::command_preferences::{PreferenceWorker, SettingsOperation};
+        use crate::command_preferences::SettingsOperation;
         use crikey_app::CommandPreferencesStore;
-        use crikey_ui::{build_launcher_frame, create_launcher_context, egui, UiCommand};
-        use std::time::{Duration, Instant};
-
-        fn receive(
-            management: &mut Management,
-            worker: &PreferenceWorker,
-            view: crikey_ui::ViewId,
-            wakes: &mpsc::Receiver<()>,
-        ) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                while worker.take().is_some() {}
-                management.drain(Some((view, crikey_ui::ViewKind::Settings)), worker, None);
-                if !management.panel.loading {
-                    return;
-                }
-                wakes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("real settings response");
-            }
-        }
-
-        fn paint(
-            context: &egui::Context,
-            model: &mut LauncherViewModel,
-            panel: &crikey_ui::settings_management::Panel,
-            view: &mut crikey_ui::ViewModel,
-            events: Vec<egui::Event>,
-        ) -> crikey_ui::NativeUiFrame {
-            model.set_settings_management(panel.clone());
-            if let Some(current) = model.frame() {
-                *view = current;
-            }
-            build_launcher_frame(
-                context,
-                egui::RawInput {
-                    focused: true,
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(720.0, 900.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                view,
-            )
-        }
 
         let directory = ConfigDir::new("schema-private-retirement");
         let environment = [
@@ -1723,7 +1756,7 @@ mod tests {
         let mut worker = PreferenceWorker::spawn(
             Arc::new(Mutex::new(CommandPreferencesStore::empty())),
             Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
-            directories,
+            directories.clone(),
             Vec::new(),
             None,
             vec![root],
@@ -1807,19 +1840,332 @@ mod tests {
             command,
             UiCommand::ManageSettings(crikey_ui::settings_management::Request::Edit { .. })
         )));
+        // The real private field must save only the prefix before Enter, even
+        // when a later edit arrives in the same renderer batch.
+        let commands = paint(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![
+                egui::Event::Text("replacement-private-input".into()),
+                enter(),
+                egui::Event::Text("-after-save".into()),
+            ],
+        );
+        let mut jobs = crikey_app::package_jobs::PackageJobs::new(
+            directories,
+            Vec::new(),
+            None,
+            worker.package_configuration(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut submitted = None;
+        for command in commands.commands {
+            if let UiCommand::ManageSettings(request @ crikey_ui::settings_management::Request::Edit { .. }) =
+                command
+            {
+                if let crikey_ui::settings_management::Request::Edit {
+                    request_id,
+                    ref draft,
+                    ..
+                } = request
+                {
+                    assert_eq!(draft, "replacement-private-input");
+                    submitted = Some(request_id);
+                }
+                management.request(request, view, &worker, &jobs);
+            }
+        }
+        let submitted = submitted.expect("private Enter must reach the own-file save consumer");
+        receive(&mut management, &worker, view, &wakes);
+        assert_eq!(directory.store().get(&key), Some("replacement-private-input"));
+        assert_eq!(management.panel.acknowledged, Some((key.clone(), submitted)));
+        let saved = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+        assert!(
+            !saved.output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::epaint::Shape::Text(text) if text.galley.text() == "••••••••"
+            )),
+            "the correlated successful save must retire its private buffer"
+        );
+        jobs.shutdown().unwrap();
+        worker.take_shutdown().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn same_revision_recovery_restores_editable_settings_and_retains_ordinary_drafts() {
+        use crate::command_preferences::{CompletionState, Request, SettingsOperation};
+        use crikey_app::CommandPreferencesStore;
+
+        fn settle_authoritative_completion(worker: &PreferenceWorker, wakes: &mpsc::Receiver<()>) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(completion) = worker.take() {
+                    assert_eq!(completion.state, CompletionState::Authoritative);
+                    return;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("the preceding authority request must settle before changing its source");
+            }
+        }
+
+        let directory = ConfigDir::new("same-revision-recovery");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, variable| {
+            environment.set(variable, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let source = directories.config_dir().join("config.toml");
+        assert!(!source.exists());
+        let initial = ConfigStore::load_with_policy(&directories, None).unwrap();
+        let original_revision = initial.revision();
+        let (wake, wakes) = mpsc::channel();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(initial),
+            directories.clone(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        let mut jobs = crikey_app::package_jobs::PackageJobs::new(
+            directories,
+            Vec::new(),
+            None,
+            worker.package_configuration(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(Some(KEY_MAX_RESULTS));
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        // Startup and Search each publish a general completion. Settings
+        // responses precede their general completion on a separate channel, so
+        // merely draining the projection does not settle the earlier request.
+        settle_authoritative_completion(&worker, &wakes);
+        management.search(
+            view,
+            SettingsOperation::Search {
+                text: "max-results".into(),
+            },
+            &worker,
+            None,
+        );
+        settle_authoritative_completion(&worker, &wakes);
+        receive(&mut management, &worker, view, &wakes);
+        let config = management.panel.config;
+        let schema = management.panel.schema;
+        let refusal = management.panel.schema_refusal;
+        let context = create_launcher_context();
+        let mut frame = model.frame().unwrap();
+        paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
         paint(
             &context,
             &mut model,
             &management.panel,
             &mut frame,
-            vec![egui::Event::Text("replacement-private-input".into())],
+            vec![egui::Event::Text("37".into())],
         );
-        let commands = paint(&context, &mut model, &management.panel, &mut frame, vec![enter()]);
-        assert!(commands.commands.iter().any(|command| matches!(
-            command,
-            UiCommand::ManageSettings(crikey_ui::settings_management::Request::Edit { draft, .. })
-                if draft == "replacement-private-input"
-        )));
+
+        // Go through the same completion consumer as the resident loop, not a
+        // manually replaced panel or a forced refresh.
+        for malformed in [true, false] {
+            if malformed {
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                std::fs::write(&source, "[launcher").unwrap();
+            } else {
+                std::fs::remove_file(&source).unwrap();
+            }
+            worker.submit(Request::Poll).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(completion) = worker.take() {
+                    let authoritative = completion.state == CompletionState::Authoritative;
+                    if !authoritative {
+                        management.configuration_unavailable(
+                            completion.state == CompletionState::SchemaUnavailable,
+                        );
+                    }
+                    if let Some(store) = completion.config {
+                        assert_eq!(store.revision(), original_revision);
+                        management.configuration_loaded(false, authoritative, model.view(), &worker);
+                    }
+                    assert_eq!(authoritative, !malformed);
+                    break;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            if malformed {
+                assert!(!management.panel.authoritative);
+                assert!(
+                    !management.panel.schema_rejected,
+                    "ordinary TOML failure is not schema retirement"
+                );
+                paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            } else {
+                assert!(
+                    management.panel.loading,
+                    "same-revision recovery must request metadata"
+                );
+                receive(&mut management, &worker, view, &wakes);
+            }
+        }
+        assert!(management.panel.authoritative);
+        assert_eq!(management.panel.config, config);
+        assert_eq!(management.panel.schema, schema);
+        assert_eq!(management.panel.schema_refusal, refusal);
+        let commands = paint(
+            &context,
+            &mut model,
+            &management.panel,
+            &mut frame,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let request = commands
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                UiCommand::ManageSettings(request @ crikey_ui::settings_management::Request::Edit { .. }) => {
+                    Some(request)
+                }
+                _ => None,
+            })
+            .expect("retained ordinary draft must be editable without reopening or rebasing");
+        if let crikey_ui::settings_management::Request::Edit { ref draft, .. } = request {
+            assert_eq!(draft, "37");
+        }
+        management.request(request, view, &worker, &jobs);
+        receive(&mut management, &worker, view, &wakes);
+        assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some("37"));
+        assert!(management.panel.acknowledged.is_some());
+        jobs.shutdown().unwrap();
+        worker.take_shutdown().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn indexed_install_preflight_failure_keeps_the_real_resident_owner_open() {
+        use crikey_app::package_jobs::{JobOutcome, PackageJobs, ResidentPackageAccess};
+        use crikey_app::CommandPreferencesStore;
+        use crikey_ui::settings_management::{Request, RuntimeState, SourceKind};
+        let directory = ConfigDir::new("indexed-install-preflight");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, variable| {
+            environment.set(variable, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let (wake, wakes) = mpsc::channel();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            {
+                let wake = wake.clone();
+                move || {
+                    let _ = wake.send(());
+                }
+            },
+        )
+        .unwrap();
+        let (owner, requests) = ResidentOwner::new(Vec::new(), Arc::new(|| {}));
+        let access = ResidentPackageAccess::new(
+            Arc::new(crikey_package_manager::LauncherLock::acquire(&directories).unwrap()),
+            owner.clone(),
+        );
+        let mut jobs = PackageJobs::new(
+            directories,
+            Vec::new(),
+            Some(access),
+            worker.package_configuration(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.request(
+            Request::InstallFrom {
+                source: "fixture".into(),
+                kind: SourceKind::Index,
+            },
+            view,
+            &worker,
+            &jobs,
+        );
+        let backend = *management.ids.values().next().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            management.observe_runtime_state(owner.gate.state());
+            management.drain(model.view(), &worker, Some(&jobs));
+            if management.panel.jobs.iter().any(|job| job.terminal) {
+                break;
+            }
+            wakes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+        assert!(matches!(
+            jobs.snapshot(backend).unwrap().outcome,
+            Some(JobOutcome::Failed {
+                restart_required: false,
+                reconciliation: None,
+                ..
+            })
+        ));
+        assert!(matches!(owner.gate.state(), PluginAdmission::Open));
+        assert!(
+            matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "no owner quiescence request may be made before indexed preflight succeeds"
+        );
+        assert_eq!(management.panel.runtime_state, RuntimeState::Open);
+        assert_eq!(&*management.panel.notice, "Operation failed; see job details");
+        assert!(management
+            .panel
+            .jobs
+            .iter()
+            .any(|job| job.status.contains("index")));
+        jobs.shutdown().unwrap();
         worker.take_shutdown().unwrap().join().unwrap();
     }
 

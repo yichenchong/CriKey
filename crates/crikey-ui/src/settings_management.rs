@@ -228,6 +228,7 @@ fn editor_id(view: Option<ViewId>, key: &str, secret: bool) -> egui::Id {
 fn retire_text_state(context: &egui::Context, id: egui::Id) {
     let private_focus = context.data_mut(|data| {
         data.remove::<egui::text_edit::TextEditState>(id.with("text"));
+        data.remove::<bool>(id.with("composing"));
         let focus = data.get_temp::<egui::Id>(id.with("private-focus"));
         data.remove::<egui::Id>(id.with("private-focus"));
         focus
@@ -402,6 +403,7 @@ fn draw_input(
         response.request_focus();
     }
     let mut changed = false;
+    let mut commit = false;
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect,
@@ -414,11 +416,29 @@ fn draw_input(
                 cursor_rect: response.rect,
             })
         });
+        let mut composing = ui
+            .data(|data| data.get_temp::<bool>(id.with("composing")))
+            .unwrap_or(false);
         ui.input_mut(|input| {
             input.events.retain(|event| match event {
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) if commit => false,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    ..
+                } => {
+                    commit |= !composing;
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: true,
+                    ..
+                } if commit => false,
                 egui::Event::Text(value)
                 | egui::Event::Paste(value)
                 | egui::Event::Ime(egui::ImeEvent::Commit(value)) => {
+                    composing = false;
                     if text
                         .len()
                         .checked_add(value.len())
@@ -437,12 +457,23 @@ fn draw_input(
                     changed |= text.pop().is_some();
                     false
                 }
-                egui::Event::Ime(_) => false,
+                egui::Event::Ime(egui::ImeEvent::Preedit(value)) => {
+                    composing = !value.is_empty();
+                    false
+                }
+                egui::Event::Ime(egui::ImeEvent::Enabled) => {
+                    composing = false;
+                    false
+                }
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                    composing = false;
+                    false
+                }
                 _ => true,
             })
         });
+        ui.data_mut(|data| data.insert_temp(id.with("composing"), composing));
     }
-    let commit = enter && response.has_focus();
     (response, changed, commit)
 }
 pub(crate) fn draw_categories(ui: &mut egui::Ui, panel: &Panel, commands: &mut Vec<UiCommand>) {
