@@ -4807,6 +4807,7 @@ mod tests {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         }
     }
 

@@ -248,7 +248,12 @@ impl ModernPreviewEndpoint {
                 ));
             }
             let (current, origin) = self
-                .lookup(&identity.plugin, &identity.item, identity.catalog_source.as_ref())
+                .lookup_source(
+                    &identity.plugin,
+                    &identity.item,
+                    job.request.source,
+                    identity.catalog_source.as_ref(),
+                )
                 .ok_or("selected modern preview item is no longer current")?;
             if origin != identity.incarnation {
                 return Ok(PreviewState::Unavailable(
@@ -380,10 +385,33 @@ impl PreviewDispatcher for ModernPreviewEndpoint {
         item: &ItemId,
         source: Option<&crate::plugin_action::DeclaredCommandSource>,
     ) -> Option<u64> {
-        if source.is_some() {
-            return self.lookup(plugin, item, source).map(|(_, origin)| origin);
-        }
         let key = (plugin.clone(), item.clone());
+        if let Some(source) = source {
+            let publications = self
+                .accepted_commands
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let current = publications.get(plugin)?;
+            if current.status != ModernCommandStatus::Ready
+                || current.request_id != source.publication
+                || current.instance != source.instance
+                || current.generation != source.generation
+                || current.incarnation != source.producer
+            {
+                return None;
+            }
+            let retained = self
+                .catalog_items
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&key)
+                || self
+                    .static_catalog_items
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains_key(&key);
+            return retained.then_some(source.producer);
+        }
         let query = self
             .items
             .lock()
@@ -401,6 +429,55 @@ impl PreviewDispatcher for ModernPreviewEndpoint {
             .or(query)
     }
 
+    fn lookup_source(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<(Item, u64)> {
+        if catalog_source.is_some() {
+            if source != crikey_ui::PreviewSource::Catalog {
+                return None;
+            }
+            return self.lookup(plugin, item, catalog_source).filter(|(item, _)| {
+                item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred")
+            });
+        }
+        let store = match source {
+            crikey_ui::PreviewSource::Catalog => &self.catalog_items,
+            crikey_ui::PreviewSource::Suggestion => &self.items,
+        };
+        store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(plugin.clone(), item.clone()))
+            .filter(|(item, _)| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .cloned()
+    }
+    fn source_origin(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<u64> {
+        if catalog_source.is_some() {
+            return (source == crikey_ui::PreviewSource::Catalog)
+                .then(|| self.origin(plugin, item, catalog_source))
+                .flatten();
+        }
+        let store = match source {
+            crikey_ui::PreviewSource::Catalog => &self.catalog_items,
+            crikey_ui::PreviewSource::Suggestion => &self.items,
+        };
+        store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(plugin.clone(), item.clone()))
+            .filter(|(item, _)| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .map(|(_, origin)| *origin)
+    }
     fn incarnation(&self, plugin: &PluginId) -> Option<u64> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
@@ -421,7 +498,7 @@ impl PreviewDispatcher for ModernPreviewEndpoint {
             return Err("modern preview owner incarnation unavailable".into());
         }
         let (item, origin) = self
-            .lookup(&id.plugin, &id.item, id.catalog_source.as_ref())
+            .lookup_source(&id.plugin, &id.item, request.source, id.catalog_source.as_ref())
             .ok_or("selected modern preview item is no longer current")?;
         if origin != id.incarnation {
             return Err("selected modern item belongs to a retired worker".into());
@@ -3717,7 +3794,10 @@ mod preview_origin_tests {
         };
         let refusal = endpoint
             .submit(
-                PreviewRequest { identity },
+                PreviewRequest {
+                    identity,
+                    source: crikey_ui::PreviewSource::Suggestion,
+                },
                 Arc::new(|_| panic!("retired-origin work must not be admitted")),
             )
             .expect_err("a live replacement must not receive a retained item's preview");
@@ -3809,8 +3889,24 @@ mod preview_origin_tests {
             selection: 1,
             request: 1,
         };
+        assert!(endpoint
+            .submit(
+                PreviewRequest {
+                    identity: identity.clone(),
+                    source: crikey_ui::PreviewSource::Suggestion,
+                },
+                Arc::new(|_| panic!("a declared command cannot borrow suggestion preview authority")),
+            )
+            .is_err());
+        assert!(receiver.try_recv().is_err());
         endpoint
-            .submit(PreviewRequest { identity }, Arc::new(|_| {}))
+            .submit(
+                PreviewRequest {
+                    identity,
+                    source: crikey_ui::PreviewSource::Catalog,
+                },
+                Arc::new(|_| {}),
+            )
             .unwrap();
         let admitted = receiver.try_recv().unwrap();
         assert_eq!(admitted.request.identity.catalog_source, Some(source));
@@ -3996,6 +4092,7 @@ mod preview_origin_tests {
                 .preview_endpoint
                 .submit(
                     PreviewRequest {
+                        source: crikey_ui::PreviewSource::Catalog,
                         identity: PreviewIdentity {
                             view: 1,
                             query: Generation::ZERO,
@@ -4111,6 +4208,7 @@ mod preview_origin_tests {
         let generation = Generation::from_raw(1);
         model.begin_generation(generation);
         let row = |id: &str| ResultRow {
+            deferred_preview: Some(crikey_ui::PreviewSource::Suggestion),
             target: crikey_ui::ActionTarget::Result {
                 owner: preview_owner.clone(),
                 item: ItemId(id.into()),
@@ -4216,6 +4314,7 @@ mod preview_origin_tests {
             .preview_endpoint
             .submit(
                 PreviewRequest {
+                    source: crikey_ui::PreviewSource::Suggestion,
                     identity: PreviewIdentity {
                         view: 1,
                         query: Generation::from_raw(1),
@@ -4325,6 +4424,7 @@ mod preview_origin_tests {
                 .submit(
                     PreviewRequest {
                         identity: identity.clone(),
+                        source: crikey_ui::PreviewSource::Suggestion,
                     },
                     Arc::new(move |update| send.send(update).unwrap()),
                 )
@@ -4543,6 +4643,7 @@ mod preview_origin_tests {
                 status: None,
                 default_action: None,
                 alternate_actions: Vec::new(),
+                deferred_preview: Some(crikey_ui::PreviewSource::Catalog),
             }],
             false,
         );

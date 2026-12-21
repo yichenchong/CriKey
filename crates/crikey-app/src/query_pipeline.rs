@@ -1466,6 +1466,8 @@ fn result_row(item: Item, icons: Option<&Arc<PluginIconResolver>>) -> ResultRow 
         command_state: None,
         label: item.label,
         description: item.description,
+        deferred_preview: (item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .then_some(crikey_ui::PreviewSource::Suggestion),
         icon,
         icon_reference: item.icon_reference,
         category: item.category.as_str().to_owned(),
