@@ -84,6 +84,7 @@ pub(crate) struct TypedEditor {
     // Input ownership is resolved before any TextEdit can take pointer focus.
     fields: Vec<(egui::Id, egui::Rect)>,
     input_focus: Option<Option<egui::Id>>,
+    input_popup: Option<bool>,
 }
 
 /// egui indexes characters; the schema and retained-value budget bound UTF-8 bytes.
@@ -152,7 +153,9 @@ impl egui::TextBuffer for BoundedTextBuffer<'_> {
 
 impl TypedEditor {
     pub(crate) fn capture_input_focus(&mut self, context: &egui::Context) {
-        self.input_focus = Some(context.memory(|memory| memory.focused()));
+        let (focus, popup) = context.memory(|memory| (memory.focused(), memory.any_popup_open()));
+        self.input_focus = Some(focus);
+        self.input_popup = Some(popup);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -183,6 +186,10 @@ impl TypedEditor {
             .input_focus
             .take()
             .unwrap_or_else(|| ui.memory(|memory| memory.focused()));
+        let input_popup = self
+            .input_popup
+            .take()
+            .unwrap_or_else(|| ui.memory(|memory| memory.any_popup_open()));
         let fresh = self
             .revision
             .as_ref()
@@ -218,17 +225,17 @@ impl TypedEditor {
                 .any(|event| matches!(event, egui::Event::Ime(_)))
         });
         let cancel = admit_input
+            && !input_popup
             && !ui.memory(|memory| memory.any_popup_open())
             && !self.composing
             && !ime_batch
             && ui.input_mut(|state| state.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut changed = false;
         let mut public_events: Vec<(egui::Id, Vec<egui::Event>)> = Vec::new();
-        let popup_open = ui.memory(|memory| memory.any_popup_open());
         let external_focus = ui
             .memory(|memory| memory.focused())
             .filter(|id| !self.fields.iter().any(|(field, _)| field == id));
-        let mut owner = if popup_open { None } else { input_focus };
+        let mut owner = if input_popup { None } else { input_focus };
         let ui_id = ui.id();
         let field_id = |index: usize| {
             let field = &input.schema.fields[index];
@@ -239,7 +246,7 @@ impl TypedEditor {
             }
         };
         if admit_input {
-            if fresh && !input.schema.fields.is_empty() && !popup_open {
+            if fresh && !input.schema.fields.is_empty() && !input_popup {
                 owner = Some(field_id(0));
             }
             // egui resolves focus before TextEdit handles its batch. Partition
@@ -255,7 +262,7 @@ impl TypedEditor {
                             pressed: true,
                             ..
                         }
-                    ) && !popup_open
+                    ) && !input_popup
                     {
                         if let Some(index) =
                             (0..input.schema.fields.len()).find(|index| Some(field_id(*index)) == owner)
@@ -279,7 +286,7 @@ impl TypedEditor {
                         ..
                     } = event
                     {
-                        owner = if popup_open {
+                        owner = if input_popup {
                             None
                         } else {
                             self.fields
@@ -467,7 +474,7 @@ impl TypedEditor {
                                 ui.visuals().selection.stroke,
                             );
                         }
-                        if owner == Some(id) {
+                        if owner == Some(id) && !ui.memory(|memory| memory.any_popup_open()) {
                             // Keyboard transfer can establish this owner only
                             // after its widget interaction has already run.
                             ui.ctx().output_mut(|output| {
@@ -520,7 +527,22 @@ impl TypedEditor {
                 ui.label(field.validation_message.as_deref().unwrap_or("Check this field"));
             }
         }
-        if admit_input && !popup_open {
+        if ui.memory(|memory| memory.any_popup_open()) {
+            // A prefix field may have borrowed focus while an outer popup was
+            // drawn earlier in this pass. It must not retain an OS text-input
+            // anchor or reclaim keyboard focus from that live popup.
+            ui.ctx().output_mut(|output| output.ime = None);
+            if admit_input {
+                ui.memory_mut(|memory| {
+                    if let Some(focused) = memory
+                        .focused()
+                        .filter(|id| self.fields.iter().any(|(field, _)| field == id))
+                    {
+                        memory.surrender_focus(focused);
+                    }
+                });
+            }
+        } else if admit_input {
             ui.memory_mut(|memory| {
                 if let Some(owner) = owner {
                     memory.request_focus(owner);

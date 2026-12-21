@@ -4628,10 +4628,10 @@ mod tests {
             .active_binding(&crikey_app::BindingOwner::Launcher)
             .is_none());
         release.send(()).unwrap();
-        assert_eq!(
+        assert!(matches!(
             wakes.recv_timeout(Duration::from_secs(3)).unwrap(),
             NativeLauncherEvent::ActionCompletion
-        );
+        ));
         let report = hotkeys.take_report().unwrap();
         let status = &report.bindings[&crikey_app::BindingOwner::Launcher];
         assert!(status.active.is_none());
@@ -4670,7 +4670,10 @@ mod tests {
         assert!(diagnostic.contains("approval declined"));
         assert!(prepared);
         let recovery_view = model.view();
-        assert_eq!(activated.try_recv().unwrap(), NativeLauncherEvent::Activated);
+        assert!(matches!(
+            activated.try_recv().unwrap(),
+            NativeLauncherEvent::Activated
+        ));
         // Consume the same prepared-session branch as native Activated. No
         // manual model activation may supply the side effect under test.
         finish_launcher_activation(&mut search, &mut model, &mut web, &mut prepared);

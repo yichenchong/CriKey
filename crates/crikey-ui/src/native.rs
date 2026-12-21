@@ -3672,6 +3672,264 @@ mod scope_ingress_tests {
     use super::*;
 
     #[test]
+    fn native_scoped_password_paste_keeps_batch_start_ownership_when_mouse_opens_scope() {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, NonSecretValue, OwnedItem,
+            StructuredValue,
+        };
+        use crikey_core::{Generation, ItemId, PluginId};
+
+        fn text_position(frame: &NativeUiFrame, needle: &str, exact: bool) -> Option<egui::Pos2> {
+            fn find(shape: &egui::Shape, needle: &str, exact: bool) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text)
+                        if if exact {
+                            text.galley.text() == needle
+                        } else {
+                            text.galley.text().contains(needle)
+                        } =>
+                    {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, needle, exact)),
+                    _ => None,
+                }
+            }
+            frame
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| find(&shape.shape, needle, exact))
+        }
+        fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        let owner = PluginId("scoped.typed".into());
+        let target = OwnedItem {
+            owner: owner.clone(),
+            item: ItemId("typed".into()),
+        };
+        let row = crate::ResultRow {
+            target: crate::ActionTarget::Result {
+                owner: owner.clone(),
+                item: target.item.clone(),
+            },
+            source: Some(crate::ResultSource {
+                owner: owner.clone(),
+                item: target.item.clone(),
+                kind: crate::ResultSourceKind::Ordinary,
+            }),
+            command_state: None,
+            label: "Scoped typed result".into(),
+            description: String::new(),
+            deferred_preview: None,
+            icon_reference: None,
+            icon: None,
+            category: "command".into(),
+            plugin_name: owner.0.clone(),
+            highlights: Vec::new(),
+            argument_hint: None,
+            status: None,
+            default_action: None,
+            alternate_actions: Vec::new(),
+        };
+        let first = Generation::from_raw(1);
+        let generation = Generation::from_raw(2);
+        let scope = crate::ScopeChoice {
+            identity: crate::ScopeIdentity {
+                owner: owner.clone(),
+                id: crikey_core::result_presentation::ScopeId("local".into()),
+                source: crate::PublicationIdentity::Suggestion {
+                    generation: first,
+                    producer: 7,
+                },
+            },
+            label: "Local typed commands".into(),
+        };
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.apply(UiCommand::SetQuery("typed scoped".into()));
+        state.begin_generation(first);
+        state.set_root_presentation(first, vec![scope.clone()], Vec::new(), vec![target.clone()]);
+        state.publish(first, vec![row.clone()], false);
+        assert!(
+            matches!(state.apply(UiCommand::SetScope(Some(scope.identity.clone()))),
+            Some(crate::UiEffect::Query(query)) if query == "typed scoped")
+        );
+        state.begin_generation(generation);
+        state.set_root_presentation(generation, vec![scope.clone()], Vec::new(), vec![target.clone()]);
+        state.publish(generation, vec![row], false);
+        assert!(matches!(state.apply(UiCommand::ActivateActionless {
+            target: crate::ActionTarget::Result { owner: owner.clone(), item: target.item.clone() },
+        }), Some(crate::UiEffect::ExecuteActionless {
+            owner: admitted_owner, item, generation: admitted_generation, ..
+        }) if admitted_owner == owner && item == target.item && admitted_generation == generation));
+        let schema = Arc::new(ArgumentSchema {
+            fields: vec![
+                ArgumentField {
+                    id: FieldId("username".into()),
+                    label: "Username".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Text {
+                        min_bytes: 1,
+                        max_bytes: 32,
+                        default: Some("ready".into()),
+                        multiline: false,
+                    },
+                },
+                ArgumentField {
+                    id: FieldId("password".into()),
+                    label: "Password".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Password {
+                        min_bytes: 1,
+                        max_bytes: 64,
+                    },
+                },
+            ],
+        });
+        assert!(state.open_inline_arguments(
+            1,
+            ExecutableKey { target, action: None },
+            schema.clone(),
+            crate::PublicationIdentity::Suggestion {
+                generation,
+                producer: 7
+            },
+            None,
+        ));
+        let canary = "scope-private-canary";
+        let context = create_launcher_context();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut editor = crate::typed_input::TypedEditor::default();
+        let mut view = state.frame().unwrap();
+        let mut draw = |state: &mut crate::LauncherViewModel, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 540.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut submissions = Vec::new();
+            let mut frame = build_launcher_frame_with_transparency(
+                &context,
+                input,
+                &view,
+                false,
+                false,
+                &mut editor,
+                &mut submissions,
+            );
+            assert!(text_position(&frame, canary, false).is_none());
+            assert!(text_position(&frame, "ignored-paste", false).is_none());
+            assert!(!format!("{:?}", frame.commands).contains(canary));
+            for command in frame.commands.drain(..) {
+                assert!(!matches!(command, UiCommand::Cancel | UiCommand::SetScope(_)));
+                assert!(state.apply(command).is_none());
+            }
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            (frame, submissions)
+        };
+
+        let (initial, submissions) = draw(&mut state, Vec::new());
+        assert!(submissions.is_empty());
+        draw(
+            &mut state,
+            click(text_position(&initial, "Enter password", true).unwrap()),
+        );
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new(("inline-password", 1u64, "password")))
+        );
+        let mut events = vec![egui::Event::Paste(canary.into())];
+        events.extend(click(
+            text_position(&initial, "Local typed commands", true).unwrap(),
+        ));
+        let (opening, submissions) = draw(&mut state, events);
+        assert!(submissions.is_empty());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(opening.output.platform_output.ime.is_none());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        assert!(state.admits_root_generation(generation));
+        let (popup, _) = draw(&mut state, Vec::new());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(text_position(&popup, "All", true).is_some());
+        assert!(text_position(&popup, "••••••••", true).is_some());
+
+        // The inverse batch starts with the popup owning input: this paste
+        // must not append to the private value retained from the prefix above.
+        let (blocked, submissions) = draw(&mut state, vec![egui::Event::Paste("ignored-paste".into())]);
+        assert!(submissions.is_empty());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(blocked.output.platform_output.ime.is_none());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        let (closed, submissions) = draw(
+            &mut state,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(submissions.is_empty());
+        assert!(!context.memory(|memory| memory.any_popup_open()));
+        assert!(state.inline_arguments().is_some());
+        assert!(text_position(&closed, "••••••••", true).is_some());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        assert!(state.admits_root_generation(generation));
+
+        let (_, mut submissions) = draw(
+            &mut state,
+            click(text_position(&closed, "Run command", true).unwrap()),
+        );
+        let submission = submissions
+            .pop()
+            .expect("real Run button submits the retained private value");
+        assert!(submissions.is_empty());
+        assert!(state.accepts_typed_draft(
+            submission.revision,
+            submission.draft_revision,
+            submission.view,
+            submission.generation
+        ));
+        assert!(schema.validate_values(&submission.values).is_ok());
+        assert!(matches!(submission.values.0.get(&FieldId("password".into())),
+            Some(StructuredValue::Password(password)) if password.expose_plaintext() == canary));
+        let draft = &state.inline_arguments().unwrap().draft.values;
+        assert_eq!(
+            draft.get(&FieldId("username".into())),
+            Some(&NonSecretValue::Text("ready".into()))
+        );
+        assert_eq!(draft.len(), 1);
+    }
+
+    #[test]
     fn native_scope_chord_preserves_plain_tab_query_completion() {
         for available in [false, true] {
             let mut state = crate::LauncherViewModel::new();
@@ -3780,15 +4038,16 @@ fn scope_owns_keyboard(context: &egui::Context) -> bool {
 /// Alt+Down enters the real scope popup; plain Tab remains query completion.
 /// Keep its keyboard cursor separate from the selected, owner-qualified scope.
 fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
-    let enabled = !model.settings_open
+    let visible = !model.settings_open
         && model.page.is_none()
-        && model.action_panel.is_none()
-        && model.navigation.inline_arguments.is_none()
         && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some());
+    let enabled = visible && model.action_panel.is_none() && model.navigation.inline_arguments.is_none();
     let id = context.data(|data| data.get_temp::<egui::Id>(scope_picker_id()));
     let mut cursor = context.data(|data| data.get_temp::<usize>(scope_picker_id()));
     if !enabled {
-        if id.is_some_and(|id| egui::ComboBox::is_open(context, id)) {
+        // Typed fields disable query keyboard ingress, not the visible mouse
+        // picker. Its popup still owns input until the user actually closes it.
+        if !visible && id.is_some_and(|id| egui::ComboBox::is_open(context, id)) {
             context.memory_mut(|memory| memory.close_popup());
         }
         cursor = None;
@@ -3806,7 +4065,17 @@ fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec
     });
     let enter = enabled
         && !composing
-        && context.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+        && context.input_mut(|input| {
+            let mut enter = false;
+            input.events.retain(|event| {
+                let shortcut = matches!(event,
+                    egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(egui::Modifiers::ALT));
+                enter |= shortcut;
+                !shortcut
+            });
+            enter
+        });
     if enter {
         cursor = Some(
             model
@@ -3840,7 +4109,7 @@ fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec
                 else {
                     return true;
                 };
-                if !modifiers.matches_logically(egui::Modifiers::NONE) {
+                if !modifiers.matches_exact(egui::Modifiers::NONE) {
                     return true;
                 }
                 match key {
@@ -3899,7 +4168,7 @@ fn draw_launcher(
             let boundary = input.events.iter().position(|event| {
                 matches!(event,
                 egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, modifiers, .. }
-                    if modifiers.matches_logically(egui::Modifiers::ALT))
+                    if modifiers.matches_exact(egui::Modifiers::ALT))
             });
             boundary.map(|index| input.events.split_off(index))
         })

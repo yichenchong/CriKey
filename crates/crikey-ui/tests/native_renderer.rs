@@ -5598,6 +5598,68 @@ fn actionless_typed_root_control_keeps_none_instead_of_inventing_an_action_id() 
 }
 
 #[test]
+fn keyboard_scope_picker_rejects_shift_alt_down() {
+    let context = create_launcher_context();
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    state.apply(UiCommand::SetQuery("scope".into()));
+    let generation = Generation::from_raw(1);
+    state.begin_generation(generation);
+    state.set_root_presentation(
+        generation,
+        vec![crikey_ui::ScopeChoice {
+            identity: crikey_ui::ScopeIdentity {
+                owner: PluginId("scope.owner".into()),
+                id: crikey_core::result_presentation::ScopeId("local".into()),
+                source: crikey_ui::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+            },
+            label: "Local commands".into(),
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    state.publish(generation, vec![result_row(0)], false);
+    let mut view = state.frame().unwrap();
+    let first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    assert_eq!(
+        context.memory(|memory| memory.focused()),
+        Some(egui::Id::new("crikey-root-search"))
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    for command in first.commands {
+        assert!(state.apply(command).is_none());
+    }
+    if let Some(next) = state.frame() {
+        view = next;
+    }
+    let rejected = build_launcher_frame(
+        &context,
+        launcher_input(vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+        }]),
+        &view,
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    assert!(!rejected.commands.iter().any(|command| matches!(
+        command,
+        UiCommand::SetScope(_) | UiCommand::SetQuery(_) | UiCommand::Complete | UiCommand::SelectNext
+    )));
+    for command in rejected.commands {
+        assert!(state.apply(command).is_none());
+    }
+    assert!(state.selected_scope().is_none());
+    assert_eq!(state.navigation_restoration().query, "scope");
+    assert!(state.admits_root_generation(generation));
+}
+
+#[test]
 fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queries() {
     fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
