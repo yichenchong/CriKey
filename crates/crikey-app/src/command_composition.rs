@@ -1021,6 +1021,9 @@ impl SearchService {
             .is_some();
         let policy = if typed { ArgumentPolicy::Forbidden } else { policy };
         ResultRow {
+            deferred_preview: item
+                .filter(|item| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+                .map(|_| crikey_ui::PreviewSource::Catalog),
             target: ActionTarget::Command(reference.clone()),
             source: item.zip(accepted).map(|(item, catalog)| ResultSource {
                 owner: item.plugin_id.clone(),

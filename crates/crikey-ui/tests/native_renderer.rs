@@ -67,6 +67,7 @@ fn result_row(index: usize) -> ResultRow {
         status: None,
         default_action: None,
         alternate_actions: Vec::new(),
+        deferred_preview: None,
     }
 }
 
@@ -4308,6 +4309,72 @@ fn action_launcher() -> crikey_ui::LauncherViewModel {
 }
 
 #[test]
+fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
+    for ingress in ["enter", "footer", "row"] {
+        let context = create_launcher_context();
+        let mut launcher = action_launcher();
+        let mut rows = launcher.frame().unwrap().rows.to_vec();
+        // The primary is valid; validating the complete tree must still reject
+        // this alternate rather than execute a truncated action declaration.
+        rows[0].alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
+        launcher.publish(Generation::from_raw(1), rows, false);
+        let view = launcher.frame().unwrap();
+        assert!(view.action_panel.is_none());
+        assert!(view.rows[0].status.is_none());
+        let _ = build_launcher_frame(&context, launcher_input(vec![]), &view);
+        let initial = build_launcher_frame(&context, launcher_input(vec![]), &view);
+        if ingress == "enter" {
+            // Native ingress consumes plain Enter before egui and delivers
+            // ExecuteDefault to this same reducer.
+            assert_eq!(launcher.apply(UiCommand::ExecuteDefault), None);
+        } else {
+            let label = if ingress == "footer" {
+                "Run selected  Enter"
+            } else {
+                "Run  Enter"
+            };
+            let clicked = build_launcher_frame(
+                &context,
+                launcher_input(click_at(position_of(&initial, label) + egui::vec2(4.0, 4.0))),
+                &view,
+            );
+            let mut activations = 0;
+            for command in clicked.commands {
+                match &command {
+                    UiCommand::ActivateAction { target, identity } => {
+                        assert_eq!(target, &crikey_ui::ActionTarget::of(&view.rows[0]));
+                        assert_eq!(
+                            identity,
+                            &crikey_ui::ActionIdentity::Plugin(crikey_core::ActionId("run".into()))
+                        );
+                        activations += 1;
+                    }
+                    UiCommand::SetLogicalScroll(_) => {}
+                    command => panic!("unexpected direct activation command: {command:?}"),
+                }
+                assert_eq!(launcher.apply(command), None);
+            }
+            assert_eq!(activations, 1);
+        }
+        let refused = launcher.frame().expect("direct refusal must request a repaint");
+        assert!(refused.action_panel.is_none());
+        let status = refused.rows[0]
+            .status
+            .as_ref()
+            .expect("visible selected-row refusal");
+        assert!(status.contains("text limit"));
+        assert!(status.len() <= crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES);
+        let painted = build_launcher_frame(&context, launcher_input(vec![]), &refused);
+        assert!(painted
+            .output
+            .shapes
+            .iter()
+            .any(|shape| contains_text(&shape.shape, status)));
+        assert_eq!(launcher.apply(UiCommand::ExecuteDefault), None);
+    }
+}
+
+#[test]
 fn rendered_action_search_executes_non_first_leaf_and_does_not_edit_launcher_query() {
     let context = create_launcher_context();
     let mut launcher = action_launcher();
@@ -5932,6 +5999,402 @@ fn actionless_typed_root_control_keeps_none_instead_of_inventing_an_action_id() 
         .commands
         .iter()
         .any(|command| matches!(command, UiCommand::ActivateAction { .. })));
+}
+
+#[test]
+fn keyboard_scope_picker_rejects_shift_alt_down() {
+    let context = create_launcher_context();
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    state.apply(UiCommand::SetQuery("scope".into()));
+    let generation = Generation::from_raw(1);
+    state.begin_generation(generation);
+    state.set_root_presentation(
+        generation,
+        vec![crikey_ui::ScopeChoice {
+            identity: crikey_ui::ScopeIdentity {
+                owner: PluginId("scope.owner".into()),
+                id: crikey_core::result_presentation::ScopeId("local".into()),
+                source: crikey_ui::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+            },
+            label: "Local commands".into(),
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    state.publish(generation, vec![result_row(0)], false);
+    let mut view = state.frame().unwrap();
+    let first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    assert_eq!(
+        context.memory(|memory| memory.focused()),
+        Some(egui::Id::new("crikey-root-search"))
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    for command in first.commands {
+        assert!(state.apply(command).is_none());
+    }
+    if let Some(next) = state.frame() {
+        view = next;
+    }
+    let rejected = build_launcher_frame(
+        &context,
+        launcher_input(vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+        }]),
+        &view,
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    assert!(!rejected.commands.iter().any(|command| matches!(
+        command,
+        UiCommand::SetScope(_) | UiCommand::SetQuery(_) | UiCommand::Complete | UiCommand::SelectNext
+    )));
+    for command in rejected.commands {
+        assert!(state.apply(command).is_none());
+    }
+    assert!(state.selected_scope().is_none());
+    assert_eq!(state.navigation_restoration().query, "scope");
+    assert!(state.admits_root_generation(generation));
+}
+
+#[test]
+fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queries() {
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+    for unavailable in [false, true] {
+        let context = create_launcher_context();
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        state.apply(UiCommand::SetQuery("scope".into()));
+        let generation = Generation::from_raw(1);
+        let choices: Vec<_> = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, owner)| crikey_ui::ScopeChoice {
+                identity: crikey_ui::ScopeIdentity {
+                    owner: PluginId(owner.into()),
+                    id: crikey_core::result_presentation::ScopeId("same-id".into()),
+                    source: crikey_ui::PublicationIdentity::Suggestion {
+                        generation,
+                        producer: index as u64 + 1,
+                    },
+                },
+                label: format!("Provider {owner}"),
+            })
+            .collect();
+        if unavailable {
+            let mut restoration = state.navigation_restoration();
+            restoration.scope = Some(crikey_ui::ScopeIdentity {
+                owner: PluginId("removed".into()),
+                id: crikey_core::result_presentation::ScopeId("retained".into()),
+                source: crikey_ui::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 99,
+                },
+            });
+            state.restore_navigation_state(restoration);
+        }
+        state.begin_generation(generation);
+        state.publish(generation, vec![result_row(0)], false);
+        state.set_root_presentation(generation, choices.clone(), Vec::new(), Vec::new());
+        let view = state.frame().unwrap();
+        let first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+        if unavailable {
+            assert!(painted(&first, "Unavailable scope"));
+        }
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new("crikey-root-search"))
+        );
+        let opening = build_launcher_frame(
+            &context,
+            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+            &view,
+        );
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        // egui's new Area is invisible while sizing and requests a repaint.
+        // Inspect the actual next paint, without injecting more input or state.
+        let opened = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+        assert!(painted(&opened, "Provider a"));
+        assert!(painted(&opened, "Provider b"));
+        assert!(!opening
+            .commands
+            .iter()
+            .chain(opened.commands.iter())
+            .any(|command| matches!(command, UiCommand::Complete | UiCommand::SelectNext)));
+        assert_ne!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new("crikey-root-search"))
+        );
+        let chosen = build_launcher_frame(
+            &context,
+            launcher_input(vec![
+                key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                key(egui::Key::Enter, egui::Modifiers::NONE),
+            ]),
+            &view,
+        );
+        assert!(!context.memory(|memory| memory.any_popup_open()));
+        let selected = chosen
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                UiCommand::SetScope(scope) => Some(scope.clone()),
+                _ => None,
+            })
+            .expect("keyboard selection reaches the host");
+        assert_eq!(selected, Some(choices[1].identity.clone()));
+        let effect = state.apply(UiCommand::SetScope(selected));
+        assert!(matches!(effect, Some(crikey_ui::UiEffect::Query(query)) if query == "scope"));
+        assert!(!state.admits_root_generation(generation));
+        let next = Generation::from_raw(2);
+        state.begin_generation(next);
+        assert_eq!(state.selected_scope(), Some(&choices[1].identity));
+        state.publish(generation, vec![result_row(1)], false);
+        assert!(state.frame().unwrap().rows.is_empty());
+        state.publish(next, vec![result_row(0)], false);
+
+        // Re-enter and cancel only the transient popup, then type in query.
+        let view = state.frame().unwrap();
+        build_launcher_frame(
+            &context,
+            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+            &view,
+        );
+        let closed = build_launcher_frame(
+            &context,
+            launcher_input(vec![key(egui::Key::Escape, egui::Modifiers::NONE)]),
+            &view,
+        );
+        assert!(!closed
+            .commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::Cancel | UiCommand::SetScope(_))));
+        let edited = build_launcher_frame(
+            &context,
+            launcher_input(vec![egui::Event::Text("!".into())]),
+            &view,
+        );
+        assert!(edited
+            .commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::SetQuery(query) if query == "scope!")));
+    }
+}
+
+#[test]
+fn keyboard_scope_picker_stops_at_first_close_or_commit_boundary() {
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for commit in [false, true] {
+        let context = create_launcher_context();
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        state.apply(UiCommand::SetQuery("scope".into()));
+        let generation = Generation::from_raw(1);
+        let choices: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|owner| crikey_ui::ScopeChoice {
+                identity: crikey_ui::ScopeIdentity {
+                    owner: PluginId(owner.into()),
+                    id: crikey_core::result_presentation::ScopeId("private".into()),
+                    source: crikey_ui::PublicationIdentity::Suggestion {
+                        generation,
+                        producer: 1,
+                    },
+                },
+                label: format!("Provider {owner}"),
+            })
+            .collect();
+        let mut restoration = state.navigation_restoration();
+        restoration.scope = Some(choices[0].identity.clone());
+        state.restore_navigation_state(restoration);
+        state.begin_generation(generation);
+        state.set_root_presentation(generation, choices.clone(), Vec::new(), Vec::new());
+        state.publish(generation, vec![result_row(0)], false);
+        let view = state.frame().unwrap();
+        build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+        build_launcher_frame(
+            &context,
+            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+            &view,
+        );
+        let highlighted = build_launcher_frame(
+            &context,
+            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)]),
+            &view,
+        );
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(painted(&highlighted, "Provider b"));
+        let closed = build_launcher_frame(
+            &context,
+            launcher_input(vec![
+                key(
+                    if commit {
+                        egui::Key::Enter
+                    } else {
+                        egui::Key::Escape
+                    },
+                    egui::Modifiers::NONE,
+                ),
+                key(egui::Key::Enter, egui::Modifiers::NONE),
+            ]),
+            &view,
+        );
+        assert!(!context.memory(|memory| memory.any_popup_open()));
+        let scope_changes: Vec<_> = closed
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::SetScope(scope) => Some(scope),
+                _ => None,
+            })
+            .collect();
+        if commit {
+            assert_eq!(scope_changes, [&Some(choices[1].identity.clone())]);
+        } else {
+            assert!(scope_changes.is_empty());
+        }
+        let mut query_effects = Vec::new();
+        for command in closed.commands {
+            if let Some(crikey_ui::UiEffect::Query(query)) = state.apply(command) {
+                query_effects.push(query);
+            }
+        }
+        if commit {
+            assert_eq!(query_effects, ["scope"]);
+            assert_eq!(state.selected_scope(), Some(&choices[1].identity));
+            assert!(!state.admits_root_generation(generation));
+        } else {
+            assert!(query_effects.is_empty());
+            assert_eq!(state.selected_scope(), Some(&choices[0].identity));
+            assert!(state.admits_root_generation(generation));
+        }
+    }
+}
+
+#[test]
+fn keyboard_scope_picker_keeps_the_query_prefix_before_a_coalesced_open_and_selection() {
+    let context = create_launcher_context();
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    state.apply(UiCommand::SetQuery("scope".into()));
+    let generation = Generation::from_raw(1);
+    state.begin_generation(generation);
+    let choice = crikey_ui::ScopeChoice {
+        identity: crikey_ui::ScopeIdentity {
+            owner: PluginId("provider".into()),
+            id: crikey_core::result_presentation::ScopeId("private".into()),
+            source: crikey_ui::PublicationIdentity::Suggestion {
+                generation,
+                producer: 1,
+            },
+        },
+        label: "Private".into(),
+    };
+    state.set_root_presentation(generation, vec![choice.clone()], Vec::new(), Vec::new());
+    let view = state.frame().unwrap();
+    build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let frame = build_launcher_frame(
+        &context,
+        launcher_input(vec![
+            egui::Event::Text("!".into()),
+            key(egui::Key::ArrowDown, egui::Modifiers::ALT),
+            key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+        ]),
+        &view,
+    );
+    let query_at = frame
+        .commands
+        .iter()
+        .position(|command| {
+            matches!(command,
+        UiCommand::SetQuery(query) if query == "scope!")
+        })
+        .expect("query prefix is edited by TextEdit");
+    let scope_at = frame
+        .commands
+        .iter()
+        .position(|command| {
+            matches!(command,
+        UiCommand::SetScope(Some(identity)) if identity == &choice.identity)
+        })
+        .expect("picker selects exact scope");
+    assert!(query_at < scope_at);
+    let mut query_effects = Vec::new();
+    for command in frame.commands {
+        if let Some(crikey_ui::UiEffect::Query(query)) = state.apply(command) {
+            query_effects.push(query);
+        }
+    }
+    assert_eq!(query_effects.last().map(String::as_str), Some("scope!"));
+    assert!(query_effects.iter().all(|query| query == "scope!"));
+    assert_eq!(state.selected_scope(), Some(&choice.identity));
+    assert!(!state.admits_root_generation(generation));
+}
+
+#[test]
+fn keyboard_scope_picker_can_clear_an_unavailable_scope_without_any_choices() {
+    let context = create_launcher_context();
+    let mut view = model("scope");
+    view.navigation.selected_scope = Some(crikey_ui::ScopeIdentity {
+        owner: PluginId("gone".into()),
+        id: crikey_core::result_presentation::ScopeId("private".into()),
+        source: crikey_ui::PublicationIdentity::Suggestion {
+            generation: Generation::from_raw(1),
+            producer: 1,
+        },
+    });
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    let opened = build_launcher_frame(
+        &context,
+        launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+        &view,
+    );
+    assert!(painted(&opened, "All"));
+    let chosen = build_launcher_frame(
+        &context,
+        launcher_input(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]),
+        &view,
+    );
+    assert!(chosen
+        .commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::SetScope(None))));
 }
 
 #[test]
