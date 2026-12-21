@@ -948,25 +948,23 @@ fn paint_editor(
 ) -> Option<TypedInputSubmission> {
     let mut submitted = None;
     let mut first = true;
-    editor.capture_input_focus(context);
-    let _ = context.run(
-        egui::RawInput {
-            events,
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(720.0, 520.0),
-            )),
-            ..Default::default()
-        },
-        |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                if let Some(submission) = editor.draw(ui, input, &mut Vec::new(), first) {
-                    submitted = Some(submission);
-                }
-            });
-            first = false;
-        },
-    );
+    let mut raw = egui::RawInput {
+        events,
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(720.0, 520.0),
+        )),
+        ..Default::default()
+    };
+    editor.prepare_input(context, &mut raw, input, None);
+    let _ = context.run(raw, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            if let Some(submission) = editor.draw(ui, input, &mut Vec::new(), first) {
+                submitted = Some(submission);
+            }
+        });
+        first = false;
+    });
     submitted
 }
 
@@ -1747,8 +1745,14 @@ fn paint_restored_editor(
     let mut submitted = None;
     let mut commands = Vec::new();
     let mut first = true;
-    editor.capture_input_focus(context);
-    let output = context.run(input_events(events), |context| {
+    let mut raw = input_events(events);
+    editor.prepare_input(
+        context,
+        &mut raw,
+        frame.navigation.inline_arguments.as_ref(),
+        None,
+    );
+    let output = context.run(raw, |context| {
         egui::CentralPanel::default().show(context, |ui| {
             if let Some(value) = editor.draw(
                 ui,
