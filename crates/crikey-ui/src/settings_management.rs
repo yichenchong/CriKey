@@ -633,7 +633,7 @@ fn public_input(
     id: egui::Id,
     draw: impl FnOnce(&mut egui::Ui) -> egui::Response,
 ) -> egui::Response {
-    let (active, owner, events) = ui.data_mut(|data| {
+    let (active, restore_focus, owner, events) = ui.data_mut(|data| {
         let mut routed = data
             .remove_temp::<PublicInput>(public_input_id())
             .unwrap_or_default();
@@ -643,7 +643,7 @@ fn public_input(
             .find(|(target, _)| *target == id)
             .map(|(_, events)| std::mem::take(events))
             .unwrap_or_default();
-        let result = (routed.active, routed.owner, events);
+        let result = (routed.active, routed.restore_focus, routed.owner, events);
         data.insert_temp(public_input_id(), routed);
         result
     });
@@ -654,7 +654,9 @@ fn public_input(
     let previous_native = crate::native::swap_native_input(ui.ctx(), events.native);
     let temporary = has_events && owner != Some(id);
     let ime = temporary.then(|| ui.ctx().output_mut(|output| output.ime.take()));
-    if has_events || owner == Some(id) {
+    // Empty receipt/layout turns must leave egui's delayed Shift+Tab owner
+    // alone. The captured pre-pass owner is not a request to restore focus.
+    if has_events || restore_focus && owner == Some(id) {
         ui.memory_mut(|memory| {
             memory.stop_text_input();
             memory.interested_in_focus(id);
@@ -899,11 +901,12 @@ fn draw_input(
     max_bytes: usize,
 ) -> (egui::Response, bool, bool, bool) {
     if !secret {
-        let mut enter = false;
+        let mut commit = false;
         let mut rejected = false;
         let mut original = None;
         let response = public_input(ui, id.with("text"), |ui| {
-            if ui.memory(|memory| memory.focused() == Some(id.with("text"))) {
+            let owns_input = ui.memory(|memory| memory.focused() == Some(id.with("text")));
+            if owns_input {
                 let mut events = ui.input_mut(|input| std::mem::take(&mut input.events));
                 crate::native::retain_native_input(ui.ctx(), &mut events, |event, exact| {
                     let egui::Event::Key {
@@ -923,7 +926,7 @@ fn draw_input(
                 });
                 ui.input_mut(|input| input.events = events);
             }
-            enter = crate::native::native_plain_enter(ui.ctx());
+            let enter = owns_input && crate::native::native_plain_enter(ui.ctx());
             let incoming = ui.input(|input| {
                 input.events.iter().fold(0_usize, |bytes, event| {
                     bytes.saturating_add(match event {
@@ -943,6 +946,11 @@ fn draw_input(
                     .desired_width(ui.available_width()),
             );
             rejected = buffer.rejected();
+            // lost_focus() compares against the previous frame, which misses
+            // an editor acquired and submitted in this same ordered batch.
+            // Observe the actual relinquishment instead; IME-owned Enter keeps
+            // the editor focused and therefore cannot commit.
+            commit = enter && ui.memory(|memory| memory.focused() != Some(id.with("text")));
             response
         });
         remember_input(
@@ -955,7 +963,6 @@ fn draw_input(
             }),
         );
         let changed = response.changed();
-        let commit = enter && response.lost_focus();
         if rejected {
             if let Some(original) = original {
                 text.clear();
@@ -2058,8 +2065,14 @@ mod tests {
                 .expect("Enter submits the real editor draft");
             panel.loading = true;
             if replace_draft {
-                context.memory_mut(|memory| memory.request_focus(id.with("text")));
-                let _ = paint(&context, &panel, vec![egui::Event::Text("8".into())], 3.0);
+                // Save retired the old editing owner. Paint the loading layout
+                // before deliberately clicking its still-visible retained value;
+                // assigning focus to the retired id is not a user refocus.
+                let loading = paint(&context, &panel, Vec::new(), 2.5);
+                let mut events = managed_click(managed_text_position(&loading, &submitted));
+                events.push(egui::Event::Text("8".into()));
+                let _ = paint(&context, &panel, events, 3.0);
+                assert_eq!(context.memory(|memory| memory.focused()), Some(id.with("text")));
             }
             let before_receipt = context.data(|data| data.get_temp::<Draft>(id)).unwrap();
             // Filtering/category navigation can hide the editor while Save is

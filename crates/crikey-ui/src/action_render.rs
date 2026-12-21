@@ -103,7 +103,7 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                                 collection = true;
                             }
                             commands.push(command);
-                            consumed_text_key = native.text(index, !modifiers.ctrl
+                            consumed_text_key = native.paired_text(index, !modifiers.ctrl
                                 && !modifiers.command
                                 && !modifiers.mac_cmd
                                 && (*key == egui::Key::Space || key.symbol_or_name().len() == 1));

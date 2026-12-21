@@ -455,6 +455,43 @@ impl NativeNavigationInput {
             .extend(other.0.drain(..).map(|(index, key)| (index + offset, key)));
     }
 
+    fn retain_events(
+        &mut self,
+        events: &mut Vec<egui::Event>,
+        mut retain: impl FnMut(&mut egui::Event, Option<NativeKeyInput>) -> bool,
+    ) {
+        let mut old_index = 0;
+        let mut new_index = 0;
+        let mut cursor = 0;
+        let mut previous_pair: Option<usize> = None;
+        events.retain_mut(|event| {
+            let entry = self
+                .0
+                .get(cursor)
+                .filter(|entry| entry.0 == old_index)
+                .map(|_| cursor);
+            let exact = entry.map(|entry| self.0[entry].1);
+            let keep = retain(event, exact);
+            if let Some(previous) = previous_pair.take() {
+                if !keep {
+                    self.0[previous].1.paired_text = false;
+                }
+            }
+            if let Some(entry) = entry {
+                let metadata = &mut self.0[entry];
+                metadata.0 = if keep { new_index } else { usize::MAX };
+                if keep && metadata.1.paired_text {
+                    previous_pair = Some(entry);
+                }
+                cursor += 1;
+            }
+            old_index += 1;
+            new_index += usize::from(keep);
+            keep
+        });
+        self.0.retain(|entry| entry.0 != usize::MAX);
+    }
+
     fn tail(&mut self, start: usize, end: usize) -> Self {
         let tail = Self(
             self.0
@@ -488,42 +525,13 @@ pub(crate) fn retain_native_input(
 pub(crate) fn route_native_input(
     context: &egui::Context,
     events: &mut Vec<egui::Event>,
-    mut retain: impl FnMut(&mut egui::Event, Option<NativeKeyInput>) -> bool,
+    retain: impl FnMut(&mut egui::Event, Option<NativeKeyInput>) -> bool,
 ) {
     let mut native = context.data_mut(|data| {
         data.remove_temp::<NativeNavigationInput>(native_navigation_input_id())
             .unwrap_or_default()
     });
-    let mut old_index = 0;
-    let mut new_index = 0;
-    let mut cursor = 0;
-    let mut previous_pair: Option<usize> = None;
-    events.retain_mut(|event| {
-        let entry = native
-            .0
-            .get(cursor)
-            .filter(|entry| entry.0 == old_index)
-            .map(|_| cursor);
-        let exact = entry.map(|entry| native.0[entry].1);
-        let keep = retain(event, exact);
-        if let Some(previous) = previous_pair.take() {
-            if !keep {
-                native.0[previous].1.paired_text = false;
-            }
-        }
-        if let Some(entry) = entry {
-            let metadata = &mut native.0[entry];
-            metadata.0 = if keep { new_index } else { usize::MAX };
-            if keep && metadata.1.paired_text {
-                previous_pair = Some(entry);
-            }
-            cursor += 1;
-        }
-        old_index += 1;
-        new_index += usize::from(keep);
-        keep
-    });
-    native.0.retain(|entry| entry.0 != usize::MAX);
+    native.retain_events(events, retain);
     context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
 }
 
@@ -563,7 +571,7 @@ fn queue_action_tail(
     events: Vec<egui::Event>,
     native: NativeNavigationInput,
     settings_traversal: bool,
-) {
+) -> u64 {
     static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT_INPUT
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
@@ -601,6 +609,7 @@ fn queue_action_tail(
             }),
         );
     });
+    token
 }
 
 fn has_action_input(context: &egui::Context) -> bool {
@@ -895,6 +904,7 @@ fn build_launcher_frame_with_transparency(
     let mut commands = Vec::new();
     let mut pass_commands = Vec::new();
     let mut first_pass = true;
+    let mut scope_close = None;
     let typed_input = model.navigation.inline_arguments.as_ref().filter(|_| {
         !model.settings_open && model.page.is_none() && !model.navigation.standard_refresh_pending
     });
@@ -905,7 +915,7 @@ fn build_launcher_frame_with_transparency(
     editor.prepare_input(context, &mut input, typed_input, outer_popup_target);
     let output = context.run(input, |context| {
         pass_commands.clear();
-        draw_launcher(
+        let pass_scope_close = draw_launcher(
             context,
             model,
             &mut pass_commands,
@@ -918,6 +928,7 @@ fn build_launcher_frame_with_transparency(
             native_web_input,
         );
         if first_pass {
+            scope_close = pass_scope_close;
             // egui 0.29 drains RawInput events into the first pass only.
             // Preserve that pass's ordered effects, including equal events and
             // consumed shortcuts, query edits, settings commits and focus.
@@ -942,6 +953,24 @@ fn build_launcher_frame_with_transparency(
             }
         }
     });
+    if let Some(ScopeInputClose { continuation }) = scope_close {
+        // egui applies cardinal arrow focus in end_pass, after widget paint.
+        // Finalize this actual first-pass close only after every pass completes.
+        context.memory_mut(|memory| memory.request_focus(query_edit_id()));
+        if let Some(token) = continuation {
+            context.data_mut(|data| {
+                if let Some(Some(mut pending)) =
+                    data.remove_temp::<Option<DeferredActionInput>>(action_input_queue())
+                {
+                    if pending.token == token {
+                        pending.focus = Some(query_edit_id());
+                    }
+                    data.insert_temp(action_input_queue(), Some(pending));
+                }
+            });
+        }
+        context.request_repaint();
+    }
     if let Some(surface) = &model.navigation.standard {
         for command in &mut commands {
             let action = match command {
@@ -4060,6 +4089,22 @@ fn native_shortcut_capture(key: Key<&str>, modifiers: ModifiersState, target: &s
 mod settings_input_boundary_tests {
     use super::*;
 
+    fn build_launcher_frame(
+        context: &egui::Context,
+        mut input: RawInput,
+        model: &ViewModel,
+    ) -> NativeUiFrame {
+        // These fixtures deliver distinct single clicks. Pinned egui counts
+        // rapid clicks across different targets as double/triple clicks too.
+        let time = context.data_mut(|data| {
+            let time = data.get_temp_mut_or_default::<f64>(egui::Id::new("settings-boundary-input-time"));
+            *time += 1.0;
+            *time
+        });
+        input.time = Some(time);
+        super::build_launcher_frame(context, input, model)
+    }
+
     fn input(events: Vec<egui::Event>) -> RawInput {
         RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -4153,7 +4198,7 @@ mod settings_input_boundary_tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        for tabs in [1, 3] {
+        for (tabs, backward) in [(1, false), (3, false), (1, true)] {
             let context = create_launcher_context();
             let mut state = crate::LauncherViewModel::new();
             state.activate();
@@ -4182,7 +4227,10 @@ mod settings_input_boundary_tests {
                 projection_config: 1,
                 projection_schema: 1,
                 authoritative: true,
-                fields: Arc::from([field(first_key, "First", "left"), field(second_key, "Second", "")]),
+                fields: Arc::from([
+                    field(first_key, "First", "left"),
+                    field(second_key, "Second", if backward { "right" } else { "" }),
+                ]),
                 ..Default::default()
             });
             let mut view = state.frame().unwrap();
@@ -4192,15 +4240,18 @@ mod settings_input_boundary_tests {
                 &context,
                 &mut state,
                 &mut view,
-                click(center(&first, "left")),
+                click(center(&first, if backward { "right" } else { "left" })),
                 &mut edits,
             );
             let first_id =
                 egui::Id::new(("managed-setting", Some(view_id.get()), first_key, false)).with("text");
             let second_id =
                 egui::Id::new(("managed-setting", Some(view_id.get()), second_key, false)).with("text");
-            assert_eq!(context.memory(|memory| memory.focused()), Some(first_id));
-            // Select the real first editor's existing value without changing
+            assert_eq!(
+                context.memory(|memory| memory.focused()),
+                Some(if backward { second_id } else { first_id })
+            );
+            // Select the real focused editor's existing value without changing
             // the draft or enabling its Save/Discard controls yet.
             paint(
                 &context,
@@ -4215,8 +4266,28 @@ mod settings_input_boundary_tests {
                 }],
                 &mut edits,
             );
-            let mut events = vec![egui::Event::Text("A".into())];
-            events.extend((0..tabs).map(|_| key(egui::Key::Tab)));
+            let mut events = if backward {
+                vec![
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::SHIFT,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    },
+                ]
+            } else {
+                let mut events = vec![egui::Event::Text("A".into())];
+                events.extend((0..tabs).map(|_| key(egui::Key::Tab)));
+                events
+            };
             events.push(egui::Event::Text("B".into()));
             let mut rendered = paint(&context, &mut state, &mut view, events, &mut edits);
             // Each Tab is delivered once, after its preceding prefix receipt;
@@ -4232,6 +4303,24 @@ mod settings_input_boundary_tests {
                 "every correlated traversal must settle"
             );
             assert!(edits.is_empty(), "typing or traversing must not save");
+            if backward {
+                assert_eq!(
+                    context.memory(|memory| memory.focused()),
+                    Some(first_id),
+                    "the delayed Shift+Tab destination must survive the empty receipt turn"
+                );
+                center(&rendered, "B");
+                center(&rendered, "right");
+                paint(
+                    &context,
+                    &mut state,
+                    &mut view,
+                    vec![key(egui::Key::Enter)],
+                    &mut edits,
+                );
+                assert_eq!(edits, vec![(first_key.into(), "B".into())]);
+                continue;
+            }
             center(&rendered, "A");
             if tabs == 1 {
                 let focused = context
@@ -5715,9 +5804,20 @@ fn scope_owns_keyboard(context: &egui::Context) -> bool {
     cursor.is_some() || id.is_some_and(|id| egui::ComboBox::is_open(context, id))
 }
 
+#[derive(Clone, Copy)]
+struct ScopeInputClose {
+    continuation: Option<u64>,
+}
+
 /// Alt+Down enters the real scope popup; plain Tab remains query completion.
 /// Keep its keyboard cursor separate from the selected, owner-qualified scope.
-fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
+fn scope_keyboard(
+    context: &egui::Context,
+    model: &ViewModel,
+    commands: &mut Vec<UiCommand>,
+) -> Option<ScopeInputClose> {
+    let mut return_query_focus = false;
+    let mut continuation = None;
     let visible = !model.settings_open
         && model.page.is_none()
         && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some());
@@ -5779,52 +5879,88 @@ fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec
     if let Some(mut index) = cursor {
         index = index.min(model.navigation.scopes.len());
         let mut close = false;
+        let mut retained = 0;
+        let mut suffix_start = None;
         let mut events = context.input_mut(|input| std::mem::take(&mut input.events));
         retain_native_input(context, &mut events, |event, exact| {
-            if close {
-                return true;
-            }
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = event
-            else {
-                return true;
-            };
-            if exact.map_or(!modifiers.matches_exact(egui::Modifiers::NONE), |modifiers| {
-                modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.meta
-            }) {
-                // This is a host popup, not a document editor. Do not let
-                // egui reinterpret a lossy modified key as plain selection.
-                return !matches!(
-                    key,
-                    egui::Key::ArrowDown | egui::Key::ArrowUp | egui::Key::Enter | egui::Key::Escape
-                );
-            }
-            match key {
-                egui::Key::ArrowDown => index = (index + 1).min(model.navigation.scopes.len()),
-                egui::Key::ArrowUp => index = index.saturating_sub(1),
-                egui::Key::Enter => {
-                    commands.push(UiCommand::SetScope(
-                        index
-                            .checked_sub(1)
-                            .map(|index| model.navigation.scopes[index].identity.clone()),
-                    ));
-                    close = true;
+            let keep = (|| {
+                if close {
+                    return true;
                 }
-                egui::Key::Escape => close = true,
-                _ => return true,
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if exact.map_or(!modifiers.matches_exact(egui::Modifiers::NONE), |modifiers| {
+                    modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.meta
+                }) {
+                    // This is a host popup, not a document editor. Do not let
+                    // egui reinterpret a lossy modified key as plain selection.
+                    return !matches!(
+                        key,
+                        egui::Key::ArrowDown | egui::Key::ArrowUp | egui::Key::Enter | egui::Key::Escape
+                    );
+                }
+                match key {
+                    egui::Key::ArrowDown => index = (index + 1).min(model.navigation.scopes.len()),
+                    egui::Key::ArrowUp => index = index.saturating_sub(1),
+                    egui::Key::Enter => {
+                        commands.push(UiCommand::SetScope(
+                            index
+                                .checked_sub(1)
+                                .map(|index| model.navigation.scopes[index].identity.clone()),
+                        ));
+                        close = true;
+                    }
+                    egui::Key::Escape => close = true,
+                    _ => return true,
+                }
+                false
+            })();
+            if close && suffix_start.is_none() {
+                suffix_start = Some(retained);
             }
-            false
+            retained += usize::from(keep);
+            keep
         });
+        if let Some(start) = suffix_start.filter(|start| *start < events.len()) {
+            let mut suffix = events.split_off(start);
+            let mut native = context.data_mut(|data| {
+                data.get_temp_mut_or_default::<NativeNavigationInput>(native_navigation_input_id())
+                    .tail(start, start)
+            });
+            native.retain_events(&mut suffix, |event, exact| {
+                let egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Escape | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let modifiers = exact.map_or_else(
+                    || action_render::egui_navigation_modifiers(*modifiers),
+                    |key| key.modifiers,
+                );
+                // Additional popup-control presses remain popup-owned; text,
+                // editor keys, IME and releases transfer through the real receipt.
+                modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.meta
+            });
+            if !suffix.is_empty() {
+                continuation = Some(queue_action_tail(context, model, suffix, native, false));
+                commands.push(UiCommand::UserActivity);
+            }
+        }
         context.input_mut(|input| input.events = events);
         if close {
-            context.memory_mut(|memory| {
-                memory.close_popup();
-                memory.request_focus(query_edit_id());
-            });
+            context.memory_mut(|memory| memory.close_popup());
+            return_query_focus = true;
             cursor = None;
         } else {
             cursor = Some(index);
@@ -5836,6 +5972,7 @@ fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec
             data.insert_temp(scope_picker_id(), index);
         }
     });
+    return_query_focus.then_some(ScopeInputClose { continuation })
 }
 
 fn draw_launcher(
@@ -5845,7 +5982,7 @@ fn draw_launcher(
     transparent: bool,
     typed: TypedInputPass<'_>,
     native_web_input: bool,
-) {
+) -> Option<ScopeInputClose> {
     let appearance = resolved_appearance(context);
     let colors = &appearance.palette;
     prepare_navigation_focus(context, model);
@@ -5869,9 +6006,11 @@ fn draw_launcher(
         } else {
             None
         };
-    if scope_tail.is_none() {
-        scope_keyboard(context, model, commands);
-    }
+    let mut scope_close = if scope_tail.is_none() {
+        scope_keyboard(context, model, commands)
+    } else {
+        None
+    };
     if !preview_render::retains_image(model) {
         preview_render::release_texture(context);
     }
@@ -5927,7 +6066,7 @@ fn draw_launcher(
             if let Some((events, native)) = scope_tail.take() {
                 ui.input_mut(|input| input.events = events);
                 context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
-                scope_keyboard(context, model, commands);
+                scope_close = scope_keyboard(context, model, commands);
             }
             if !model.settings_open
                 && model.page.is_none()
@@ -6112,6 +6251,7 @@ fn draw_launcher(
     if open_settings && model.navigation.inline_arguments.is_some() {
         commands.push(UiCommand::OpenSettings);
     }
+    scope_close
 }
 
 fn draw_query(
