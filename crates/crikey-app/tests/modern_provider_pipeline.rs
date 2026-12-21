@@ -1270,6 +1270,7 @@ fn catalog_only_deferred_preview_keeps_the_actual_producer_after_empty_suggest()
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: Some(crikey_ui::PreviewSource::Catalog),
         }],
         false,
     );
@@ -1294,6 +1295,232 @@ fn catalog_only_deferred_preview_keeps_the_actual_producer_after_empty_suggest()
             "catalog preview did not finish"
         );
         sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change() {
+    use std::io::Write as _;
+
+    require_modern_interpreter();
+    fn wait_for<T>(mut observe: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(value) = observe() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "modern publication did not finish"
+            );
+            sleep(Duration::from_millis(2));
+        }
+    }
+    for replacement in [true, false] {
+        let scratch = Scratch::new("publication-preview");
+        let root = scratch.subdir("plugins");
+        let witnesses = scratch.subdir("witnesses");
+        write_modern_plugin(
+            &root,
+            "publication",
+            "preview_plugin",
+            if replacement {
+                "DeferredPublication"
+            } else {
+                "UnsupportedCatalog"
+            },
+            include_str!("../../../compatibility/test-plugins/modern-preview/preview_plugin.py"),
+        );
+        fs::write(
+            root.join("publication/preview-witness-directory"),
+            witnesses.to_str().unwrap(),
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("publication/crikey.toml"))
+            .unwrap()
+            .write_all(b"\n[permissions]\nprocess = true\n")
+            .unwrap();
+        let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut provider = ModernProvider::load(
+            &mut pipeline,
+            &[root],
+            Some(scratch.subdir("index")),
+            scratch.join("cache"),
+            &DisabledPlugins::default(),
+        );
+        let owner = modern_plugin("publication");
+        provider
+            .request_catalog_build(&owner, 1, Generation::ZERO)
+            .unwrap();
+        let build = wait_for(|| provider.take_catalog_results().into_iter().next());
+        let CatalogBuildResult::Complete(build) = build else {
+            panic!("catalog failed")
+        };
+        let item = build
+            .items
+            .iter()
+            .find(|item| item.stable_id.0 == "text")
+            .unwrap()
+            .clone();
+        if replacement {
+            assert!(build.items.iter().any(|item| item.stable_id.0 == "unmatched"
+                && item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred")));
+        }
+        let mut search = crikey_app::SearchService::new(crikey_app::App::new());
+        search.replace_catalog(&owner, 1, build.items).unwrap();
+        for stage in [
+            crikey_app::StartupStage::WindowAndHotkey,
+            crikey_app::StartupStage::PersistedCatalog,
+            crikey_app::StartupStage::AcceptQueries,
+        ] {
+            search.complete_stage(stage).unwrap();
+        }
+        let generation = search.submit_query("Publication text").unwrap();
+        let rows = search.result_rows();
+        assert_eq!(rows.len(), 1);
+        let modern = ModernDriver::spawn(provider, pipeline, |_| {});
+        let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let native_provider =
+            crikey_app::NativeProvider::load(&mut native_pipeline, &[], &DisabledPlugins::default());
+        let native = crikey_app::NativeDriver::spawn(native_provider, native_pipeline, Box::new(|_| {}));
+        let mut router = PluginActionRouter::default();
+        router
+            .register_with_permissions(modern.permissions(), modern.action_executor())
+            .unwrap();
+        search.set_plugin_action_router(Arc::new(router));
+        let mut service = crikey_app::PreviewService::new(&native, &modern, || {});
+        let mut model = crikey_ui::LauncherViewModel::new();
+        model.activate();
+        model.apply(crikey_ui::UiCommand::SetQuery("Publication text".into()));
+        model.begin_generation(generation);
+        model.publish(generation, rows, false);
+        let selection = model.preview_selection().unwrap();
+        assert_eq!(selection.item, item.stable_id);
+        service.synchronize(&mut model, &search);
+        let initial = model.frame().unwrap();
+        let starts = fs::read_to_string(witnesses.join("starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+        if replacement {
+            assert!(matches!(
+                initial.preview.status,
+                Some(crikey_ui::PreviewStatus::Content(_))
+            ));
+            modern.submit(generation, "Publication text", 1, Vec::new(), false, 0);
+            wait_for(|| witnesses.join("suggest-started").exists().then_some(()));
+            service.synchronize(&mut model, &search);
+            assert!(!witnesses.join("preview-calls").exists());
+            fs::write(witnesses.join("suggest-release"), "").unwrap();
+            let outcome = wait_for(|| {
+                modern.take_outcome().filter(|frame| {
+                    frame.generation == generation
+                        && !frame.pending_plugins
+                        && frame.rows.iter().any(|row| row.item == item.stable_id)
+                })
+            });
+            model.publish(generation, outcome.rows.to_vec(), false);
+            assert_eq!(model.preview_selection(), Some(selection.clone()));
+            let link_target = wait_for(|| {
+                service.synchronize(&mut model, &search);
+                let frame = model.frame()?;
+                match frame.preview.status {
+                    Some(crikey_ui::PreviewStatus::Content(content)) => {
+                        assert_eq!(
+                            content.content.text,
+                            Some(crikey_core::PreviewText::Plain(format!(
+                                "Publication preview from {}",
+                                starts.trim()
+                            )))
+                        );
+                        Some(frame.preview.link_target)
+                    }
+                    Some(
+                        crikey_ui::PreviewStatus::Unavailable(reason)
+                        | crikey_ui::PreviewStatus::Error(reason),
+                    ) => {
+                        panic!("same-producer replacement failed: {reason}")
+                    }
+                    _ => None,
+                }
+            });
+            let mut row = model.selected_preview_row().unwrap().clone();
+            row.description = "Cosmetic publication".into();
+            model.publish(generation, vec![row], false);
+            service.synchronize(&mut model, &search);
+            assert_eq!(model.preview_selection(), Some(selection.clone()));
+            let cosmetic = model.frame().unwrap();
+            assert!(matches!(
+                cosmetic.preview.status,
+                Some(crikey_ui::PreviewStatus::Content(_))
+            ));
+            assert_eq!(cosmetic.preview.link_target, link_target);
+            assert_eq!(
+                fs::read_to_string(witnesses.join("preview-calls")).unwrap(),
+                "text\n"
+            );
+            assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+            fs::write(witnesses.join("suggest-metadata"), "").unwrap();
+            modern.submit(generation, "Publication text", 2, Vec::new(), false, 0);
+            let outcome = wait_for(|| {
+                modern.take_outcome().filter(|frame| {
+                    frame.generation == generation
+                        && !frame.pending_plugins
+                        && frame
+                            .rows
+                            .iter()
+                            .any(|row| row.item == item.stable_id && row.deferred_preview.is_none())
+                })
+            });
+            // The producer cache has changed, but this row is not admitted yet.
+            service.synchronize(&mut model, &search);
+            assert!(model.frame().is_none_or(|frame| matches!(
+                frame.preview.status,
+                Some(crikey_ui::PreviewStatus::Content(_))
+            ) && frame.preview.link_target == link_target));
+            model.publish(generation, outcome.rows.to_vec(), false);
+            service.synchronize(&mut model, &search);
+            assert_eq!(model.preview_selection(), Some(selection));
+            let metadata = model.frame().unwrap();
+            assert!(
+                matches!(&metadata.preview.status, Some(crikey_ui::PreviewStatus::Content(content))
+                if content.content.text == Some(crikey_core::PreviewText::Plain("Suggestion metadata".into())))
+            );
+            assert!(metadata.preview.link_target.is_none());
+            assert_eq!(
+                fs::read_to_string(witnesses.join("preview-calls")).unwrap(),
+                "text\n"
+            );
+            assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+        } else {
+            assert!(matches!(
+                initial.preview.status,
+                Some(crikey_ui::PreviewStatus::Unavailable(_))
+            ));
+            let mut row = model.selected_preview_row().unwrap().clone();
+            row.description = "Still actionable".into();
+            model.publish(generation, vec![row], false);
+            service.synchronize(&mut model, &search);
+            assert_eq!(model.preview_selection(), Some(selection));
+            assert!(!witnesses.join("preview-calls").exists());
+            assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+            let Some(crikey_ui::UiEffect::Execute { item, action }) =
+                model.apply(crikey_ui::UiCommand::ExecuteDefault)
+            else {
+                panic!("preview refusal must not disable ordinary execution")
+            };
+            assert!(matches!(
+                search.execute(&item, &action).unwrap(),
+                crikey_app::ActionSubmission::Completed
+            ));
+            wait_for(|| {
+                fs::read_to_string(witnesses.join("ordinary-executed"))
+                    .ok()
+                    .filter(|text| text == "ordinary execution")
+            });
+            assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+            assert!(!witnesses.join("preview-calls").exists());
+        }
     }
 }
 

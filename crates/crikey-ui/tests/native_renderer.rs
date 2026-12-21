@@ -57,6 +57,7 @@ fn result_row(index: usize) -> ResultRow {
         status: None,
         default_action: None,
         alternate_actions: Vec::new(),
+        deferred_preview: None,
     }
 }
 
@@ -3898,6 +3899,65 @@ fn action_launcher() -> crikey_ui::LauncherViewModel {
     launcher.begin_generation(Generation::from_raw(1));
     launcher.publish(Generation::from_raw(1), vec![row], false);
     launcher
+}
+
+#[test]
+fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
+    for ingress in ["enter", "footer", "row"] {
+        let context = create_launcher_context();
+        let mut launcher = action_launcher();
+        let mut rows = launcher.frame().unwrap().rows.to_vec();
+        // The primary is valid; validating the complete tree must still reject
+        // this alternate rather than execute a truncated action declaration.
+        rows[0].alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
+        launcher.publish(Generation::from_raw(1), rows, false);
+        let view = launcher.frame().unwrap();
+        assert!(view.action_panel.is_none());
+        assert!(view.rows[0].status.is_none());
+        let _ = build_launcher_frame(&context, launcher_input(vec![]), &view);
+        let initial = build_launcher_frame(&context, launcher_input(vec![]), &view);
+        if ingress == "enter" {
+            // Native ingress consumes plain Enter before egui and delivers
+            // ExecuteDefault to this same reducer.
+            assert_eq!(launcher.apply(UiCommand::ExecuteDefault), None);
+        } else {
+            let label = if ingress == "footer" {
+                "Run selected  Enter"
+            } else {
+                "Run  Enter"
+            };
+            let clicked = build_launcher_frame(
+                &context,
+                launcher_input(click_at(position_of(&initial, label) + egui::vec2(4.0, 4.0))),
+                &view,
+            );
+            assert_eq!(
+                clicked.commands,
+                vec![UiCommand::ActivateAction {
+                    target: crikey_ui::ActionTarget::of(&view.rows[0]),
+                    identity: crikey_ui::ActionIdentity::Plugin(crikey_core::ActionId("run".into())),
+                }]
+            );
+            for command in clicked.commands {
+                assert_eq!(launcher.apply(command), None);
+            }
+        }
+        let refused = launcher.frame().expect("direct refusal must request a repaint");
+        assert!(refused.action_panel.is_none());
+        let status = refused.rows[0]
+            .status
+            .as_ref()
+            .expect("visible selected-row refusal");
+        assert!(status.contains("text limit"));
+        assert!(status.len() <= crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES);
+        let painted = build_launcher_frame(&context, launcher_input(vec![]), &refused);
+        assert!(painted
+            .output
+            .shapes
+            .iter()
+            .any(|shape| contains_text(&shape.shape, status)));
+        assert_eq!(launcher.apply(UiCommand::ExecuteDefault), None);
+    }
 }
 
 #[test]

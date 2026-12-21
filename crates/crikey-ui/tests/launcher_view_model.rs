@@ -114,6 +114,7 @@ fn row(id: &str) -> ResultRow {
         status: None,
         default_action: Some(action("run")),
         alternate_actions: Vec::new(),
+        deferred_preview: None,
     }
 }
 
@@ -1217,6 +1218,7 @@ fn published_rows_reach_the_frame_with_every_display_field_intact() {
         status: Some("indexing".to_owned()),
         default_action: Some(action("launch")),
         alternate_actions: vec![action("open-private"), action("reveal")],
+        deferred_preview: None,
     };
 
     let mut view_model = LauncherViewModel::new();
@@ -2657,6 +2659,70 @@ fn preview_link_intent_cannot_follow_a_changed_selection() {
 }
 
 #[test]
+fn admitted_preview_declaration_retires_queued_links_before_service_synchronization() {
+    use crikey_ui::{prepare_preview, PreviewLinkTarget, PreviewSource, PreviewStatus};
+    for (before, after) in [
+        (PreviewSource::Catalog, None),
+        (PreviewSource::Suggestion, None),
+        (PreviewSource::Catalog, Some(PreviewSource::Suggestion)),
+        (PreviewSource::Suggestion, Some(PreviewSource::Catalog)),
+    ] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.apply(UiCommand::SetQuery("preview".into()));
+        let generation = Generation::from_raw(1);
+        model.begin_generation(generation);
+        let mut selected = row("A");
+        selected.deferred_preview = Some(before);
+        model.publish(generation, vec![selected.clone()], false);
+        let selection = model.preview_selection().unwrap();
+        let content = Arc::new(
+            prepare_preview(Arc::new(crikey_core::PreviewContent {
+                text: Some(crikey_core::PreviewText::Plain("Old selected detail".into())),
+                values: vec![crikey_core::PreviewValue {
+                    label: "Documentation".into(),
+                    value: "https://example.org/".into(),
+                    kind: crikey_core::PreviewValueKind::Link,
+                }],
+                ..Default::default()
+            }))
+            .unwrap(),
+        );
+        model.publish_preview(&selection, PreviewStatus::Content(Arc::clone(&content)));
+        let target = PreviewLinkTarget {
+            plugin: selection.plugin.clone(),
+            selection: selection.clone(),
+            incarnation: 3,
+            request: 5,
+        };
+        model.set_preview_link_target(target.clone());
+        selected.description = "Cosmetic publication".into();
+        model.publish(generation, vec![selected.clone()], false);
+        let cosmetic = expect_frame(&mut model);
+        assert_eq!(cosmetic.preview.link_target, Some(target.clone()));
+        let Some(PreviewStatus::Content(retained)) = cosmetic.preview.status else {
+            panic!("a cosmetic publication retired the preview");
+        };
+        assert!(Arc::ptr_eq(&retained, &content));
+
+        // This click was queued from the old frame. The real host reduces it
+        // after publishing provider rows and before synchronizing previews.
+        let queued_click = UiCommand::OpenPreviewLink {
+            target,
+            url: "https://example.org/".into(),
+        };
+        selected.deferred_preview = after;
+        model.publish(generation, vec![selected], false);
+        assert!(model.apply(queued_click).is_none());
+        assert_eq!(model.preview_selection(), Some(selection));
+        let retired = expect_frame(&mut model);
+        assert_eq!(selected_id(&retired), "A");
+        assert!(retired.preview.status.is_none());
+        assert!(retired.preview.link_target.is_none());
+    }
+}
+
+#[test]
 fn preview_selection_and_republication_keep_exact_owner_for_colliding_item_ids() {
     use crikey_ui::PreviewStatus;
     let mut first = row("shared");
@@ -2726,18 +2792,30 @@ fn action_frames_share_immutable_state_and_refresh_does_not_mutate_old_frames() 
 
 #[test]
 fn action_bounds_refuse_visibly_and_never_offer_a_truncated_executable_panel() {
-    let generation = fresh_generation();
-    let mut model = open_showing(generation, &["alpha"]);
-    let mut oversized = row("alpha");
-    oversized.alternate_actions = vec![action("oversized")];
-    oversized.alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
-    model.publish(generation, vec![oversized], false);
-    let _ = expect_frame(&mut model);
-    assert_eq!(model.apply(UiCommand::ShowActions), None);
-    let frame = expect_frame(&mut model);
-    assert!(frame.action_panel.is_none());
-    assert!(frame.rows[0].status.as_ref().unwrap().contains("text limit"));
-    assert_eq!(model.apply(UiCommand::ExecuteDefault), None);
+    for command in [
+        UiCommand::ExecuteDefault,
+        action_intent("alpha", "run"),
+        UiCommand::ShowActions,
+    ] {
+        let generation = fresh_generation();
+        let mut model = open_showing(generation, &["alpha"]);
+        let mut oversized = row("alpha");
+        oversized.alternate_actions = vec![action("oversized")];
+        oversized.alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
+        model.publish(generation, vec![oversized], false);
+        let before = expect_frame(&mut model);
+        assert!(before.action_panel.is_none());
+        assert!(before.rows[0].status.is_none());
+        // Each ingress starts fresh: discovery must not supply the diagnostic
+        // before direct Enter or the identity-qualified pointer activation.
+        assert_eq!(model.apply(command), None);
+        let frame = expect_frame(&mut model);
+        assert!(frame.action_panel.is_none());
+        let status = frame.rows[0].status.as_ref().unwrap();
+        assert!(status.contains("text limit"));
+        assert!(status.len() <= crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES);
+        assert_eq!(model.apply(UiCommand::ExecuteDefault), None);
+    }
 }
 
 #[test]
