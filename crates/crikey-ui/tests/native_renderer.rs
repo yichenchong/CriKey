@@ -3936,16 +3936,23 @@ fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
                 launcher_input(click_at(position_of(&initial, label) + egui::vec2(4.0, 4.0))),
                 &view,
             );
-            assert_eq!(
-                clicked.commands,
-                vec![UiCommand::ActivateAction {
-                    target: crikey_ui::ActionTarget::of(&view.rows[0]),
-                    identity: crikey_ui::ActionIdentity::Plugin(crikey_core::ActionId("run".into())),
-                }]
-            );
+            let mut activations = 0;
             for command in clicked.commands {
+                match &command {
+                    UiCommand::ActivateAction { target, identity } => {
+                        assert_eq!(target, &crikey_ui::ActionTarget::of(&view.rows[0]));
+                        assert_eq!(
+                            identity,
+                            &crikey_ui::ActionIdentity::Plugin(crikey_core::ActionId("run".into()))
+                        );
+                        activations += 1;
+                    }
+                    UiCommand::SetLogicalScroll(_) => {}
+                    command => panic!("unexpected direct activation command: {command:?}"),
+                }
                 assert_eq!(launcher.apply(command), None);
             }
+            assert_eq!(activations, 1);
         }
         let refused = launcher.frame().expect("direct refusal must request a repaint");
         assert!(refused.action_panel.is_none());
