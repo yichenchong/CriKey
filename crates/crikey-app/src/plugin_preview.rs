@@ -19,6 +19,7 @@ pub struct PreviewIdentity {
 #[derive(Debug, Clone)]
 pub struct PreviewRequest {
     pub identity: PreviewIdentity,
+    pub source: crikey_ui::PreviewSource,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreviewState {
@@ -42,14 +43,32 @@ pub(crate) trait PreviewDispatcher: Send + Sync {
         &self,
         plugin: &PluginId,
         item: &ItemId,
-        source: Option<&crate::plugin_action::DeclaredCommandSource>,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
     ) -> Option<(crikey_core::Item, u64)>;
     fn origin(
         &self,
         plugin: &PluginId,
         item: &ItemId,
-        source: Option<&crate::plugin_action::DeclaredCommandSource>,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
     ) -> Option<u64>;
+    fn lookup_source(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        _source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<(crikey_core::Item, u64)> {
+        self.lookup(plugin, item, catalog_source)
+    }
+    fn source_origin(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        _source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<u64> {
+        self.origin(plugin, item, catalog_source)
+    }
     fn incarnation(&self, plugin: &PluginId) -> Option<u64>;
     fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>);
     fn submit(&self, request: PreviewRequest, publish: PreviewPublish) -> Result<(), String>;
@@ -65,9 +84,19 @@ pub(crate) trait PreviewDispatcher: Send + Sync {
 pub struct PreviewService {
     endpoints: Vec<Arc<dyn PreviewDispatcher>>,
     selected: Option<crikey_ui::PreviewSelection>,
-    binding: Option<(usize, u64)>,
-    pending: Option<(crikey_ui::PreviewSelection, usize, crikey_core::Item, u64)>,
+    declaration: Option<crikey_ui::PreviewSource>,
+    binding: Option<(usize, u64, crikey_ui::PreviewSource)>,
+    pending: Option<(
+        crikey_ui::PreviewSelection,
+        usize,
+        crikey_core::Item,
+        u64,
+        crikey_ui::PreviewSource,
+    )>,
     active: Option<(PreviewIdentity, usize)>,
+    // A semantic rebind can retain the UI selection revision. Its cancelled
+    // request still occupies admission until terminal, but cannot paint again.
+    active_retired: bool,
     presented: Option<(PreviewIdentity, usize, Arc<crikey_ui::PreparedPreview>)>,
     metadata: Option<Arc<PreviewContent>>,
     terminal: Arc<std::sync::Mutex<Option<PreviewUpdate>>>,
@@ -103,9 +132,11 @@ impl PreviewService {
         Self {
             endpoints,
             selected: None,
+            declaration: None,
             binding: None,
             pending: None,
             active: None,
+            active_retired: false,
             presented: None,
             metadata: None,
             terminal,
@@ -125,7 +156,7 @@ impl PreviewService {
             self.endpoints[*endpoint].cancel(identity);
         }
         if let Some(selection) = self.selected.as_ref().filter(|selection| {
-            self.binding.is_some_and(|(endpoint, _)| {
+            self.binding.is_some_and(|(endpoint, _, _)| {
                 self.endpoints[endpoint].foreground_conflicts(&selection.plugin, owner)
             })
         }) {
@@ -144,16 +175,21 @@ impl PreviewService {
     pub fn synchronize(&mut self, model: &mut crikey_ui::LauncherViewModel, search: &crate::SearchService) {
         use crikey_ui::PreviewStatus;
         let selection = model.preview_selection();
-        // Only authoritative item+producer publication can establish/re-establish
-        // a binding. A current worker alone is never proof that it owns the row.
+        let declaration = model.selected_preview_row().and_then(|row| row.deferred_preview);
+        // UI admission chooses semantics; the independent command ledger pins
+        // accepted catalog authority. Neither can be inferred from live caches.
         let published_binding = selection.as_ref().and_then(|selection| {
-            let source = catalog_source(selection, search).ok()?;
+            let source = declaration?;
+            let catalog = catalog_source(selection, search).ok()?;
             let mut matches = self.endpoints.iter().enumerate().filter_map(|(index, endpoint)| {
                 endpoint
-                    .origin(&selection.plugin, &selection.item, source)
+                    .source_origin(&selection.plugin, &selection.item, source, catalog)
                     .and_then(|incarnation| {
-                        (endpoint.incarnation(&selection.plugin) == Some(incarnation))
-                            .then_some((index, incarnation))
+                        (endpoint.incarnation(&selection.plugin) == Some(incarnation)).then_some((
+                            index,
+                            incarnation,
+                            source,
+                        ))
                     })
             });
             let first = matches.next();
@@ -164,17 +200,19 @@ impl PreviewService {
             }
         });
         let newly_bound = published_binding.is_some() && published_binding != self.binding;
-        if self.selected != selection || newly_bound {
+        if self.selected != selection || self.declaration != declaration || newly_bound {
             self.selected = selection.clone();
+            self.declaration = declaration;
             self.binding = None;
             self.presented = None;
             self.metadata = None;
             self.pending = None;
             if let Some((identity, endpoint)) = &self.active {
+                self.active_retired = true;
                 self.endpoints[*endpoint].cancel(identity);
             }
             if let Some(selection) = selection {
-                let source = match catalog_source(&selection, search) {
+                let catalog = match catalog_source(&selection, search) {
                     Ok(source) => source,
                     Err(()) => {
                         model.publish_preview(
@@ -184,54 +222,60 @@ impl PreviewService {
                         return;
                     }
                 };
-                let mut matches = self.endpoints.iter().enumerate().filter_map(|(index, endpoint)| {
-                    endpoint
-                        .lookup(&selection.plugin, &selection.item, source)
-                        .map(|item| (index, item))
-                });
-                let first = matches.next();
-                if matches.next().is_some() {
-                    model.publish_preview(
-                        &selection,
-                        PreviewStatus::Unavailable("Ambiguous preview ownership".into()),
-                    );
-                } else if let Some((endpoint, (item, incarnation))) = first {
-                    if item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred")
-                        && self.endpoints[endpoint].incarnation(&selection.plugin) != Some(incarnation)
-                    {
-                        model.publish_preview(
-                            &selection,
-                            PreviewStatus::Unavailable("Preview owner unavailable".into()),
-                        );
-                    } else if item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred") {
-                        self.binding = Some((endpoint, incarnation));
-                        model.publish_preview(&selection, PreviewStatus::Loading);
-                        self.pending = Some((selection, endpoint, item, incarnation));
-                    } else {
-                        self.binding = Some((endpoint, incarnation));
-                        self.publish_metadata(model, &selection, Some(&item));
-                    }
-                } else if matches!(
-                    selection.source.kind,
-                    crikey_ui::ResultSourceKind::DeclaredCatalog { .. }
-                ) {
-                    model.publish_preview(
-                        &selection,
-                        PreviewStatus::Unavailable("Preview catalog source unavailable".into()),
-                    );
-                } else {
-                    let mut hits = search.results().iter().filter(|hit| {
-                        hit.item.plugin_id == selection.plugin && hit.item.stable_id == selection.item
+                if let Some(source) = declaration {
+                    let mut matches = self.endpoints.iter().enumerate().filter_map(|(index, endpoint)| {
+                        endpoint
+                            .lookup_source(&selection.plugin, &selection.item, source, catalog)
+                            .map(|item| (index, item))
                     });
-                    let item = hits.next().map(|hit| &hit.item);
-                    if hits.next().is_some() {
+                    let first = matches.next();
+                    if matches.next().is_some() {
                         model.publish_preview(
                             &selection,
                             PreviewStatus::Unavailable("Ambiguous preview ownership".into()),
                         );
+                    } else if let Some((endpoint, (item, incarnation))) = first {
+                        if self.endpoints[endpoint].incarnation(&selection.plugin) != Some(incarnation) {
+                            model.publish_preview(
+                                &selection,
+                                PreviewStatus::Unavailable("Preview owner unavailable".into()),
+                            );
+                        } else {
+                            self.binding = Some((endpoint, incarnation, source));
+                            model.publish_preview(&selection, PreviewStatus::Loading);
+                            self.pending = Some((selection, endpoint, item, incarnation, source));
+                        }
                     } else {
-                        self.publish_metadata(model, &selection, item);
+                        model.publish_preview(
+                            &selection,
+                            PreviewStatus::Unavailable("Deferred preview unavailable".into()),
+                        );
                     }
+                } else if catalog.is_some() {
+                    // Unmarked declared metadata still requires its exact
+                    // canonical publication; it grants no callback authority.
+                    let mut matches = self.endpoints.iter().enumerate().filter_map(|(index, endpoint)| {
+                        endpoint
+                            .origin(&selection.plugin, &selection.item, catalog)
+                            .map(|incarnation| (index, incarnation))
+                    });
+                    let first = matches.next();
+                    if matches.next().is_some() {
+                        model.publish_preview(
+                            &selection,
+                            PreviewStatus::Unavailable("Ambiguous preview ownership".into()),
+                        );
+                    } else if let Some((endpoint, incarnation)) = first {
+                        self.binding = Some((endpoint, incarnation, crikey_ui::PreviewSource::Catalog));
+                        self.publish_metadata(model, &selection);
+                    } else {
+                        model.publish_preview(
+                            &selection,
+                            PreviewStatus::Unavailable("Preview catalog source unavailable".into()),
+                        );
+                    }
+                } else {
+                    self.publish_metadata(model, &selection);
                 }
             }
         }
@@ -252,7 +296,7 @@ impl PreviewService {
             // Only host metadata is refreshed; deferred/pending/terminal content
             // and catalog-source failures retain their own authority.
             if let Some(selection) = self.selected.take() {
-                self.publish_metadata(model, &selection, None);
+                self.publish_metadata(model, &selection);
                 self.selected = Some(selection);
             }
         }
@@ -308,6 +352,7 @@ impl PreviewService {
                                     | PreviewState::Cancelled
                             )));
                 if !retired
+                    && !self.active_retired
                     && self.selected.as_ref().is_some_and(|selection| {
                         selection.view.get() == identity.view
                             && selection.generation == identity.query
@@ -355,7 +400,8 @@ impl PreviewService {
             {
                 self.endpoints[*endpoint].cancel(identity);
                 if let Some(selection) = &self.selected {
-                    if selection.plugin == identity.plugin
+                    if !self.active_retired
+                        && selection.plugin == identity.plugin
                         && selection.item == identity.item
                         && selection.revision == identity.selection
                     {
@@ -368,9 +414,9 @@ impl PreviewService {
             }
         }
         if self.active.is_none() {
-            if let Some((selection, endpoint, item, incarnation)) = self.pending.take() {
+            if let Some((selection, endpoint, item, incarnation, source)) = self.pending.take() {
                 if self.endpoints[endpoint].foreground_blocked(&selection.plugin) {
-                    self.pending = Some((selection, endpoint, item, incarnation));
+                    self.pending = Some((selection, endpoint, item, incarnation, source));
                     return;
                 }
                 // The producing identity was captured atomically with the item.
@@ -407,10 +453,14 @@ impl PreviewService {
                 match self.endpoints[endpoint].submit(
                     PreviewRequest {
                         identity: identity.clone(),
+                        source,
                     },
                     Arc::clone(&self.publish),
                 ) {
-                    Ok(()) => self.active = Some((identity, endpoint)),
+                    Ok(()) => {
+                        self.active = Some((identity, endpoint));
+                        self.active_retired = false;
+                    }
                     Err(reason) => {
                         model.publish_preview(&selection, PreviewStatus::Error(reason));
                     }
@@ -466,7 +516,6 @@ impl PreviewService {
         &mut self,
         model: &mut crikey_ui::LauncherViewModel,
         selection: &crikey_ui::PreviewSelection,
-        _item: Option<&crikey_core::Item>,
     ) {
         use crikey_core::{PreviewText, PreviewValue, PreviewValueKind};
         let Some(row) = model.selected_preview_row() else {
@@ -658,6 +707,7 @@ mod tests {
                 status: None,
                 default_action: None,
                 alternate_actions: Vec::new(),
+                deferred_preview: Some(crikey_ui::PreviewSource::Suggestion),
             }],
             false,
         );
@@ -685,9 +735,11 @@ mod tests {
         let service = PreviewService {
             endpoints: vec![endpoint.clone()],
             selected: Some(selection),
-            binding: Some((0, identity.incarnation)),
+            declaration: Some(crikey_ui::PreviewSource::Suggestion),
+            binding: Some((0, identity.incarnation, crikey_ui::PreviewSource::Suggestion)),
             pending: None,
             active: Some((identity.clone(), 0)),
+            active_retired: false,
             presented: None,
             metadata: None,
             terminal,
@@ -784,6 +836,7 @@ mod tests {
         let search = crate::SearchService::new(crate::App::new());
         let initial = model.frame().unwrap();
         let mut row = initial.rows[0].clone();
+        row.deferred_preview = None;
         row.description = "First detail".into();
         row.plugin_name = "Shared value".into();
         model.publish(initial.generation, vec![row.clone()], false);
@@ -1178,6 +1231,7 @@ mod tests {
             let (mut service, mut model, endpoint, identity) = active_preview();
             *endpoint.incarnation.lock().unwrap() = None;
             let mut row = model.selected_preview_row().unwrap().clone();
+            row.deferred_preview = None;
             match boundary {
                 0 => {
                     row.target = crikey_ui::ActionTarget::Result {

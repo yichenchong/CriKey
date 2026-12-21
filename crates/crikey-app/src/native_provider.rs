@@ -6096,7 +6096,10 @@ mod command_preview_handoff_tests {
             let (send, receive) = std::sync::mpsc::channel();
             previews
                 .submit(
-                    PreviewRequest { identity },
+                    PreviewRequest {
+                        identity,
+                        source: crikey_ui::PreviewSource::Catalog,
+                    },
                     Arc::new(move |update| {
                         send.send(update).unwrap();
                     }),

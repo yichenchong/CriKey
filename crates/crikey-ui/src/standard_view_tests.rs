@@ -534,6 +534,157 @@ fn cancelled_form_keyboard_footer_and_reducer_reopen_distinct_submit_and_submit_
     }
 }
 #[test]
+fn typed_commit_boundaries_reach_the_exact_form_submission_consumer() {
+    use crikey_core::structured_arguments::{
+        ActionSubmission, NonSecretValue, StructuredValue, SubmissionArguments,
+    };
+
+    for password in [false, true] {
+        for ime in [0, 1, 2, 3] {
+            let submit = ExecutableKey {
+                target: target(0),
+                action: Some(ActionId("submit".into())),
+            };
+            let mut form = (*form_with_distinct_submit(&submit)).clone();
+            let schema = Arc::new(ArgumentSchema {
+                fields: vec![ArgumentField {
+                    id: FieldId("value".into()),
+                    label: "Value".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: if password {
+                        FieldKind::Password {
+                            min_bytes: 1,
+                            max_bytes: 8,
+                        }
+                    } else {
+                        FieldKind::Text {
+                            min_bytes: 1,
+                            max_bytes: 8,
+                            default: None,
+                            multiline: false,
+                        }
+                    },
+                }],
+            });
+            for entry in &mut Arc::make_mut(&mut form.definitions)[0].action_sections[0].entries {
+                let ActionMenuEntry::Action(binding) = entry else {
+                    unreachable!()
+                };
+                if binding.action == submit.action {
+                    binding.schema = Some(schema.clone());
+                }
+            }
+            let form = Arc::new(form);
+            let mut model = LauncherViewModel::new();
+            model.activate();
+            let context = open(&mut model, "ordered-form", form.clone());
+            let admission = RouteAdmission::worker(
+                RouteIdentity {
+                    owner: owner(),
+                    route: context.route.clone(),
+                    incarnation: NonZeroU64::new(7).unwrap(),
+                },
+                context.surface(),
+            )
+            .unwrap();
+            form.validate(&admission).unwrap();
+            let renderer = create_launcher_context();
+            let mut editor = crate::typed_input::TypedEditor::default();
+            let mut frame = model.frame().unwrap();
+            paint_restored_editor(&renderer, &mut editor, &mut model, &mut frame, vec![]);
+            let events = match ime {
+                0 => vec![
+                    egui::Event::Text("a".into()),
+                    press(egui::Key::Enter),
+                    egui::Event::Text("b".into()),
+                ],
+                1 => vec![
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+                    egui::Event::Ime(egui::ImeEvent::Commit("a".into())),
+                    press(egui::Key::Enter),
+                    egui::Event::Text("b".into()),
+                ],
+                2 => vec![
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+                    press(egui::Key::Enter),
+                    egui::Event::Ime(egui::ImeEvent::Commit("a".into())),
+                ],
+                _ => vec![
+                    egui::Event::Paste("123456789".into()),
+                    egui::Event::Text("a".into()),
+                    press(egui::Key::Enter),
+                    egui::Event::Text("b".into()),
+                ],
+            };
+            let (mut submission, _) =
+                paint_restored_editor(&renderer, &mut editor, &mut model, &mut frame, events);
+            if ime == 2 {
+                assert!(submission.is_none(), "composition-owned Enter cannot submit");
+                submission = paint_restored_editor(
+                    &renderer,
+                    &mut editor,
+                    &mut model,
+                    &mut frame,
+                    vec![press(egui::Key::Enter)],
+                )
+                .0;
+            }
+            let submission = submission.expect("distinct Enter submits the committed prefix");
+            assert!(model.accepts_typed_draft(
+                submission.revision,
+                submission.draft_revision,
+                submission.view,
+                submission.generation,
+            ));
+            let value = submission.values.0.get(&FieldId("value".into())).unwrap();
+            match value {
+                StructuredValue::Password(value) => assert_eq!(value.expose_plaintext(), "a"),
+                StructuredValue::NonSecret(NonSecretValue::Text(value)) => assert_eq!(value, "a"),
+                _ => panic!("unexpected field value"),
+            }
+            let event = ViewEvent {
+                route: admission.identity().clone(),
+                surface: admission.surface(),
+                kind: ViewEventKind::Submit(ActionSubmission {
+                    executable: submit.clone(),
+                    arguments: SubmissionArguments::Structured(submission.values),
+                }),
+            };
+            form.validate_event(&admission, &model.standard_host_state(), &event)
+                .unwrap();
+            if password {
+                assert!(model.inline_arguments().unwrap().draft.values.is_empty());
+            }
+            // A new editor must not inherit the discarded suffix or an old
+            // private value, even if rendered again on the same egui context.
+            editor.retire_unless(None);
+            let mut replacement = model.inline_arguments().unwrap().clone();
+            replacement.revision += 1;
+            replacement.draft = Arc::new(crikey_core::structured_arguments::NonSecretDraft {
+                executable: replacement.executable.clone(),
+                values: Default::default(),
+            });
+            let replay = paint_editor(&renderer, &mut editor, Some(&replacement), vec![]);
+            assert!(replay.is_none());
+            assert!(
+                paint_editor(
+                    &renderer,
+                    &mut editor,
+                    Some(&replacement),
+                    vec![press(egui::Key::Enter)],
+                )
+                .is_none(),
+                "replacement remains empty"
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_descriptors_count_once_and_actual_capacity_refuses() {
     let shared = descriptor(4);
     let entry = navigation::Entry {
@@ -799,24 +950,23 @@ fn paint_editor(
 ) -> Option<TypedInputSubmission> {
     let mut submitted = None;
     let mut first = true;
-    let _ = context.run(
-        egui::RawInput {
-            events,
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(720.0, 520.0),
-            )),
-            ..Default::default()
-        },
-        |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                if let Some(submission) = editor.draw(ui, input, &mut Vec::new(), first) {
-                    submitted = Some(submission);
-                }
-            });
-            first = false;
-        },
-    );
+    let mut raw = egui::RawInput {
+        events,
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(720.0, 520.0),
+        )),
+        ..Default::default()
+    };
+    editor.prepare_input(context, &mut raw, input, None);
+    let _ = context.run(raw, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            if let Some(submission) = editor.draw(ui, input, &mut Vec::new(), first) {
+                submitted = Some(submission);
+            }
+        });
+        first = false;
+    });
     submitted
 }
 
@@ -1603,7 +1753,14 @@ fn paint_restored_editor(
     let mut submitted = None;
     let mut commands = Vec::new();
     let mut first = true;
-    let output = context.run(input_events(events), |context| {
+    let mut raw = input_events(events);
+    editor.prepare_input(
+        context,
+        &mut raw,
+        frame.navigation.inline_arguments.as_ref(),
+        None,
+    );
+    let output = context.run(raw, |context| {
         egui::CentralPanel::default().show(context, |ui| {
             if let Some(value) = editor.draw(
                 ui,
@@ -2463,9 +2620,31 @@ fn route_click(position: egui::Pos2) -> Vec<egui::Event> {
 
 #[test]
 fn collection_double_click_activates_exact_selected_or_unselected_target_once() {
-    for (list, index) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+    for (list, image, index) in [
+        (false, 0, 0),
+        (false, 0, 1),
+        (false, 1, 0),
+        (false, 1, 1),
+        (false, 2, 0),
+        (false, 2, 1),
+        (true, 0, 0),
+        (true, 0, 1),
+    ] {
         let collection_descriptor = || {
             let mut value = (*descriptor(6)).clone();
+            if image != 0 {
+                let StandardView::Grid(grid) = &mut value.view else {
+                    unreachable!()
+                };
+                let pixels = Arc::new(crikey_core::preview::PreviewImage {
+                    width: 48,
+                    height: 48,
+                    rgba: [40, 140, 210, 255].repeat(48 * 48),
+                });
+                for presentation in Arc::make_mut(&mut grid.collection.items) {
+                    presentation.image = Some(pixels.clone());
+                }
+            }
             if list {
                 let StandardView::Grid(grid) = value.view else {
                     unreachable!()
@@ -2480,9 +2659,56 @@ fn collection_double_click_activates_exact_selected_or_unselected_target_once() 
         let renderer = create_launcher_context();
         let frame = model.frame().unwrap();
         let first = paint_route(&renderer, &frame, 0.0, vec![]);
-        let position = visible_label(&first.output, &format!("Item {index}"))
-            .unwrap()
-            .center();
+        let label = visible_label(&first.output, &format!("Item {index}")).unwrap();
+        let position = if image != 0 {
+            // Identify the fixture's real upload, then resolve its painted
+            // geometry through the same tessellator used by the native renderer.
+            // Images need not be represented as top-level Shape::Mesh values.
+            let texture = first
+                .output
+                .textures_delta
+                .set
+                .iter()
+                .find(|(_, delta)| delta.image.size() == [48, 48])
+                .map(|(id, _)| *id)
+                .expect("fresh grid raster upload");
+            let primitives = renderer.tessellate(first.output.shapes.clone(), first.output.pixels_per_point);
+            let mut raster = None;
+            for primitive in &primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
+                    continue;
+                };
+                if mesh.texture_id != texture {
+                    continue;
+                }
+                // Tessellation may batch several image quads into one mesh.
+                // Each unrounded raster triangle spans its own image bounds.
+                for triangle in mesh.indices.chunks_exact(3) {
+                    let rect = egui::Rect::from_points(&[
+                        mesh.vertices[triangle[0] as usize].pos,
+                        mesh.vertices[triangle[1] as usize].pos,
+                        mesh.vertices[triangle[2] as usize].pos,
+                    ]);
+                    if rect.left() < label.center().x
+                        && rect.right() > label.center().x
+                        && rect.bottom() <= label.top()
+                        && primitive.clip_rect.contains_rect(rect)
+                        && raster.is_none_or(|previous: egui::Rect| rect.bottom() > previous.bottom())
+                    {
+                        raster = Some(rect);
+                    }
+                }
+            }
+            let center = raster.expect("visible grid raster for exact tile").center();
+            if image == 2 {
+                // Same tile, outside both the raster and label.
+                center + egui::vec2(70.0, 0.0)
+            } else {
+                center
+            }
+        } else {
+            label.center()
+        };
         // Native window_event reports the physical press before egui recognizes release.
         assert!(model.apply(UiCommand::PointerActivity).is_none());
         let click = paint_route(&renderer, &frame, 0.1, route_click(position));

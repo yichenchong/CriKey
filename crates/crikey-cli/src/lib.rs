@@ -965,6 +965,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     });
                 }
             }
+            settings_management.observe_runtime_state(package_owner.gate.state());
             settings_management.drain(view_model.view(), &preference_worker, package_jobs.as_ref());
             if let Ok(result) = shutdown_result.try_recv() {
                 if result.is_err() {
@@ -1031,14 +1032,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 if let Some(store) = completion.config {
                     let revision = store.revision();
-                    if settings_revision.as_ref() != Some(&revision)
-                        || hotkey_authoritative && settings_management.panel.schema_rejected
-                    {
-                        settings_revision = Some(revision);
-                        if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
-                            settings_management.refresh(view, &preference_worker);
-                        }
-                    }
+                    settings_management.configuration_loaded(
+                        settings_revision.as_ref() != Some(&revision),
+                        hotkey_authoritative,
+                        view_model.view(),
+                        &preference_worker,
+                    );
+                    settings_revision = Some(revision);
                     if let Some(configuration) = configuration.as_mut() {
                         configuration.store = store;
                     } else {
@@ -1135,10 +1135,18 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             // same publication edge the provider catalog results below use.
             // Nothing here is reachable from the query path, and a launcher
             // with no source configured skips it entirely (README invariant 2).
+            let mut catalog_query_refresh = false;
             if closed_epoch.is_none() && !remote_catalog.is_idle() {
                 let now_ms = u64::try_from(remote_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
                 remote_catalog.poll(now_ms);
-                for report in remote_catalog.apply(&mut search, now_ms) {
+                let (reports, published) = apply_remote_catalog(
+                    &mut remote_catalog,
+                    &mut search,
+                    now_ms,
+                    &mut ordinary_catalog_state,
+                );
+                catalog_query_refresh |= published;
+                for report in reports {
                     eprintln!("crikey: {report}");
                 }
             }
@@ -1481,8 +1489,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             for result in legacy_driver.take_catalog_results() {
                 match result {
                     crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
-                        if let Err(error) = build.publish(&mut search) {
-                            eprintln!("crikey: legacy catalog publication refused: {error}");
+                        match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
+                            Ok(_) => catalog_query_refresh = true,
+                            Err(error) => eprintln!("crikey: legacy catalog publication refused: {error}"),
                         }
                     }
                     crikey_app::CatalogBuildResult::Failed { reason, .. } => {
@@ -1495,8 +1504,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             for result in modern_driver.take_catalog_results() {
                 match result {
                     crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
-                        if let Err(error) = build.publish(&mut search) {
-                            eprintln!("crikey: modern catalog publication refused: {error}");
+                        match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
+                            Ok(_) => catalog_query_refresh = true,
+                            Err(error) => eprintln!("crikey: modern catalog publication refused: {error}"),
                         }
                     }
                     crikey_app::CatalogBuildResult::Failed { reason, .. } => {
@@ -1509,8 +1519,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             for result in native_driver.take_catalog_results() {
                 match result {
                     crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
-                        if let Err(error) = build.publish(&mut search) {
-                            eprintln!("crikey: native catalog publication refused: {error}");
+                        match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
+                            Ok(_) => catalog_query_refresh = true,
+                            Err(error) => eprintln!("crikey: native catalog publication refused: {error}"),
                         }
                     }
                     crikey_app::CatalogBuildResult::Failed { reason, .. } => {
@@ -1558,6 +1569,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 hotkeys.reconcile(Arc::clone(&registry), Arc::clone(&preferences), Some(activation));
                 hotkey_inputs = Some(inputs);
             }
+            // Retain recovery until this turn's native command and residency
+            // disposition have settled. A refusal can arrive on CloseRequested
+            // itself, while the native session still reports visible.
+            let mut hotkey_recovery = None;
             if let Some(report) = hotkeys.take_report() {
                 for (owner, status) in &report.bindings {
                     if let Some(problem) = &status.problem {
@@ -1567,15 +1582,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         );
                         eprintln!("crikey: {message}");
                         if *owner == crikey_app::BindingOwner::Launcher && status.active.is_none() {
-                            let diagnostic = settings::surface_hotkey_failure(
-                                &mut view_model,
-                                status.requested.as_deref().unwrap_or("none"),
-                                &format!("{problem:?}"),
-                            );
-                            if let Err(error) = append_startup_log(&diagnostic) {
-                                eprintln!("crikey: startup log failed: {error}");
-                            }
+                            hotkey_recovery = Some(status.clone());
                         }
+                        view_model.set_navigation_notice(message);
                     }
                 }
                 let mut rows = crikey_app::launcher_settings::rows(configuration.as_ref().map(|config| &config.store));
@@ -1744,12 +1753,15 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     // A rapid off/on hotkey pair may supersede the queued
                     // dismissal. Reset the old session before opening the new
                     // one so its query and rows cannot cross the boundary.
-                    if prepared_activation {
-                        prepared_activation = false;
-                    } else {
+                    if !prepared_activation {
                         retained.explicit_input = None;
-                        activate_launcher_session(&mut search, &mut view_model, &mut web_page);
                     }
+                    finish_launcher_activation(
+                        &mut search,
+                        &mut view_model,
+                        &mut web_page,
+                        &mut prepared_activation,
+                    );
                     // A new session searches from cold. Within one burst of
                     // typing the filesystem is effectively still, but between
                     // two sessions the user has had time to create the file
@@ -1892,7 +1904,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             let open_shortcut_input = shortcut_root_query.is_some();
             let mut effect = effect.or_else(|| shortcut_root_query.map(UiEffect::Query));
             let mut registry_query_refresh =
-                command_projection_revision != search.command_snapshot().revision;
+                catalog_query_refresh || command_projection_revision != search.command_snapshot().revision;
             let mut input_commands = Vec::new().into_iter();
             let mut input_continuation = None;
             loop {
@@ -1961,6 +1973,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     }
                     Some(UiEffect::Query(raw)) => {
                         registry_query_refresh = false;
+                        catalog_query_refresh = false;
                         // Both ranking inputs are refreshed immediately before the
                         // query is scored, because both describe the moment the
                         // user typed: recency is measured from now, and the
@@ -2106,10 +2119,15 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         generation,
                         query,
                     }) => {
-                        if view_model.view() != Some((view, crikey_ui::ViewKind::RootList))
-                            || retained.generation() != Some(generation)
-                            || query != active_root_query
-                        {
+                        if !root_command_is_current(
+                            &view_model,
+                            &retained,
+                            catalog_query_refresh,
+                            view,
+                            generation,
+                            &query,
+                            &active_root_query,
+                        ) {
                             view_model
                                 .set_navigation_notice("Command selection changed; refresh and retry".into());
                         } else if let Ok(Some(binding)) =
@@ -2510,16 +2528,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         _ => {}
                     }
                 }
-                if let Some(raw) = view_model.take_query_refresh() {
-                    registry_query_refresh = false;
+                if let Some(raw) = take_root_input_refresh(&mut view_model, &mut registry_query_refresh) {
                     effect = Some(UiEffect::Query(raw));
-                } else if registry_query_refresh
-                    && view_model
-                        .view()
-                        .is_some_and(|(_, kind)| kind == crikey_ui::ViewKind::RootList)
-                {
-                    registry_query_refresh = false;
-                    effect = view_model.refresh_root_query().map(UiEffect::Query);
                 } else if let Some(command) = input_commands.next() {
                     match &command {
                         crikey_ui::UiCommand::StandardDoubleClick { .. } => standard_activation_session = command_session,
@@ -2605,6 +2615,24 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     }
                 } else {
                     view_model.set_navigation_notice("Shutdown epoch exhausted; plugin mutation unavailable".into());
+                }
+            }
+            if !quit_after_history_reset {
+                if let Some(status) = hotkey_recovery {
+                    if let Some(diagnostic) = recover_launcher_hotkey(
+                        &mut search,
+                        &mut view_model,
+                        &mut web_page,
+                        (&crikey_app::BindingOwner::Launcher, &status),
+                        render_handle.is_visible(),
+                        &mut prepared_activation,
+                        || render_handle.request_activation(),
+                    ) {
+                        view_model.set_navigation_notice(diagnostic.clone());
+                        if let Err(error) = append_startup_log(&diagnostic) {
+                            eprintln!("crikey: startup log failed: {error}");
+                        }
+                    }
                 }
             }
 
@@ -2704,12 +2732,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     }
                 }
             }
-            settings_management.panel.runtime_state = match package_owner.gate.state() {
-                crikey_app::runtime_control::PluginAdmission::Open => crikey_ui::settings_management::RuntimeState::Open,
-                crikey_app::runtime_control::PluginAdmission::Closing { .. } => crikey_ui::settings_management::RuntimeState::Closing,
-                crikey_app::runtime_control::PluginAdmission::Offline { .. } => crikey_ui::settings_management::RuntimeState::Offline,
-                crikey_app::runtime_control::PluginAdmission::FailedClosed { .. } => crikey_ui::settings_management::RuntimeState::FailedClosed,
-            };
+            settings_management.observe_runtime_state(package_owner.gate.state());
             view_model.set_settings_management(settings_management.panel.clone());
             previews.synchronize(&mut view_model, &search);
             if let Some(frame) = view_model.frame() {
@@ -2952,6 +2975,49 @@ fn revalidate_root_inline_arguments(search: &SearchService, model: &mut Launcher
     }
 }
 
+/// Registration is process-scoped and can finish after the initial window was
+/// dismissed. Prepare the recovery session before requesting native activation,
+/// so its queued Activated event must not reset the focused Settings route.
+fn recover_launcher_hotkey(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+    binding: (&crikey_app::BindingOwner, &crikey_app::BindingStatus),
+    visible: bool,
+    prepared_activation: &mut bool,
+    request_activation: impl FnOnce() -> Result<(), crikey_ui::RendererError>,
+) -> Option<String> {
+    let (owner, status) = binding;
+    if *owner != crikey_app::BindingOwner::Launcher || status.active.is_some() {
+        return None;
+    }
+    let problem = status.problem.as_ref()?;
+    if !visible {
+        activate_launcher_session(search, view_model, web_page);
+        match request_activation() {
+            Ok(()) => *prepared_activation = true,
+            Err(error) => eprintln!("crikey: shortcut recovery activation failed: {error}"),
+        }
+    }
+    let previous = view_model.view();
+    let diagnostic = settings::surface_hotkey_failure(
+        view_model,
+        status.requested.as_deref().unwrap_or("none"),
+        &format!("{problem:?}"),
+    );
+    // A visible custom page may refuse replacement at the navigation bound.
+    // Close its real resources only after Settings actually took ownership.
+    if view_model.view() != previous
+        && view_model
+            .view()
+            .is_some_and(|(_, kind)| kind == crikey_ui::ViewKind::Settings)
+    {
+        web_page.close("shortcut recovery opened settings");
+        search.close_page();
+    }
+    Some(diagnostic)
+}
+
 fn open_shortcut_settings(
     search: &mut SearchService,
     view_model: &mut LauncherViewModel,
@@ -2995,6 +3061,19 @@ fn open_shortcut_input(
     retained.explicit_input = Some(row);
     // The ordinary query effect keeps every search and catalog generation aligned.
     Some(query)
+}
+
+fn finish_launcher_activation(
+    search: &mut SearchService,
+    view_model: &mut LauncherViewModel,
+    web_page: &mut WebPageRuntime,
+    prepared_activation: &mut bool,
+) {
+    if *prepared_activation {
+        *prepared_activation = false;
+    } else {
+        activate_launcher_session(search, view_model, web_page);
+    }
 }
 
 fn activate_launcher_session(
@@ -4100,14 +4179,49 @@ impl RetainedRows {
         search: &SearchService,
         scope: Option<&crikey_ui::ScopeIdentity>,
     ) -> (Vec<crikey_ui::ResultRow>, Vec<crikey_ui::SectionHeader>) {
-        // Explicit input is not discovery: its captured target survives a zero
-        // result cap until the user's next actual query/selection replacement.
-        let limit = if self.explicit_input.is_some() {
-            None
-        } else {
-            self.max_results
-        };
-        search.project_root_rows(self.merge_rows(), scope, limit)
+        // Explicit invocation is not discovery, including another owner's
+        // retained (or unavailable) scope and a zero discovery result cap.
+        if self.explicit_input.is_some() {
+            return search.project_root_rows(self.merge_rows(), None, None);
+        }
+        if self.alias_query.is_empty() {
+            return search.project_root_rows(self.merge_rows(), scope, self.max_results);
+        }
+        // Section grouping must not pull an ordinary row ahead of a prefix
+        // alias, or a prefix ahead of an exact alias. Group each tier separately
+        // while sharing the one final result budget.
+        let mut tiers: [Vec<crikey_ui::ResultRow>; 3] = Default::default();
+        for row in self.merge_rows() {
+            let tier = row.command_state.as_ref().map_or(2, |state| {
+                let mut tier = 2;
+                for alias in &state.aliases {
+                    let alias = alias.to_lowercase();
+                    if alias == self.alias_query {
+                        return 0;
+                    }
+                    if alias.starts_with(&self.alias_query) {
+                        tier = 1;
+                    }
+                }
+                tier
+            });
+            tiers[tier].push(row);
+        }
+        let mut rows = Vec::new();
+        let mut headers = Vec::new();
+        for tier in tiers {
+            if tier.is_empty() || self.max_results.is_some_and(|limit| rows.len() == limit) {
+                continue;
+            }
+            let limit = self.max_results.map(|limit| limit.saturating_sub(rows.len()));
+            let (members, mut sections) = search.project_root_rows(tier, scope, limit);
+            for section in &mut sections {
+                section.row += rows.len();
+            }
+            rows.extend(members);
+            headers.extend(sections);
+        }
+        (rows, headers)
     }
     fn merge_rows(&self) -> Vec<crikey_ui::ResultRow> {
         if let Some(row) = &self.explicit_input {
@@ -4699,6 +4813,63 @@ fn publish_learning(
     writer.save(search.selection_history_snapshot())
 }
 
+// Catalog contents and executable declarations are independent discovery inputs.
+// In particular, a legacy publication need not change the command registry.
+fn accept_catalog_build(
+    search: &mut SearchService,
+    build: crikey_app::CatalogBuild,
+    ordinary_catalog_state: &mut crikey_app::OrdinaryProviderState,
+) -> Result<usize, crikey_catalog::CatalogError> {
+    let count = build.publish(search)?;
+    *ordinary_catalog_state = crikey_app::OrdinaryProviderState::Pending;
+    Ok(count)
+}
+
+fn apply_remote_catalog(
+    remote: &mut RemoteCatalogService,
+    search: &mut SearchService,
+    now: u64,
+    ordinary_catalog_state: &mut crikey_app::OrdinaryProviderState,
+) -> (Vec<crikey_app::RemoteReport>, bool) {
+    let reports = remote.apply(search, now);
+    let published = reports
+        .iter()
+        .any(|report| matches!(report, crikey_app::RemoteReport::Published { .. }));
+    if published {
+        *ordinary_catalog_state = crikey_app::OrdinaryProviderState::Pending;
+    }
+    (reports, published)
+}
+
+fn root_command_is_current(
+    model: &LauncherViewModel,
+    retained: &RetainedRows,
+    catalog_query_refresh: bool,
+    view: crikey_ui::ViewId,
+    generation: Generation,
+    query: &str,
+    active_query: &str,
+) -> bool {
+    !catalog_query_refresh
+        && model.view() == Some((view, crikey_ui::ViewKind::RootList))
+        && retained.generation() == Some(generation)
+        && query == active_query
+}
+
+fn take_root_input_refresh(model: &mut LauncherViewModel, discovery_changed: &mut bool) -> Option<String> {
+    let query = model.take_query_refresh().or_else(|| {
+        if *discovery_changed {
+            model.refresh_root_query()
+        } else {
+            None
+        }
+    });
+    if query.is_some() {
+        *discovery_changed = false;
+    }
+    query
+}
+
 fn compose_fallback_search(
     query: &str,
     view: crikey_ui::ViewId,
@@ -4924,9 +5095,18 @@ mod tests {
         opens: std::sync::Mutex<u32>,
         closes: std::sync::Mutex<u32>,
         inputs: std::sync::Mutex<Vec<crikey_core::PageInput>>,
+        roots: std::sync::Mutex<crikey_app::RootSourceLedger>,
     }
 
     impl crikey_app::PluginActionExecutor for PageRuntime {
+        fn root_presentations(&self) -> Vec<crikey_app::RootPresentationSnapshot> {
+            self.roots.lock().unwrap().snapshots()
+        }
+
+        fn root_scope_current(&self, scope: &crikey_app::RootScope) -> bool {
+            self.roots.lock().unwrap().scope_current(scope)
+        }
+
         fn submit_plugin_action(
             &self,
             _plugin: &PluginId,
@@ -4957,6 +5137,180 @@ mod tests {
             self.inputs.lock().expect("stub state").push(input);
             Ok(())
         }
+    }
+
+    fn refused_launcher_binding() -> crikey_app::BindingStatus {
+        crikey_app::BindingStatus {
+            requested: Some("Ctrl+Alt+Space".into()),
+            active: None,
+            problem: Some(crikey_app::HotkeyProblem::Unavailable),
+        }
+    }
+
+    #[test]
+    fn initial_shortcut_refusal_after_dismissal_activates_focused_recovery_once() {
+        for refusal_on_dismissal_turn in [false, true] {
+            assert_initial_shortcut_refusal_recovers(refusal_on_dismissal_turn);
+        }
+    }
+
+    fn assert_initial_shortcut_refusal_recovers(refusal_on_dismissal_turn: bool) {
+        use std::{cell::Cell, sync::mpsc, time::Duration};
+
+        struct RefusingService {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl crikey_platform::HotkeyService for RefusingService {
+            fn register(&mut self, _: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err(crikey_core::CoreError::Invalid("approval declined".into()))
+            }
+            fn unregister(&mut self, _: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                Ok(())
+            }
+            fn set_activation_handler(&mut self, _: Option<crikey_platform::HotkeyActivationHandler>) {}
+        }
+
+        let runtime = Arc::new(PageRuntime::default());
+        let mut search = page_service(&runtime);
+        let mut model = LauncherViewModel::new();
+        let mut web = web_page_runtime();
+        model.set_settings(crikey_app::launcher_settings::rows(None));
+        model.activate();
+        let (entered, entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let mut hotkeys = crikey_app::CommandHotkeys::new(
+            move || {
+                Ok(Box::new(RefusingService {
+                    entered,
+                    release: released,
+                }))
+            },
+            move || {
+                let _ = wake.send(NativeLauncherEvent::ActionCompletion);
+            },
+        );
+        hotkeys.reconcile(
+            search.command_snapshot(),
+            search.command_preferences_snapshot(),
+            Some("Ctrl+Alt+Space".into()),
+        );
+        entries.recv_timeout(Duration::from_secs(3)).unwrap();
+        if !refusal_on_dismissal_turn {
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::Dismiss),
+                Some(UiEffect::Dismissed)
+            );
+            web.close("launcher was dismissed");
+            search.close_page();
+            assert!(model.frame().is_none());
+        }
+        assert!(hotkeys
+            .active_binding(&crikey_app::BindingOwner::Launcher)
+            .is_none());
+        release.send(()).unwrap();
+        assert!(matches!(
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap(),
+            NativeLauncherEvent::ActionCompletion
+        ));
+        let report = hotkeys.take_report().unwrap();
+        let status = &report.bindings[&crikey_app::BindingOwner::Launcher];
+        assert!(status.active.is_none());
+        assert!(status.problem.is_some());
+        if refusal_on_dismissal_turn {
+            // The report was consumed at the start of a CloseRequested turn,
+            // before native Dismiss and its Hide disposition run. Recovery
+            // must use the settled visibility, not this earlier visible state.
+            assert!(model.frame().is_some());
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::Dismiss),
+                Some(UiEffect::Dismissed)
+            );
+            web.close("launcher was dismissed");
+            search.close_page();
+            assert!(model.frame().is_none());
+        }
+
+        let activations = Cell::new(0);
+        let (activate, activated) = mpsc::channel();
+        let mut prepared = false;
+        let diagnostic = recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, status),
+            false,
+            &mut prepared,
+            || {
+                activations.set(activations.get() + 1);
+                activate.send(NativeLauncherEvent::Activated).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(diagnostic.contains("approval declined"));
+        assert!(prepared);
+        let recovery_view = model.view();
+        assert!(matches!(
+            activated.try_recv().unwrap(),
+            NativeLauncherEvent::Activated
+        ));
+        // Consume the same prepared-session branch as native Activated. No
+        // manual model activation may supply the side effect under test.
+        finish_launcher_activation(&mut search, &mut model, &mut web, &mut prepared);
+        assert!(!prepared);
+        assert_eq!(model.view(), recovery_view);
+        let frame = model.frame().expect("recovery owes a visible frame");
+        assert_eq!(
+            frame.settings_focus.as_deref(),
+            Some(crikey_config::KEY_ACTIVATION_HOTKEY)
+        );
+        assert!(frame.settings_open);
+        let context = crikey_ui::create_launcher_context();
+        let paint = crikey_ui::build_launcher_frame(&context, Default::default(), &frame);
+        assert!(
+            format!("{:?}", paint.output.shapes).contains("Activation hotkey"),
+            "the recovery control must actually paint"
+        );
+        assert!(
+            context.memory(|memory| memory.focused()).is_some(),
+            "the focused recovery editor must accept keyboard input"
+        );
+
+        // Command-only failures and failed replacement with an old launcher
+        // binding must not reopen a launcher the user subsequently dismisses.
+        model.apply(crikey_ui::UiCommand::Dismiss);
+        let unrelated = crikey_app::BindingOwner::Command(crikey_core::CommandRef {
+            provider_id: PluginId("test.page".into()),
+            command_id: "other".into(),
+        });
+        let mut replacement = status.clone();
+        replacement.active = Some("Ctrl+Space".into());
+        for (owner, status) in [
+            (&unrelated, status),
+            (&crikey_app::BindingOwner::Launcher, &replacement),
+        ] {
+            assert!(recover_launcher_hotkey(
+                &mut search,
+                &mut model,
+                &mut web,
+                (owner, status),
+                false,
+                &mut prepared,
+                || {
+                    activations.set(activations.get() + 1);
+                    Ok(())
+                },
+            )
+            .is_none());
+        }
+        assert_eq!(activations.get(), 1);
+        assert!(model.frame().is_none());
+        assert!(!prepared);
+        assert!(hotkeys.shutdown().is_empty());
     }
 
     #[test]
@@ -5006,6 +5360,18 @@ mod tests {
             ))
         ));
         assert!(!open_shortcut_settings(&mut search, &mut model, &mut web));
+        let mut prepared = false;
+        assert!(recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, &refused_launcher_binding()),
+            true,
+            &mut prepared,
+            || panic!("visible recovery must not request another activation"),
+        )
+        .is_some());
+        assert!(!prepared);
         assert_eq!(model.view(), view);
         assert_eq!(search.page_owner(), Some(page.clone()));
         assert_eq!(model.page().unwrap().page_id, page.1);
@@ -5042,7 +5408,16 @@ mod tests {
         )
         .unwrap();
         let closes = *runtime.closes.lock().unwrap();
-        assert!(open_shortcut_settings(&mut search, &mut model, &mut web));
+        assert!(recover_launcher_hotkey(
+            &mut search,
+            &mut model,
+            &mut web,
+            (&crikey_app::BindingOwner::Launcher, &refused_launcher_binding()),
+            true,
+            &mut prepared,
+            || panic!("visible recovery must not request another activation"),
+        )
+        .is_some());
         assert!(search.page_owner().is_none());
         assert!(model.page().is_none());
         assert_eq!(*runtime.closes.lock().unwrap(), closes + 1);
@@ -6103,6 +6478,7 @@ mod tests {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         }
     }
 
@@ -7121,6 +7497,134 @@ mod tests {
     }
 
     #[test]
+    fn sections_group_only_within_exact_prefix_and_ordinary_precedence_tiers() {
+        use crikey_core::result_presentation::{ItemPresentation, ResultPresentation, Section, SectionId};
+        use crikey_core::structured_arguments::OwnedItem;
+        let runtime = Arc::new(PageRuntime::default());
+        let search = page_service(&runtime);
+        let owner = PluginId("test.page".into());
+        let generation = Generation::from_raw(1);
+        let mut exact = row(&owner.0, "exact");
+        exact.target = crikey_ui::ActionTarget::Command(crikey_core::CommandRef {
+            provider_id: owner.clone(),
+            command_id: "exact".into(),
+        });
+        exact.command_state = Some(crikey_ui::CommandRowState {
+            registry_revision: 1,
+            preference_revision: 1,
+            available: true,
+            unavailable_reason: None,
+            favorite: None,
+            favorite_count: 0,
+            hidden: false,
+            fallback: None,
+            fallback_count: 0,
+            aliases: vec!["GO".into()],
+            hotkey: None,
+            argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+            argument: None,
+            ranking_reset_available: false,
+        });
+        let mut prefix = exact.clone();
+        prefix.target = crikey_ui::ActionTarget::Command(crikey_core::CommandRef {
+            provider_id: owner.clone(),
+            command_id: "prefix".into(),
+        });
+        prefix.source.as_mut().unwrap().item = ItemId("prefix".into());
+        prefix.command_state.as_mut().unwrap().aliases = vec!["gopher".into()];
+        let ordinary = row(&owner.0, "ordinary");
+        let items: Vec<_> = ["exact", "prefix", "ordinary"]
+            .into_iter()
+            .map(|id| Item {
+                stable_id: ItemId(id.into()),
+                plugin_id: owner.clone(),
+                category: crikey_core::Category::Command,
+                label: id.into(),
+                description: String::new(),
+                target: String::new(),
+                search_terms: Vec::new(),
+                icon_reference: None,
+                argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+                hit_policy: crikey_core::HitPolicy::Ignored,
+                score_hint: 0,
+                metadata: Default::default(),
+                actions: Vec::new(),
+            })
+            .collect();
+        runtime
+            .roots
+            .lock()
+            .unwrap()
+            .publish(
+                owner.clone(),
+                crikey_app::RootSource::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+                &items,
+                ResultPresentation {
+                    sections: vec![
+                        Section {
+                            id: SectionId("shared".into()),
+                            label: "Shared".into(),
+                        },
+                        Section {
+                            id: SectionId("prefix".into()),
+                            label: "Prefix".into(),
+                        },
+                    ],
+                    items: items
+                        .iter()
+                        .map(|item| ItemPresentation {
+                            target: OwnedItem {
+                                owner: owner.clone(),
+                                item: item.stable_id.clone(),
+                            },
+                            section: Some(SectionId(
+                                if item.stable_id.0 == "prefix" {
+                                    "prefix"
+                                } else {
+                                    "shared"
+                                }
+                                .into(),
+                            )),
+                            scopes: Vec::new(),
+                            image: None,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut retained = RetainedRows::default();
+        retained.set_builtin(generation, vec![ordinary.clone()]);
+        retained.set_commands(generation, vec![exact.clone(), prefix.clone()]);
+        retained.alias_query = "go".into();
+        let (rows, headers) = retained.project_rows(&search, None);
+        assert_eq!(
+            rows.iter().map(|row| &row.target).collect::<Vec<_>>(),
+            [&exact.target, &prefix.target, &ordinary.target]
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .map(|header| (header.row, header.label.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "Shared"), (1, "Prefix"), (2, "Shared")]
+        );
+        retained.max_results = Some(2);
+        let (rows, headers) = retained.project_rows(&search, None);
+        assert_eq!(
+            rows.iter().map(|row| &row.target).collect::<Vec<_>>(),
+            [&exact.target, &prefix.target]
+        );
+        assert_eq!(
+            headers.iter().map(|header| header.row).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[test]
     fn fallback_requires_current_terminal_empty_evidence_and_retains_literal_argument() {
         use crikey_app::OrdinaryProviderState;
         let mut model = LauncherViewModel::new();
@@ -7178,6 +7682,448 @@ mod tests {
                 .unwrap()
                 .eligible()
         );
+    }
+
+    #[test]
+    fn accepted_legacy_catalog_retires_fallback_until_fresh_root_search() {
+        use crikey_app::{
+            CatalogBuild, DeclaredCommandSource, ModernCommandSnapshot, ModernCommandStatus,
+            ModernOwnerCommands, OrdinaryProviderState, PluginActionExecutor, PluginActionReceipt,
+        };
+        use crikey_core::{
+            ArgumentPolicy, Category, CommandAvailability, CommandDeclaration, CommandRef, ExecutableTarget,
+            HitPolicy,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct FallbackRuntime(Mutex<Vec<String>>);
+        impl PluginActionExecutor for FallbackRuntime {
+            fn submit_plugin_action(
+                &self,
+                _: &PluginId,
+                _: &Item,
+                _: &crikey_core::ActionId,
+                _: Option<&str>,
+            ) -> crikey_core::Result<crikey_app::ActionRequestId> {
+                unreachable!("fallback uses canonical declared dispatch")
+            }
+
+            fn submit_declared_command_with_receipt(
+                &self,
+                declaration: &CommandDeclaration,
+                _: &DeclaredCommandSource,
+                argument: Option<&str>,
+            ) -> crikey_core::Result<PluginActionReceipt> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(argument.unwrap().to_owned());
+                Ok(PluginActionReceipt {
+                    request_id: crikey_app::ActionRequestId {
+                        plugin: declaration.reference.provider_id.clone(),
+                        sequence: calls.len() as u64,
+                    },
+                    query_history_allowed: false,
+                })
+            }
+        }
+
+        fn settle_remote(
+            remote: &mut RemoteCatalogService,
+            search: &mut SearchService,
+            catalog_state: &mut OrdinaryProviderState,
+        ) -> (Vec<crikey_app::RemoteReport>, bool) {
+            assert_eq!(remote.poll(0), 1);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let result = apply_remote_catalog(remote, search, 0, catalog_state);
+                if !result.0.is_empty() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "remote catalog outcome did not arrive");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // Exercise changed and still-empty discovery through both live ingress
+        // paths, including a covered root. Neither catalog owner declares commands.
+        for (matching, remote) in [(true, false), (false, false), (true, true), (false, true)] {
+            for covered in [false, true] {
+                let query = "lateordinary";
+                let legacy = if remote {
+                    crikey_app::remote_owner("late-catalog")
+                } else {
+                    PluginId("legacy.late-catalog".into())
+                };
+                let fallback_owner = PluginId("modern.fallback-owner".into());
+                let reference = CommandRef {
+                    provider_id: fallback_owner.clone(),
+                    command_id: "fallback".into(),
+                };
+                let item = |owner: PluginId, label: &str, policy| Item {
+                    stable_id: ItemId(label.into()),
+                    plugin_id: owner,
+                    category: Category::Command,
+                    label: label.into(),
+                    description: String::new(),
+                    target: String::new(),
+                    search_terms: Vec::new(),
+                    icon_reference: None,
+                    argument_policy: policy,
+                    hit_policy: HitPolicy::Recorded,
+                    score_hint: 0,
+                    metadata: BTreeMap::new(),
+                    actions: Vec::new(),
+                };
+                let mut search = SearchService::new(App::new());
+                for stage in [
+                    StartupStage::WindowAndHotkey,
+                    StartupStage::PersistedCatalog,
+                    StartupStage::AcceptQueries,
+                ] {
+                    search.complete_stage(stage).unwrap();
+                }
+                CatalogBuild {
+                    plugin: fallback_owner.clone(),
+                    instance: 1,
+                    generation: Generation::ZERO,
+                    items: vec![item(fallback_owner.clone(), "Fallback", ArgumentPolicy::Required)],
+                    persist: false,
+                }
+                .publish(&mut search)
+                .unwrap();
+                search
+                    .intake_modern_commands(&ModernCommandSnapshot {
+                        revision: 1,
+                        owners: BTreeMap::from([(
+                            fallback_owner.clone(),
+                            Arc::new(ModernOwnerCommands {
+                                request_id: 1,
+                                instance: 1,
+                                generation: Generation::ZERO,
+                                incarnation: 1,
+                                status: ModernCommandStatus::Ready,
+                                declarations: vec![CommandDeclaration {
+                                    reference: reference.clone(),
+                                    label: "Fallback".into(),
+                                    executable_target: ExecutableTarget::Item {
+                                        item_id: ItemId("Fallback".into()),
+                                        action_id: None,
+                                    },
+                                    availability: CommandAvailability::Available,
+                                    argument_policy: ArgumentPolicy::Required,
+                                }],
+                            }),
+                        )]),
+                    })
+                    .unwrap();
+                let mut preferences = (*search.command_preferences_snapshot()).clone();
+                preferences.revision += 1;
+                preferences.preferences.fallbacks = vec![reference.clone()];
+                search.publish_command_preferences(Arc::new(preferences));
+                let runtime = Arc::new(FallbackRuntime::default());
+                let mut router = PluginActionRouter::default();
+                router
+                    .register([fallback_owner.clone()], runtime.clone())
+                    .unwrap();
+                search.set_plugin_action_router(Arc::new(router));
+
+                let application = PluginId(APPLICATION_CATALOG_PLUGIN.into());
+                let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+                pipeline
+                    .register_plugin(application.clone(), application_provider_policy())
+                    .unwrap();
+                let mut retained = RetainedRows::default();
+                let mut model = LauncherViewModel::new();
+                model.activate();
+                let Some(UiEffect::Query(raw)) = model.apply(crikey_ui::UiCommand::SetQuery(query.into()))
+                else {
+                    panic!("ordinary query dispatch");
+                };
+                let generation = search.submit_query(&raw).unwrap();
+                model.begin_generation(generation);
+                prepare_catalog_rows(
+                    &search,
+                    &mut pipeline,
+                    &application,
+                    &raw,
+                    generation,
+                    1,
+                    &mut retained,
+                )
+                .unwrap();
+                assert_eq!(search.last_query_stats().matches_found, 0);
+                let mut catalog_state = OrdinaryProviderState::Empty;
+                let empty = |pipeline: &QueryPipeline, view: crikey_ui::ViewId, generation| {
+                    vec![
+                        Some(pipeline.ordinary_search_summary(view.get())),
+                        Some(crikey_app::OrdinarySearchSummary {
+                            view: view.get(),
+                            generation,
+                            providers: Vec::new(),
+                        }),
+                    ]
+                };
+                let (view, _) = model.view().unwrap();
+                let fallback = compose_fallback_search(
+                    query,
+                    view,
+                    generation,
+                    catalog_state,
+                    &empty(&pipeline, view, generation),
+                )
+                .unwrap();
+                publish_root_rows(
+                    &search,
+                    None,
+                    &mut retained,
+                    &mut model,
+                    generation,
+                    query,
+                    Some(&fallback),
+                );
+                let invoke = |effect: UiEffect,
+                              search: &SearchService,
+                              model: &LauncherViewModel,
+                              retained: &RetainedRows,
+                              changed: bool| {
+                    let UiEffect::InvokeCommand {
+                        reference,
+                        argument,
+                        registry_revision,
+                        view,
+                        generation,
+                        query: raw,
+                    } = effect
+                    else {
+                        panic!("expected executable fallback");
+                    };
+                    if !root_command_is_current(model, retained, changed, view, generation, &raw, query) {
+                        return false;
+                    }
+                    search
+                        .invoke_command(&reference, argument.as_deref(), registry_revision)
+                        .unwrap();
+                    true
+                };
+                let effect = model.apply(crikey_ui::UiCommand::ExecuteDefault).unwrap();
+                assert!(invoke(effect.clone(), &search, &model, &retained, false));
+                assert_eq!(*runtime.0.lock().unwrap(), vec![query.to_owned()]);
+                let registry_revision = search.command_snapshot().revision;
+                if covered {
+                    model.apply(crikey_ui::UiCommand::OpenSettings);
+                }
+                let covered_view = model.view();
+
+                let arrived = item(
+                    legacy.clone(),
+                    if matching { query } else { "Unrelated" },
+                    ArgumentPolicy::Forbidden,
+                );
+                let catalog_changed = if remote {
+                    use sha2::{Digest, Sha256};
+
+                    let scratch = Scratch::new("remote-fallback");
+                    let manifest = scratch.path.join("index.txt");
+                    let slice = scratch.path.join("catalog.slice");
+                    let write_document = |instance| {
+                        let bytes = crikey_catalog::encode_slice_document(&crikey_catalog::CachedSlice {
+                            plugin: legacy.clone(),
+                            instance,
+                            generation,
+                            items: vec![arrived.clone()],
+                        })
+                        .unwrap();
+                        let digest = Sha256::digest(&bytes);
+                        let digest = digest
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        std::fs::write(&slice, &bytes).unwrap();
+                        std::fs::write(
+                            &manifest,
+                            format!(
+                                "crikey-remote-catalog 1\nslice catalog.slice\nbytes {}\nsha256 {digest}\n",
+                                bytes.len(),
+                            ),
+                        )
+                        .unwrap();
+                    };
+                    write_document(2);
+                    let path = manifest.to_string_lossy().replace('\\', "/");
+                    let url = if path.starts_with('/') {
+                        format!("file://{path}")
+                    } else {
+                        format!("file:///{path}")
+                    };
+                    let mut remote = RemoteCatalogService::new(
+                        vec![RemoteSource::new("late-catalog", &url)],
+                        Arc::new(DefaultCatalogFetcher),
+                        Arc::new(crikey_package_manager::TrustStore::empty()),
+                    );
+                    let (reports, published) = settle_remote(&mut remote, &mut search, &mut catalog_state);
+                    assert!(matches!(
+                        reports.as_slice(),
+                        [crikey_app::RemoteReport::Published { items: 1, .. }]
+                    ));
+                    assert!(published);
+                    if !covered {
+                        // Enter is reduced immediately after the accepted
+                        // report, before any new query or row publication.
+                        let enter = model.apply(crikey_ui::UiCommand::ExecuteDefault).unwrap();
+                        assert!(!invoke(enter, &search, &model, &retained, published));
+                        assert_eq!(runtime.0.lock().unwrap().len(), 1);
+                    }
+                    // A valid but stale document reaches catalog refusal, not
+                    // a transport failure, and must not request another refresh.
+                    write_document(1);
+                    remote.request_refresh();
+                    let state_before_refusal = catalog_state;
+                    let (reports, refused_changed) =
+                        settle_remote(&mut remote, &mut search, &mut catalog_state);
+                    assert!(matches!(
+                        reports.as_slice(),
+                        [crikey_app::RemoteReport::Refused { .. }]
+                    ));
+                    assert!(!refused_changed);
+                    assert_eq!(catalog_state, state_before_refusal);
+                    published
+                } else {
+                    accept_catalog_build(
+                        &mut search,
+                        CatalogBuild {
+                            plugin: legacy.clone(),
+                            instance: 2,
+                            generation,
+                            items: vec![arrived],
+                            persist: false,
+                        },
+                        &mut catalog_state,
+                    )
+                    .unwrap();
+                    true
+                };
+                assert_eq!(search.command_snapshot().revision, registry_revision);
+                assert_eq!(catalog_state, OrdinaryProviderState::Pending);
+                assert!(!invoke(
+                    effect.clone(),
+                    &search,
+                    &model,
+                    &retained,
+                    catalog_changed
+                ));
+                if !covered {
+                    // Production drains the accepted remote report before
+                    // reducing the native Enter delivered in this same turn.
+                    let same_turn_enter = model.apply(crikey_ui::UiCommand::ExecuteDefault).unwrap();
+                    assert!(!invoke(
+                        same_turn_enter,
+                        &search,
+                        &model,
+                        &retained,
+                        catalog_changed,
+                    ));
+                }
+                assert_eq!(runtime.0.lock().unwrap().len(), 1);
+                assert!(!compose_fallback_search(
+                    query,
+                    view,
+                    generation,
+                    catalog_state,
+                    &empty(&pipeline, view, generation),
+                )
+                .unwrap()
+                .eligible());
+
+                // Refused stale publications cannot revive or overwrite evidence.
+                assert!(accept_catalog_build(
+                    &mut search,
+                    CatalogBuild {
+                        plugin: legacy.clone(),
+                        instance: 1,
+                        generation,
+                        items: Vec::new(),
+                        persist: false,
+                    },
+                    &mut catalog_state,
+                )
+                .is_err());
+                assert_eq!(catalog_state, OrdinaryProviderState::Pending);
+                let mut changed = catalog_changed;
+                if covered {
+                    assert!(take_root_input_refresh(&mut model, &mut changed).is_none());
+                    assert!(changed);
+                    assert_eq!(
+                        model.view(),
+                        covered_view,
+                        "catalog refresh must not uncover root"
+                    );
+                    model.apply(crikey_ui::UiCommand::CloseSettings);
+                }
+                let refresh = take_root_input_refresh(&mut model, &mut changed).unwrap();
+                assert_eq!(refresh, query);
+                assert!(!changed);
+                let fresh = search.submit_query(&refresh).unwrap();
+                assert_ne!(fresh, generation);
+                model.begin_generation(fresh);
+                prepare_catalog_rows(
+                    &search,
+                    &mut pipeline,
+                    &application,
+                    &refresh,
+                    fresh,
+                    2,
+                    &mut retained,
+                )
+                .unwrap();
+                catalog_state = if search.last_query_stats().matches_found == 0 {
+                    OrdinaryProviderState::Empty
+                } else {
+                    OrdinaryProviderState::Matches
+                };
+                let (fresh_view, _) = model.view().unwrap();
+                let fallback = compose_fallback_search(
+                    query,
+                    fresh_view,
+                    fresh,
+                    catalog_state,
+                    &empty(&pipeline, fresh_view, fresh),
+                )
+                .unwrap();
+                publish_root_rows(
+                    &search,
+                    None,
+                    &mut retained,
+                    &mut model,
+                    fresh,
+                    query,
+                    Some(&fallback),
+                );
+                assert!(!invoke(effect, &search, &model, &retained, false));
+                let frame = model.frame().unwrap();
+                model.publish(generation, vec![row("legacy.stale", "Stale")], false);
+                assert!(
+                    model.frame().is_none(),
+                    "retired responses cannot publish a frame"
+                );
+                if matching {
+                    assert!(frame.rows.iter().any(|row| matches!(
+                        &row.target,
+                        crikey_ui::ActionTarget::Result { owner, item }
+                            if owner == &legacy && item == &ItemId(query.into())
+                    )));
+                    assert!(!frame
+                        .rows
+                        .iter()
+                        .any(|row| { row.target == crikey_ui::ActionTarget::Command(reference.clone()) }));
+                    assert_eq!(runtime.0.lock().unwrap().len(), 1);
+                } else {
+                    let effect = model.apply(crikey_ui::UiCommand::ExecuteDefault).unwrap();
+                    assert!(invoke(effect, &search, &model, &retained, false));
+                    assert_eq!(*runtime.0.lock().unwrap(), vec![query.to_owned(); 2]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -7454,7 +8400,7 @@ mod tests {
                             reference: reference.clone(),
                             label: item.label.clone(),
                             executable_target: crikey_core::ExecutableTarget::Item {
-                                item_id: item.stable_id,
+                                item_id: item.stable_id.clone(),
                                 action_id: None,
                             },
                             availability: crikey_core::CommandAvailability::Available,
@@ -7477,6 +8423,48 @@ mod tests {
         let mut web = web_page_runtime();
         let mut model = LauncherViewModel::new();
         model.activate();
+        // Another provider's discovery scope is retained across shortcut
+        // activation. It must not filter this explicitly requested B target.
+        let discovery_owner = PluginId("test.page".into());
+        let discovery_item = Item {
+            stable_id: ItemId("discovery".into()),
+            plugin_id: discovery_owner.clone(),
+            argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+            ..item.clone()
+        };
+        runtime
+            .roots
+            .lock()
+            .unwrap()
+            .publish(
+                discovery_owner.clone(),
+                crikey_app::RootSource::Suggestion {
+                    generation: source_generation,
+                    producer: 9,
+                },
+                &[discovery_item.clone()],
+                crikey_core::result_presentation::ResultPresentation {
+                    scopes: vec![crikey_core::result_presentation::Scope {
+                        id: crikey_core::result_presentation::ScopeId("only-a".into()),
+                        label: "Only provider A".into(),
+                    }],
+                    items: vec![crikey_core::result_presentation::ItemPresentation {
+                        target: crikey_core::structured_arguments::OwnedItem {
+                            owner: discovery_owner,
+                            item: discovery_item.stable_id,
+                        },
+                        section: None,
+                        scopes: vec![crikey_core::result_presentation::ScopeId("only-a".into())],
+                        image: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let scope = search.root_scope_choices().into_iter().next().unwrap();
+        let mut restoration = model.navigation_restoration();
+        restoration.scope = Some(scope.identity.clone());
+        model.restore_navigation_state(restoration);
         let mut retained = RetainedRows {
             max_results: Some(0),
             ..RetainedRows::default()
@@ -7568,6 +8556,7 @@ mod tests {
             crikey_ui::ActionTarget::Command(reference.clone())
         );
         assert!(frame.action_panel.is_some());
+        assert_eq!(frame.navigation.selected_scope, Some(scope.identity));
         assert_eq!(
             frame.rows[0].command_state.as_ref().unwrap().argument_policy,
             crikey_core::ArgumentPolicy::Required

@@ -1112,6 +1112,7 @@ fn result_row(
         command_state: None,
         label: item.label.clone(),
         description: item.description.clone(),
+        deferred_preview: None,
         icon_reference: item.icon_reference.clone(),
         icon: None,
         category: String::new(),

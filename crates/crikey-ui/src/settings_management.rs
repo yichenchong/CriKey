@@ -210,6 +210,17 @@ struct Draft {
     focused: bool,
 }
 
+struct PrivateInputDraft {
+    id: egui::Id,
+    draft: Draft,
+    composing: bool,
+    commit: bool,
+    changed: bool,
+    rejected: bool,
+    capacity_blocked: bool,
+    field_limit: usize,
+}
+
 #[derive(Clone, Copy)]
 struct EditorIdentity {
     id: egui::Id,
@@ -225,14 +236,512 @@ struct Editors {
     query_reset: u64,
 }
 
+/// Geometry and identities only: never retain private events in egui's
+/// cloneable temporary storage.
+#[derive(Clone, Copy)]
+struct InputTarget {
+    input: egui::Id,
+    rect: egui::Rect,
+    editor: Option<EditorIdentity>,
+}
+#[derive(Clone, Default)]
+struct InputTargets {
+    view: Option<ViewId>,
+    category: Category,
+    query_reset: u64,
+    schema_refusal: u64,
+    entries: Vec<InputTarget>,
+}
+pub(crate) struct InputOwnership {
+    focus: Option<egui::Id>,
+    popup: bool,
+    targets: InputTargets,
+}
+#[derive(Clone, Default)]
+struct PublicInput {
+    active: bool,
+    restore_focus: bool,
+    owner: Option<egui::Id>,
+    traversal: bool,
+    events: Vec<(egui::Id, crate::native::NativeEventStream)>,
+}
+fn targets_id() -> egui::Id {
+    egui::Id::new("managed-settings-input-targets")
+}
+fn public_input_id() -> egui::Id {
+    egui::Id::new("managed-settings-public-input")
+}
+pub(crate) fn capture_input(context: &egui::Context) -> InputOwnership {
+    let (focus, popup) = context.memory(|memory| (memory.focused(), memory.any_popup_open()));
+    InputOwnership {
+        focus,
+        popup,
+        targets: context
+            .data_mut(|data| data.remove_temp::<InputTargets>(targets_id()))
+            .unwrap_or_default(),
+    }
+}
+fn recycle_targets(context: &egui::Context, mut targets: InputTargets) {
+    targets.entries.clear();
+    context.data_mut(|data| data.insert_temp(targets_id(), targets));
+}
+fn remember_input(ui: &egui::Ui, response: &egui::Response, editor: Option<EditorIdentity>) {
+    ui.data_mut(|data| {
+        let mut targets = data.remove_temp::<InputTargets>(targets_id()).unwrap_or_default();
+        targets.entries.push(InputTarget {
+            input: response.id,
+            rect: response.rect.intersect(ui.clip_rect()),
+            editor,
+        });
+        data.insert_temp(targets_id(), targets);
+    });
+}
+fn edit_event(event: &egui::Event) -> bool {
+    match event {
+        // These keys belong to host navigation/focus, not to an isolated
+        // TextEdit stream. Preserve their existing native/renderer consumers.
+        egui::Event::Key {
+            key: egui::Key::Escape | egui::Key::Tab,
+            ..
+        } => false,
+        egui::Event::Key {
+            key: egui::Key::Comma,
+            modifiers,
+            ..
+        } if modifiers.command => false,
+        egui::Event::Key { .. }
+        | egui::Event::Text(_)
+        | egui::Event::Paste(_)
+        | egui::Event::Ime(_)
+        | egui::Event::Copy
+        | egui::Event::Cut => true,
+        _ => false,
+    }
+}
+
+/// Partition before any TextEdit sees the batch, including Search above the
+/// fields. The old owner survives projection retirement only as metadata: its
+/// inadmissible private prefix is consumed, never reinterpreted as public text.
+pub(crate) fn prepare_input(
+    context: &egui::Context,
+    input: &mut egui::RawInput,
+    panel: &Panel,
+    open: bool,
+    before: InputOwnership,
+) {
+    let private = |id| {
+        before
+            .targets
+            .entries
+            .iter()
+            .any(|target| target.input == id && target.editor.is_some_and(|editor| editor.secret))
+    };
+    let sensitive = before.focus.is_some_and(private)
+        || before.popup
+            && before
+                .targets
+                .entries
+                .iter()
+                .any(|target| target.editor.is_some_and(|editor| editor.secret))
+        || input.events.iter().any(|event| {
+            matches!(event, egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, ..
+        } if before.targets.entries.iter().any(|target| target.rect.contains(*pos)
+            && target.editor.is_some_and(|editor| editor.secret)))
+        });
+    // Route ordinary text owners too: a pointer can transfer Search's stream
+    // to a field before TextEdit sees the batch. Waiting for widget-time focus
+    // would let that field reinterpret a native modified Enter as plain Return.
+    let known_owner = before
+        .focus
+        .is_some_and(|id| before.targets.entries.iter().any(|target| target.input == id));
+    let enters_owner = input.events.iter().any(|event| {
+        matches!(event, egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, ..
+        } if before.targets.entries.iter().any(|target| target.rect.contains(*pos)))
+    });
+    let active = sensitive || known_owner || enters_owner;
+    let restore_focus = input
+        .events
+        .iter()
+        .any(|event| edit_event(event) || matches!(event, egui::Event::PointerButton { pressed: true, .. }));
+    let mut routed = PublicInput {
+        active,
+        restore_focus,
+        ..Default::default()
+    };
+    if !active {
+        context.data_mut(|data| {
+            data.insert_temp(public_input_id(), routed);
+            if let Some(mut retired) =
+                data.remove_temp::<Vec<egui::Id>>(egui::Id::new("managed-settings-retired-inputs"))
+            {
+                retired.clear();
+                data.insert_temp(egui::Id::new("managed-settings-retired-inputs"), retired);
+            }
+        });
+        recycle_targets(context, before.targets);
+        return;
+    }
+    let same_view = open && before.targets.view == panel.view;
+    let private_live = |editor: EditorIdentity| {
+        same_view
+            && !panel.schema_rejected
+            && editor.schema == panel.schema
+            && before.targets.category == panel.category
+            && before.targets.query_reset == panel.query_reset
+            && before.targets.schema_refusal == panel.schema_refusal
+            && panel.fields.iter().any(|field| {
+                field.secret
+                    && field.value_available
+                    && panel.category.includes(&field.category)
+                    && editor_id(panel.view, &field.key, true) == editor.id
+            })
+    };
+    let mut retired = context
+        .data_mut(|data| data.remove_temp::<Vec<egui::Id>>(egui::Id::new("managed-settings-retired-inputs")))
+        .unwrap_or_default();
+    let mut revoked_focus = before.focus.filter(|id| retired.contains(id));
+    let mut owner = if before.popup { None } else { before.focus };
+    retired.clear();
+    context.data_mut(|data| data.insert_temp(egui::Id::new("managed-settings-retired-inputs"), retired));
+    let mut drafts: Vec<PrivateInputDraft> = Vec::new();
+    let mut retained_bytes = retained_editor_bytes(context);
+    let focused = input.focused;
+    crate::native::route_native_input(context, &mut input.events, |event, native_key| {
+        if let egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            ..
+        } = event
+        {
+            revoked_focus = None;
+            routed.traversal = false;
+            owner = if before.popup || !same_view {
+                None
+            } else {
+                before
+                    .targets
+                    .entries
+                    .iter()
+                    .find(|target| target.rect.contains(*pos))
+                    .map(|target| target.input)
+            };
+        }
+        // Traversal establishes its destination during this paint, not in the
+        // old hit map. Do not assign subsequent text to the previous owner.
+        if matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                ..
+            }
+        ) {
+            owner = None;
+            routed.traversal = true;
+        }
+        if matches!(event, egui::Event::WindowFocused(false)) {
+            owner = None;
+        }
+        if !edit_event(event) {
+            return true;
+        }
+        let target = owner.and_then(|id| before.targets.entries.iter().find(|target| target.input == id));
+        if let Some(editor) = target
+            .and_then(|target| target.editor)
+            .filter(|editor| editor.secret)
+        {
+            if focused
+                && private_live(editor)
+                && target.is_some_and(|target| Some(target.input) != revoked_focus)
+            {
+                let index = drafts
+                    .iter()
+                    .position(|draft| draft.id == editor.id)
+                    .unwrap_or_else(|| {
+                        let draft = context.data_mut(|data| data.remove_temp::<Draft>(editor.id));
+                        let composing = context
+                            .data(|data| data.get_temp::<bool>(editor.id.with("composing")))
+                            .unwrap_or(false);
+                        let index = drafts.len();
+                        if let Some(mut draft) = draft {
+                            if !draft.changed {
+                                draft.config = panel.config;
+                                draft.schema = panel.schema;
+                                draft.schema_refusal = panel.schema_refusal;
+                            }
+                            let field_limit = panel
+                                .fields
+                                .iter()
+                                .find(|field| editor_id(panel.view, &field.key, true) == editor.id)
+                                .expect("live private field")
+                                .max_bytes
+                                .min(MAX_SETTING_EDITOR_BYTES);
+                            drafts.push(PrivateInputDraft {
+                                id: editor.id,
+                                draft,
+                                composing,
+                                field_limit,
+                                commit: false,
+                                changed: false,
+                                rejected: false,
+                                capacity_blocked: false,
+                            });
+                        }
+                        index
+                    });
+                // A just-retired acknowledgement can remove focus/state; never
+                // fabricate a private draft from old painted metadata.
+                if let Some(private) = drafts.get_mut(index) {
+                    if !private.commit {
+                        match event {
+                            egui::Event::Text(value)
+                            | egui::Event::Paste(value)
+                            | egui::Event::Ime(egui::ImeEvent::Commit(value)) => {
+                                private.composing = false;
+                                let retained_limit = MAX_RETAINED_EDITOR_BYTES
+                                    .saturating_sub(retained_bytes.saturating_sub(private.draft.text.len()));
+                                let max_bytes = private.field_limit.min(retained_limit);
+                                if value.len() <= max_bytes.saturating_sub(private.draft.text.len()) {
+                                    private.draft.text.push_str(value);
+                                    retained_bytes = retained_bytes.saturating_add(value.len());
+                                    private.changed |= !value.is_empty();
+                                } else if max_bytes < private.field_limit {
+                                    private.capacity_blocked = true;
+                                } else {
+                                    private.rejected = true;
+                                }
+                            }
+                            egui::Event::Key {
+                                key: egui::Key::Backspace,
+                                pressed: true,
+                                ..
+                            } => {
+                                if let Some(character) = private.draft.text.pop() {
+                                    retained_bytes = retained_bytes.saturating_sub(character.len_utf8());
+                                    private.changed = true;
+                                }
+                            }
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } => {
+                                let plain = native_key.map_or(modifiers.is_none(), |key| {
+                                    let modifiers = key.modifiers;
+                                    !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta
+                                });
+                                private.commit = !private.composing && plain;
+                            }
+                            egui::Event::Ime(egui::ImeEvent::Preedit(value)) => {
+                                private.composing = !value.is_empty()
+                            }
+                            egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Disabled) => {
+                                private.composing = false
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            return !matches!(
+                event,
+                egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Backspace,
+                        ..
+                    }
+            );
+        }
+        if same_view && focused {
+            if let Some(target) = target {
+                if Some(target.input) == revoked_focus {
+                    return false;
+                }
+                if let Some((_, events)) = routed.events.iter_mut().find(|(id, _)| *id == target.input) {
+                    events.push(std::mem::replace(event, egui::Event::Copy), native_key);
+                } else {
+                    let mut events = crate::native::NativeEventStream::default();
+                    events.push(std::mem::replace(event, egui::Event::Copy), native_key);
+                    routed.events.push((target.input, events));
+                }
+                return false;
+            }
+        }
+        // Known fields see only their isolated streams. Leave other native
+        // Settings controls their own events, but never grant popup text to an
+        // underlying editor when a popup owned the batch's initial input.
+        !before.popup
+            || !matches!(
+                event,
+                egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+            )
+    });
+    for mut private in drafts {
+        if private.capacity_blocked {
+            private.draft.capacity_blocked = true;
+        }
+        if private.rejected {
+            private.draft.rejected = true;
+        }
+        if private.changed {
+            private.draft.changed = true;
+            if !private.capacity_blocked && !private.rejected {
+                private.draft.rejected = false;
+                private.draft.capacity_blocked = false;
+            }
+            private.draft.revision = private
+                .draft
+                .revision
+                .checked_add(1)
+                .expect("settings draft revision exhausted");
+        }
+        context.data_mut(|data| {
+            data.insert_temp(private.id.with("composing"), private.composing);
+            data.insert_temp(private.id.with("private-commit"), private.commit);
+            data.insert_temp(private.id, private.draft);
+        });
+    }
+    routed.owner = owner.filter(|id| {
+        focused
+            && same_view
+            && Some(*id) != revoked_focus
+            && before.targets.entries.iter().any(|target| {
+                target.input == *id
+                    && target
+                        .editor
+                        .is_none_or(|editor| !editor.secret || private_live(editor))
+            })
+    });
+    context.data_mut(|data| data.insert_temp(public_input_id(), routed));
+    recycle_targets(context, before.targets);
+}
+
+fn public_input(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    draw: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let (active, owner, events) = ui.data_mut(|data| {
+        let mut routed = data
+            .remove_temp::<PublicInput>(public_input_id())
+            .unwrap_or_default();
+        let events = routed
+            .events
+            .iter_mut()
+            .find(|(target, _)| *target == id)
+            .map(|(_, events)| std::mem::take(events))
+            .unwrap_or_default();
+        let result = (routed.active, routed.owner, events);
+        data.insert_temp(public_input_id(), routed);
+        result
+    });
+    if !active {
+        return draw(ui);
+    }
+    let has_events = !events.events.is_empty();
+    let previous_native = crate::native::swap_native_input(ui.ctx(), events.native);
+    let temporary = has_events && owner != Some(id);
+    let ime = temporary.then(|| ui.ctx().output_mut(|output| output.ime.take()));
+    if has_events || owner == Some(id) {
+        ui.memory_mut(|memory| {
+            memory.stop_text_input();
+            memory.interested_in_focus(id);
+            memory.request_focus(id);
+        });
+    }
+    let (remaining, pointer) = ui.input_mut(|input| {
+        let pointer = temporary.then(|| std::mem::take(&mut input.pointer));
+        (std::mem::replace(&mut input.events, events.events), pointer)
+    });
+    let response = draw(ui);
+    ui.input_mut(|input| {
+        input.events = remaining;
+        if let Some(pointer) = pointer {
+            input.pointer = pointer;
+        }
+    });
+    crate::native::swap_native_input(ui.ctx(), previous_native);
+    if let Some(ime) = ime {
+        ui.ctx().output_mut(|output| output.ime = ime);
+    }
+    response
+}
+
+fn finish_input(ui: &egui::Ui) {
+    let (active, restore_focus, traversal, owner) = ui.data_mut(|data| {
+        let routed = data
+            .remove_temp::<PublicInput>(public_input_id())
+            .unwrap_or_default();
+        let state = (
+            routed.active,
+            routed.restore_focus,
+            routed.traversal,
+            routed.owner,
+        );
+        data.insert_temp(public_input_id(), routed);
+        state
+    });
+    if !active || !restore_focus || traversal {
+        return;
+    }
+    let popup = ui.memory(|memory| memory.any_popup_open());
+    if popup {
+        ui.ctx().output_mut(|output| output.ime = None);
+    }
+    let focus = ui.memory(|memory| memory.focused());
+    let managed = ui.data_mut(|data| {
+        let targets = data.remove_temp::<InputTargets>(targets_id()).unwrap_or_default();
+        let managed = targets.entries.iter().any(|target| Some(target.input) == focus);
+        data.insert_temp(targets_id(), targets);
+        managed
+    });
+    ui.memory_mut(|memory| {
+        if let Some(owner) = owner.filter(|_| !popup) {
+            memory.request_focus(owner);
+        } else if let Some(focus) = focus.filter(|_| managed) {
+            memory.surrender_focus(focus);
+        }
+    });
+}
+
 fn editor_id(view: Option<ViewId>, key: &str, secret: bool) -> egui::Id {
     egui::Id::new(("managed-setting", view.map(ViewId::get), key, secret))
 }
 fn retire_text_state(context: &egui::Context, id: egui::Id) {
     let private_focus = context.data_mut(|data| {
         data.remove::<egui::text_edit::TextEditState>(id.with("text"));
+        data.remove::<bool>(id.with("composing"));
+        data.remove::<bool>(id.with("private-commit"));
         let focus = data.get_temp::<egui::Id>(id.with("private-focus"));
         data.remove::<egui::Id>(id.with("private-focus"));
+        let mut retired = data
+            .remove_temp::<Vec<egui::Id>>(egui::Id::new("managed-settings-retired-inputs"))
+            .unwrap_or_default();
+        for input in [Some(id.with("text")), focus].into_iter().flatten() {
+            if !retired.contains(&input) {
+                retired.push(input);
+            }
+        }
+        data.insert_temp(egui::Id::new("managed-settings-retired-inputs"), retired);
+        let mut routed = data
+            .remove_temp::<PublicInput>(public_input_id())
+            .unwrap_or_default();
+        if routed.owner == Some(id.with("text")) || routed.owner.is_some() && routed.owner == focus {
+            routed.owner = None;
+        }
+        data.insert_temp(public_input_id(), routed);
         focus
     });
     context.memory_mut(|memory| {
@@ -313,6 +822,7 @@ fn retire_projection(context: &egui::Context, panel: &Panel, open: bool) {
     });
     if !same_view {
         context.data_mut(|data| {
+            data.remove::<InputTargets>(targets_id());
             data.remove::<(u64, Request)>(egui::Id::new("package-confirm"));
             data.remove::<String>(egui::Id::new("package-source"));
             data.remove::<String>(egui::Id::new((
@@ -326,6 +836,15 @@ fn retire_projection(context: &egui::Context, panel: &Panel, open: bool) {
     editors.category = panel.category;
     editors.query_reset = panel.query_reset;
     context.data_mut(|data| data.insert_temp(registry, editors));
+}
+pub(crate) fn has_editor_view(context: &egui::Context) -> bool {
+    context.data_mut(|data| {
+        let id = egui::Id::new("managed-settings-editor-registry");
+        let editors = data.remove_temp::<Editors>(id).unwrap_or_default();
+        let open = editors.view.is_some();
+        data.insert_temp(id, editors);
+        open
+    })
 }
 pub(crate) fn clear_editors(context: &egui::Context) {
     retire_projection(context, &Panel::default(), false);
@@ -375,32 +894,68 @@ fn draw_input(
     ui: &mut egui::Ui,
     id: egui::Id,
     secret: bool,
+    schema: u64,
     text: &mut String,
     max_bytes: usize,
 ) -> (egui::Response, bool, bool, bool) {
-    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
     if !secret {
-        let incoming = ui.input(|input| {
-            input.events.iter().fold(0_usize, |bytes, event| {
-                bytes.saturating_add(match event {
-                    egui::Event::Text(value)
-                    | egui::Event::Paste(value)
-                    | egui::Event::Ime(egui::ImeEvent::Commit(value)) => value.len(),
-                    _ => 0,
+        let mut enter = false;
+        let mut rejected = false;
+        let mut original = None;
+        let response = public_input(ui, id.with("text"), |ui| {
+            if ui.memory(|memory| memory.focused() == Some(id.with("text"))) {
+                let mut events = ui.input_mut(|input| std::mem::take(&mut input.events));
+                crate::native::retain_native_input(ui.ctx(), &mut events, |event, exact| {
+                    let egui::Event::Key {
+                        key: egui::Key::Enter,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    // A nonplain native Enter must not reach single-line
+                    // TextEdit as a lossy plain Return: it would stop this
+                    // owner's stream and surrender focus before a later Enter.
+                    exact.map_or(modifiers.is_none(), |modifiers| {
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta
+                    })
+                });
+                ui.input_mut(|input| input.events = events);
+            }
+            enter = crate::native::native_plain_enter(ui.ctx());
+            let incoming = ui.input(|input| {
+                input.events.iter().fold(0_usize, |bytes, event| {
+                    bytes.saturating_add(match event {
+                        egui::Event::Text(value)
+                        | egui::Event::Paste(value)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(value)) => value.len(),
+                        _ => 0,
+                    })
                 })
-            })
+            });
+            original =
+                (incoming > 0 && text.len().saturating_add(incoming) > max_bytes).then(|| text.clone());
+            let mut buffer = crate::typed_input::BoundedTextBuffer::new(text, max_bytes);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut buffer)
+                    .id(id.with("text"))
+                    .desired_width(ui.available_width()),
+            );
+            rejected = buffer.rejected();
+            response
         });
-        let original =
-            (incoming > 0 && text.len().saturating_add(incoming) > max_bytes).then(|| text.clone());
-        let mut buffer = crate::typed_input::BoundedTextBuffer::new(text, max_bytes);
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut buffer)
-                .id(id.with("text"))
-                .desired_width(ui.available_width()),
+        remember_input(
+            ui,
+            &response,
+            Some(EditorIdentity {
+                id,
+                secret,
+                schema: 0,
+            }),
         );
         let changed = response.changed();
         let commit = enter && response.lost_focus();
-        let rejected = buffer.rejected();
         if rejected {
             if let Some(original) = original {
                 text.clear();
@@ -411,10 +966,9 @@ fn draw_input(
         }
         return (response, changed && !rejected, commit && !rejected, rejected);
     }
-    // As in the structured editor, plaintext never enters TextEdit/undo state.
+    // Private edits were consumed before any TextEdit. Only the mask and
+    // input-method anchor are painted here; no plaintext enters undo state.
     ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id.with("text")));
-    // The mask is button-backed, but its keyboard owner must not be an
-    // automatic widget ID: loading/notices can insert widgets before it.
     let label = if text.is_empty() {
         "Enter secret"
     } else {
@@ -427,9 +981,8 @@ fn draw_input(
     if response.clicked() {
         response.request_focus();
     }
-    let mut changed = false;
-    let mut rejected = false;
-    if response.has_focus() {
+    remember_input(ui, &response, Some(EditorIdentity { id, secret, schema }));
+    if response.has_focus() && !ui.memory(|memory| memory.any_popup_open()) {
         ui.painter().rect_stroke(
             response.rect,
             ui.visuals().widgets.inactive.rounding,
@@ -441,38 +994,11 @@ fn draw_input(
                 cursor_rect: response.rect,
             })
         });
-        ui.input_mut(|input| {
-            input.events.retain(|event| match event {
-                egui::Event::Text(value)
-                | egui::Event::Paste(value)
-                | egui::Event::Ime(egui::ImeEvent::Commit(value)) => {
-                    if text
-                        .len()
-                        .checked_add(value.len())
-                        .is_some_and(|bytes| bytes <= max_bytes)
-                    {
-                        text.push_str(value);
-                        changed |= !value.is_empty();
-                    } else {
-                        rejected = true;
-                    }
-                    false
-                }
-                egui::Event::Key {
-                    key: egui::Key::Backspace,
-                    pressed: true,
-                    ..
-                } => {
-                    changed |= text.pop().is_some();
-                    false
-                }
-                egui::Event::Ime(_) => false,
-                _ => true,
-            })
-        });
     }
-    let commit = enter && response.has_focus();
-    (response, changed, commit, rejected)
+    let commit = ui
+        .data_mut(|data| data.remove_temp::<bool>(id.with("private-commit")))
+        .unwrap_or(false);
+    (response, false, commit, false)
 }
 pub(crate) fn draw_categories(ui: &mut egui::Ui, panel: &Panel, commands: &mut Vec<UiCommand>) {
     ui.horizontal_wrapped(|ui| {
@@ -576,6 +1102,21 @@ fn draw_closed_control(
 
 const MAX_SETTING_EDITOR_BYTES: usize = 8192;
 const MAX_RETAINED_EDITOR_BYTES: usize = 128 * 4096;
+fn retained_editor_bytes(context: &egui::Context) -> usize {
+    context.data_mut(|data| {
+        let registry = egui::Id::new("managed-settings-editor-registry");
+        let editors = data.remove_temp::<Editors>(registry).unwrap_or_default();
+        let mut bytes = 0_usize;
+        for editor in &editors.entries {
+            if let Some(draft) = data.remove_temp::<Draft>(editor.id) {
+                bytes = bytes.saturating_add(draft.text.len());
+                data.insert_temp(editor.id, draft);
+            }
+        }
+        data.insert_temp(registry, editors);
+        bytes
+    })
+}
 
 pub(crate) fn draw(
     ui: &mut egui::Ui,
@@ -585,19 +1126,29 @@ pub(crate) fn draw(
     commands: &mut Vec<UiCommand>,
 ) {
     let send = |request, commands: &mut Vec<UiCommand>| commands.push(UiCommand::ManageSettings(request));
+    ui.data_mut(|data| {
+        let mut targets = data.remove_temp::<InputTargets>(targets_id()).unwrap_or_default();
+        targets.view = panel.view;
+        targets.category = panel.category;
+        targets.query_reset = panel.query_reset;
+        targets.schema_refusal = panel.schema_refusal;
+        targets.entries.clear();
+        data.insert_temp(targets_id(), targets);
+    });
     let search_id = egui::Id::new(("settings-metadata-search", panel.view.map(ViewId::get)));
     let mut query = ui
         .data_mut(|data| data.remove_temp::<String>(search_id))
         .unwrap_or_default();
-    if ui
-        .add(
+    let search = public_input(ui, search_id, |ui| {
+        ui.add(
             egui::TextEdit::singleline(&mut query)
                 .id(search_id)
                 .char_limit(4096)
                 .hint_text("Search settings by name, description, or plugin"),
         )
-        .changed()
-    {
+    });
+    remember_input(ui, &search, None);
+    if search.changed() {
         send(Request::Search(query.clone()), commands);
     }
     if panel.loading {
@@ -643,19 +1194,7 @@ pub(crate) fn draw(
     {
         ui.small("Choose a value, then Save. Discard draft cancels unsaved changes.");
     }
-    let registry = egui::Id::new("managed-settings-editor-registry");
-    let mut retained_bytes = ui.data_mut(|data| {
-        let editors = data.remove_temp::<Editors>(registry).unwrap_or_default();
-        let mut bytes = 0_usize;
-        for editor in &editors.entries {
-            if let Some(draft) = data.remove_temp::<Draft>(editor.id) {
-                bytes = bytes.saturating_add(draft.text.len());
-                data.insert_temp(editor.id, draft);
-            }
-        }
-        data.insert_temp(registry, editors);
-        bytes
-    });
+    let mut retained_bytes = retained_editor_bytes(ui.ctx());
     let projection_ready = panel.authoritative
         && panel.projection_config == panel.config
         && panel.projection_schema == panel.schema;
@@ -757,7 +1296,7 @@ pub(crate) fn draw(
                 let (response, changed, commit, rejected) = if let Some((response, changed)) = closed {
                     (response, changed, false, false)
                 } else {
-                    ui.add_enabled_ui(!panel.schema_rejected, |ui| draw_input(ui, id, field.secret, &mut draft.text, max_bytes)).inner
+                    ui.add_enabled_ui(!panel.schema_rejected, |ui| draw_input(ui, id, field.secret, panel.schema, &mut draft.text, max_bytes)).inner
                 };
                 if rejected {
                     if max_bytes < field_limit { draft.capacity_blocked = true; } else { draft.rejected = true; }
@@ -776,13 +1315,18 @@ pub(crate) fn draw(
                 if conflict { ui.label("Configuration changed. Your draft is retained; explicitly rebase before saving."); }
                 ui.horizontal(|ui| {
                     let can_save = draft.changed && !draft.rejected && !draft.capacity_blocked && draft.text.len() <= max_bytes && !conflict && !panel.loading && projection_ready;
-                    if (ui.add_enabled(can_save, egui::Button::new("Save")).clicked() || commit) && can_save {
+                    // Disabled focusable widgets consume Tab in pinned egui.
+                    let save = egui::Button::new("Save").sense(if can_save { egui::Sense::click() } else { egui::Sense::hover() });
+                    if (ui.add_enabled(can_save, save).clicked() || commit) && can_save {
                         retire_text_state(ui.ctx(), id);
                         let request_id = crate::next_setting_edit_id();
                         draft.pending = Some((request_id, draft.revision));
                         send(Request::Edit { request_id, key: field.key.clone(), plugin: field.plugin.clone(), draft: draft.text.clone(), config: draft.config, schema: draft.schema }, commands);
                     }
-                    if conflict && ui.add_enabled(projection_ready, egui::Button::new("Rebase draft")).clicked() { draft.config = panel.config; draft.schema = panel.schema; draft.schema_refusal = panel.schema_refusal; }
+                    if conflict {
+                        let rebase = egui::Button::new("Rebase draft").sense(if projection_ready { egui::Sense::click() } else { egui::Sense::hover() });
+                        if ui.add_enabled(projection_ready, rebase).clicked() { draft.config = panel.config; draft.schema = panel.schema; draft.schema_refusal = panel.schema_refusal; }
+                    }
                     if (draft.changed || draft.rejected || draft.capacity_blocked) && ui.button("Discard draft").clicked() {
                         if field.secret || field.value.len() <= retained_limit {
                             retire_text_state(ui.ctx(), id);
@@ -838,11 +1382,15 @@ pub(crate) fn draw(
             let mut source = ui
                 .data_mut(|data| data.remove_temp::<String>(source_id))
                 .unwrap_or_default();
-            ui.add(
-                egui::TextEdit::singleline(&mut source)
-                    .char_limit(4096)
-                    .hint_text(kind.label()),
-            );
+            let source_input = public_input(ui, source_id.with("text"), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut source)
+                        .id(source_id.with("text"))
+                        .char_limit(4096)
+                        .hint_text(kind.label()),
+                )
+            });
+            remember_input(ui, &source_input, None);
             ui.horizontal(|ui| {
                 if ui.button("Search index").clicked() {
                     send(Request::PackageSearch(source.clone()), commands);
@@ -998,6 +1546,7 @@ pub(crate) fn draw(
                 .show(ui, packages);
         }
     }
+    finish_input(ui);
 }
 
 #[cfg(test)]
@@ -1070,32 +1619,383 @@ mod tests {
         events: Vec<egui::Event>,
         time: f64,
     ) -> (egui::FullOutput, Vec<UiCommand>) {
+        let ownership = capture_input(context);
         retire_projection(context, panel, true);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 720.0),
+            )),
+            focused: true,
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        prepare_input(context, &mut input, panel, true, ownership);
         let mut commands = Vec::new();
-        let output = context.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(720.0, 720.0),
-                )),
-                focused: true,
-                time: Some(time),
-                events,
-                ..Default::default()
-            },
-            |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    draw(
-                        ui,
-                        panel,
-                        &[],
-                        panel.fields.first().map(|field| field.key.as_str()),
-                        &mut commands,
-                    );
-                });
-            },
-        );
+        let output = context.run(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                draw(
+                    ui,
+                    panel,
+                    &[],
+                    panel.fields.first().map(|field| field.key.as_str()),
+                    &mut commands,
+                );
+            });
+        });
         (output, commands)
+    }
+
+    fn settings_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+    fn settings_text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted input target: {label}"))
+    }
+    fn private_test_panel() -> Panel {
+        Panel {
+            view: Some(ViewId(96)),
+            category: Category::Plugins,
+            config: 1,
+            schema: 1,
+            projection_config: 1,
+            projection_schema: 1,
+            authoritative: true,
+            fields: Arc::from([Field {
+                key: "plugins.native.sample.settings.token".into(),
+                label: "Token".into(),
+                description: String::new(),
+                category: "Plugins".into(),
+                plugin: Some(PluginId("native.sample".into())),
+                value: String::new(),
+                source: "unset".into(),
+                restart: false,
+                secret: true,
+                control: crate::SettingControl::Text,
+                max_bytes: 4096,
+                value_available: true,
+            }]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn private_prefix_is_consumed_before_revoked_projection_can_draw_search() {
+        for transition in [
+            "unavailable",
+            "schema-refusal",
+            "hidden",
+            "schema-change",
+            "view-change",
+        ] {
+            let context = egui::Context::default();
+            let mut panel = private_test_panel();
+            let id = editor_id(panel.view, &panel.fields[0].key, true);
+            let initial = paint(&context, &panel, Vec::new(), 0.0);
+            let mask = settings_text_center(&initial, "Enter secret");
+            let search = settings_text_center(&initial, "Search settings by name, description, or plugin");
+            paint(&context, &panel, settings_click(mask), 1.0);
+            assert_eq!(
+                context.memory(|memory| memory.focused()),
+                Some(id.with("private-input"))
+            );
+            match transition {
+                "unavailable" => panel.authoritative = false,
+                "schema-refusal" => {
+                    panel.authoritative = false;
+                    panel.schema_rejected = true;
+                    panel.schema_refusal = 1;
+                }
+                "hidden" => panel.fields = Arc::from([]),
+                "schema-change" => {
+                    panel.schema = 2;
+                    panel.projection_schema = 2;
+                }
+                "view-change" => panel.view = Some(ViewId(97)),
+                _ => unreachable!(),
+            }
+            let canary = "revoked-owner-private-canary";
+            let mut events = vec![egui::Event::Paste(canary.into())];
+            events.extend(settings_click(search));
+            events.push(egui::Event::Text("public-suffix".into()));
+            let (output, commands) = paint_commands(&context, &panel, events, 2.0);
+            assert!(!format!("{:?}", output.shapes).contains(canary));
+            for command in &commands {
+                if let UiCommand::ManageSettings(Request::Search(text)) = command {
+                    assert_eq!(text, "public-suffix");
+                }
+            }
+            if transition != "view-change" {
+                assert!(commands.iter().any(|command| matches!(command,
+                    UiCommand::ManageSettings(Request::Search(text)) if text == "public-suffix")));
+            }
+            let draft = context.data(|data| data.get_temp::<Draft>(id));
+            if transition == "unavailable" {
+                assert!(
+                    draft.is_some_and(|draft| draft.text == canary && draft.changed),
+                    "ordinary authority loss retains the still-live private draft"
+                );
+            } else {
+                assert!(
+                    draft.is_none_or(|draft| draft.text.is_empty()),
+                    "revoked/hidden private ownership cannot retain its prefix"
+                );
+            }
+            let (undo, commands) = paint_commands(
+                &context,
+                &panel,
+                vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    },
+                }],
+                3.0,
+            );
+            assert!(!format!("{:?}", undo.shapes).contains(canary));
+            assert!(!commands.iter().any(|command| matches!(command,
+                UiCommand::ManageSettings(Request::Search(text)) if text.contains(canary))));
+        }
+    }
+
+    #[test]
+    fn private_input_requires_text_ownership_not_an_open_popup_or_nontext_focus() {
+        let context = egui::Context::default();
+        let panel = private_test_panel();
+        let id = editor_id(panel.view, &panel.fields[0].key, true);
+        let initial = paint(&context, &panel, Vec::new(), 0.0);
+        let mask = settings_text_center(&initial, "Enter secret");
+        let combo = settings_text_center(&initial, "Index ID");
+        paint(&context, &panel, settings_click(mask), 1.0);
+        paint(&context, &panel, settings_click(combo), 2.0);
+        assert!(
+            context.memory(|memory| memory.any_popup_open()),
+            "the real source picker must be open"
+        );
+        let mut events = vec![egui::Event::Paste("popup-private-canary".into())];
+        events.extend(settings_click(mask));
+        events.push(egui::Event::Text("still-popup-owned".into()));
+        let (output, commands) = paint_commands(&context, &panel, events, 3.0);
+        assert!(!format!("{:?}", output.shapes).contains("popup-private-canary"));
+        assert!(context
+            .data(|data| data.get_temp::<Draft>(id))
+            .is_some_and(|draft| draft.text.is_empty() && !draft.changed));
+        assert!(!commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::ManageSettings(Request::Edit { .. }))));
+        // A separate real click can focus the mask after the popup has closed.
+        paint(&context, &panel, settings_click(mask), 4.0);
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(id.with("private-input"))
+        );
+        paint(
+            &context,
+            &panel,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            5.0,
+        );
+        paint(&context, &panel, Vec::new(), 6.0);
+        let focus = context
+            .memory(|memory| memory.focused())
+            .expect("Tab reaches a real control");
+        let targets = context
+            .data(|data| data.get_temp::<InputTargets>(targets_id()))
+            .unwrap();
+        assert!(
+            !targets.entries.iter().any(|target| target.input == focus),
+            "the next package control is not a text editor"
+        );
+        let mut events = vec![egui::Event::Paste("nontext-private-canary".into())];
+        events.extend(settings_click(mask));
+        events.push(egui::Event::Text("proper-private-suffix".into()));
+        let (output, _) = paint_commands(&context, &panel, events, 7.0);
+        assert!(!format!("{:?}", output.shapes).contains("nontext-private-canary"));
+        assert!(context
+            .data(|data| data.get_temp::<Draft>(id))
+            .is_some_and(|draft| draft.text == "proper-private-suffix" && draft.changed));
+    }
+
+    #[test]
+    fn private_owned_prefix_preserves_the_byte_limit_before_public_suffix() {
+        let context = egui::Context::default();
+        let panel = private_test_panel();
+        let id = editor_id(panel.view, &panel.fields[0].key, true);
+        let initial = paint(&context, &panel, Vec::new(), 0.0);
+        let mask = settings_text_center(&initial, "Enter secret");
+        let search = settings_text_center(&initial, "Search settings by name, description, or plugin");
+        paint(&context, &panel, settings_click(mask), 1.0);
+        let bounded = "界".repeat(1365);
+        let mut events = vec![
+            egui::Event::Paste(bounded.clone()),
+            egui::Event::Text("ab".into()),
+        ];
+        events.extend(settings_click(search));
+        events.push(egui::Event::Text("public-suffix".into()));
+        let (_, commands) = paint_commands(&context, &panel, events, 2.0);
+        assert!(context
+            .data(|data| data.get_temp::<Draft>(id))
+            .is_some_and(|draft| draft.text == bounded && draft.text.len() == 4095));
+        assert!(commands.iter().any(|command| matches!(command,
+            UiCommand::ManageSettings(Request::Search(text)) if text == "public-suffix")));
+    }
+
+    #[test]
+    fn private_prepass_preserves_field_rejection_and_utf8_repair() {
+        let context = egui::Context::default();
+        let mut panel = private_test_panel();
+        let mut field = panel.fields[0].clone();
+        field.max_bytes = 4;
+        let key = field.key.clone();
+        panel.fields = Arc::from([field]);
+        let id = editor_id(panel.view, &key, true);
+        let initial = paint(&context, &panel, Vec::new(), 0.0);
+        let mask = settings_text_center(&initial, "Enter secret");
+        paint(&context, &panel, settings_click(mask), 1.0);
+        let (rejected, commands) = paint_commands(
+            &context,
+            &panel,
+            vec![
+                egui::Event::Paste("éé".into()),
+                egui::Event::Text("é".into()),
+                managed_key(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+            2.0,
+        );
+        assert!(!commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::ManageSettings(Request::Edit { .. }))));
+        assert!(context
+            .data(|data| data.get_temp::<Draft>(id))
+            .is_some_and(|draft| draft.text == "éé" && draft.rejected && !draft.capacity_blocked));
+        managed_text_position(&rejected, "byte limit");
+        assert!(!format!("{:?}", rejected.shapes).contains("éé"));
+        let (_, commands) = paint_commands(
+            &context,
+            &panel,
+            vec![
+                managed_key(egui::Key::Backspace, egui::Modifiers::NONE),
+                managed_key(egui::Key::Enter, egui::Modifiers::NONE),
+                egui::Event::Text("not-in-saved-prefix".into()),
+            ],
+            3.0,
+        );
+        assert!(commands.iter().any(|command| matches!(command,
+            UiCommand::ManageSettings(Request::Edit { key: actual, draft, .. })
+                if actual == &key && draft == "é")));
+    }
+
+    #[test]
+    fn private_prepass_charges_retained_drafts_before_accepting_text() {
+        let context = egui::Context::default();
+        let mut panel = private_test_panel();
+        let mut private = panel.fields[0].clone();
+        private.max_bytes = 8192;
+        let private_key = private.key.clone();
+        let mut first_public = None;
+        for index in 0..127 {
+            let mut field = private.clone();
+            field.key = format!("plugins.native.sample.settings.public-{index}");
+            field.label = "Public quota field".into();
+            field.secret = false;
+            field.max_bytes = 4096;
+            field.value = "{}".into();
+            if index == 0 {
+                first_public = Some(field.clone());
+            }
+            panel.fields = Arc::from([field]);
+            paint(&context, &panel, Vec::new(), f64::from(index * 2));
+            paint(
+                &context,
+                &panel,
+                vec![
+                    managed_key(egui::Key::A, egui::Modifiers::COMMAND),
+                    egui::Event::Paste("p".repeat(4096)),
+                ],
+                f64::from(index * 2 + 1),
+            );
+        }
+        panel.fields = Arc::from([private.clone()]);
+        let initial = paint(&context, &panel, Vec::new(), 254.0);
+        let mask = settings_text_center(&initial, "Enter secret");
+        paint(&context, &panel, settings_click(mask), 255.0);
+        let prefix = "s".repeat(4096);
+        let (_, commands) = paint_commands(
+            &context,
+            &panel,
+            vec![
+                egui::Event::Paste(prefix.clone()),
+                egui::Event::Text("y".into()),
+                managed_key(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+            256.0,
+        );
+        assert!(!commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::ManageSettings(Request::Edit { .. }))));
+        let id = editor_id(panel.view, &private_key, true);
+        assert!(context
+            .data(|data| data.get_temp::<Draft>(id))
+            .is_some_and(|draft| draft.text == prefix && draft.capacity_blocked && !draft.rejected));
+        assert_eq!(retained_editor_bytes(&context), MAX_RETAINED_EDITOR_BYTES);
+
+        // Keep the secret visible while deliberately freeing a public draft.
+        // Filtering a secret out would legitimately retire it instead.
+        panel.fields = Arc::from([first_public.unwrap(), private]);
+        let shown = paint(&context, &panel, Vec::new(), 257.0);
+        let discard = managed_text_position(&shown, "Discard draft");
+        paint(&context, &panel, managed_click(discard), 258.0);
+        let shown = paint(&context, &panel, Vec::new(), 259.0);
+        let mask = settings_text_center(&shown, "••••••••");
+        paint(&context, &panel, settings_click(mask), 260.0);
+        let (_, commands) = paint_commands(
+            &context,
+            &panel,
+            vec![
+                egui::Event::Text("y".into()),
+                managed_key(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+            261.0,
+        );
+        assert!(commands.iter().any(|command| matches!(command,
+            UiCommand::ManageSettings(Request::Edit { key, draft, .. })
+                if key == &private_key && draft.len() == 4097 && draft.starts_with(&prefix) && draft.ends_with('y'))));
+        assert!(retained_editor_bytes(&context) < MAX_RETAINED_EDITOR_BYTES);
     }
 
     #[test]

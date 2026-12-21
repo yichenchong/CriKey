@@ -633,10 +633,13 @@ fn worker_loop(
         let outcome = match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) if error.code == "cancelled" => JobOutcome::Cancelled,
+            // Preflight failed before a mutation produced an outcome. Actual
+            // mutation/reconciliation paths below carry their own restart policy;
+            // the operation's name is not evidence that anything changed.
             Ok(Err(error)) => JobOutcome::Failed {
+                restart_required: error.code == "configuration-persisted-reload",
                 error,
                 reconciliation: None,
-                restart_required: mutation,
             },
             Err(_) => JobOutcome::Failed {
                 error: JobError::new(
