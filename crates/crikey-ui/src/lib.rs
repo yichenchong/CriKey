@@ -1833,7 +1833,13 @@ impl LauncherViewModel {
             }
             return self.activate_panel();
         }
-        let tree = action_tree(row).ok()?;
+        let tree = match action_tree(row) {
+            Ok(tree) => tree,
+            Err(reason) => {
+                let _ = self.set_selected_status(reason.to_string());
+                return None;
+            }
+        };
         let execution = tree.execution(identity, row).ok().flatten()?;
         self.execute_action(execution)
     }

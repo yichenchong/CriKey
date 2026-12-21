@@ -2701,18 +2701,30 @@ fn action_frames_share_immutable_state_and_refresh_does_not_mutate_old_frames() 
 
 #[test]
 fn action_bounds_refuse_visibly_and_never_offer_a_truncated_executable_panel() {
-    let generation = fresh_generation();
-    let mut model = open_showing(generation, &["alpha"]);
-    let mut oversized = row("alpha");
-    oversized.alternate_actions = vec![action("oversized")];
-    oversized.alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
-    model.publish(generation, vec![oversized], false);
-    let _ = expect_frame(&mut model);
-    assert_eq!(model.apply(UiCommand::ShowActions), None);
-    let frame = expect_frame(&mut model);
-    assert!(frame.action_panel.is_none());
-    assert!(frame.rows[0].status.as_ref().unwrap().contains("text limit"));
-    assert_eq!(model.apply(UiCommand::ExecuteDefault), None);
+    for command in [
+        UiCommand::ExecuteDefault,
+        action_intent("alpha", "run"),
+        UiCommand::ShowActions,
+    ] {
+        let generation = fresh_generation();
+        let mut model = open_showing(generation, &["alpha"]);
+        let mut oversized = row("alpha");
+        oversized.alternate_actions = vec![action("oversized")];
+        oversized.alternate_actions[0].label = "x".repeat(crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES + 1);
+        model.publish(generation, vec![oversized], false);
+        let before = expect_frame(&mut model);
+        assert!(before.action_panel.is_none());
+        assert!(before.rows[0].status.is_none());
+        // Each ingress starts fresh: discovery must not supply the diagnostic
+        // before direct Enter or the identity-qualified pointer activation.
+        assert_eq!(model.apply(command), None);
+        let frame = expect_frame(&mut model);
+        assert!(frame.action_panel.is_none());
+        let status = frame.rows[0].status.as_ref().unwrap();
+        assert!(status.contains("text limit"));
+        assert!(status.len() <= crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES);
+        assert_eq!(model.apply(UiCommand::ExecuteDefault), None);
+    }
 }
 
 #[test]
