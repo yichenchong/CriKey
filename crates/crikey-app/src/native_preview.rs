@@ -284,6 +284,55 @@ impl PreviewDispatcher for NativePreviewEndpoint {
             .map(|(_, producer)| *producer)
             .or(query)
     }
+    fn lookup_source(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<(Item, u64)> {
+        if catalog_source.is_some() {
+            if source != crikey_ui::PreviewSource::Catalog {
+                return None;
+            }
+            return self.lookup(plugin, item, catalog_source).filter(|(item, _)| {
+                item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred")
+            });
+        }
+        let store = match source {
+            crikey_ui::PreviewSource::Catalog => &self.catalog_items,
+            crikey_ui::PreviewSource::Suggestion => &self.items,
+        };
+        store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(plugin.clone(), item.clone()))
+            .filter(|(item, _)| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .cloned()
+    }
+    fn source_origin(
+        &self,
+        plugin: &PluginId,
+        item: &ItemId,
+        source: crikey_ui::PreviewSource,
+        catalog_source: Option<&crate::plugin_action::DeclaredCommandSource>,
+    ) -> Option<u64> {
+        if catalog_source.is_some() {
+            return (source == crikey_ui::PreviewSource::Catalog)
+                .then(|| self.origin(plugin, item, catalog_source))
+                .flatten();
+        }
+        let store = match source {
+            crikey_ui::PreviewSource::Catalog => &self.catalog_items,
+            crikey_ui::PreviewSource::Suggestion => &self.items,
+        };
+        store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(plugin.clone(), item.clone()))
+            .filter(|(item, _)| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .map(|(_, origin)| *origin)
+    }
     fn incarnation(&self, plugin: &PluginId) -> Option<u64> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
@@ -304,7 +353,12 @@ impl PreviewDispatcher for NativePreviewEndpoint {
             return Err("native preview incarnation unavailable".into());
         }
         let (item, producer) = self
-            .lookup(&identity.plugin, &identity.item, identity.catalog_source.as_ref())
+            .lookup_source(
+                &identity.plugin,
+                &identity.item,
+                request.source,
+                identity.catalog_source.as_ref(),
+            )
             .ok_or("native preview item is no longer current")?;
         if producer != identity.incarnation {
             return Err("native preview originating worker retired".into());
@@ -474,10 +528,21 @@ mod tests {
             selection: 1,
             request: 1,
         };
+        assert!(endpoint
+            .submit(
+                PreviewRequest {
+                    identity: identity.clone(),
+                    source: crikey_ui::PreviewSource::Suggestion,
+                },
+                Arc::new(|_| panic!("a declared command cannot borrow suggestion preview authority")),
+            )
+            .is_err());
+        assert!(receiver.try_recv().is_err());
         endpoint
             .submit(
                 PreviewRequest {
                     identity: identity.clone(),
+                    source: crikey_ui::PreviewSource::Catalog,
                 },
                 Arc::new(|_| {}),
             )
@@ -515,7 +580,8 @@ mod tests {
             endpoint
                 .submit(
                     PreviewRequest {
-                        identity: identity.clone()
+                        identity: identity.clone(),
+                        source: crikey_ui::PreviewSource::Catalog,
                     },
                     Arc::new(|_| {})
                 )
@@ -526,7 +592,13 @@ mod tests {
         assert!(endpoint.lookup(&owner, &id, Some(&source)).is_none());
         assert!(endpoint.lookup(&owner, &id, None).is_some());
         assert!(endpoint
-            .submit(PreviewRequest { identity }, Arc::new(|_| {}))
+            .submit(
+                PreviewRequest {
+                    identity,
+                    source: crikey_ui::PreviewSource::Catalog
+                },
+                Arc::new(|_| {})
+            )
             .is_err());
     }
 
@@ -604,6 +676,316 @@ mod tests {
     }
 
     #[test]
+    fn native_catalog_preview_declaration_rebinds_without_selection_or_worker_change() {
+        let executable = preview_executable().canonicalize().unwrap();
+        for replacement in [true, false] {
+            let scratch = Scratch(std::env::temp_dir().join(format!(
+                "crikey-native-publication-{}-{replacement}",
+                std::process::id()
+            )));
+            let package = scratch.0.join("preview-demo");
+            let witnesses = scratch.0.join("witnesses");
+            fs::create_dir_all(&package).unwrap();
+            fs::create_dir_all(&witnesses).unwrap();
+            fs::write(
+                package.join("preview-witness-directory"),
+                witnesses.to_str().unwrap(),
+            )
+            .unwrap();
+            if replacement {
+                fs::write(witnesses.join("replacement-mode"), "").unwrap();
+            } else {
+                fs::write(package.join("preview-disabled"), "").unwrap();
+            }
+            let executable = executable
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            fs::write(package.join("crikey.toml"), format!(
+                "manifest-version = 1\n[plugin]\nid = \"preview-demo\"\nname = \"Preview\"\nversion = \"0.1.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[permissions]\nprocess = true\n"
+            )).unwrap();
+            let collection_witnesses = scratch.0.join("collection-witnesses");
+            if replacement {
+                let gate = scratch.0.join("preview-gate");
+                fs::create_dir_all(&gate).unwrap();
+                fs::create_dir_all(&collection_witnesses).unwrap();
+                fs::write(
+                    gate.join("preview-witness-directory"),
+                    collection_witnesses.to_str().unwrap(),
+                )
+                .unwrap();
+                fs::write(gate.join("collection-gate"), "").unwrap();
+                fs::write(gate.join("crikey.toml"), format!(
+                    "manifest-version = 1\n[plugin]\nid = \"preview-gate\"\nname = \"Collection gate\"\nversion = \"0.1.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n"
+                )).unwrap();
+            }
+            let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+            let mut provider = NativeProvider::load_with_collection_window(
+                &mut pipeline,
+                &[scratch.0.clone()],
+                Duration::from_secs(10),
+                &DisabledPlugins::default(),
+            );
+            let owner = PluginId("native.preview-demo".into());
+            provider
+                .request_catalog_build(&owner, 1, Generation::ZERO)
+                .unwrap();
+            let build = wait_for("publication catalog", || {
+                provider.take_catalog_results().into_iter().next()
+            });
+            let crate::CatalogBuildResult::Complete(build) = build else {
+                panic!("catalog failed")
+            };
+            let item = build
+                .items
+                .iter()
+                .find(|item| item.stable_id.0 == "text")
+                .unwrap()
+                .clone();
+            let target = crikey_ui::ActionTarget::Result {
+                owner: owner.clone(),
+                item: item.stable_id.clone(),
+            };
+            assert!(build.items.iter().any(|item| item.stable_id.0 != "text"
+                && item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred")));
+            let mut search = SearchService::new(App::new());
+            search.replace_catalog(&owner, 1, build.items).unwrap();
+            for stage in [
+                crate::StartupStage::WindowAndHotkey,
+                crate::StartupStage::PersistedCatalog,
+                crate::StartupStage::AcceptQueries,
+            ] {
+                search.complete_stage(stage).unwrap();
+            }
+            let generation = search.submit_query("Preview text").unwrap();
+            let rows = search.result_rows();
+            assert!(rows.iter().any(|row| row.target == target));
+            let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
+            let mut modern_pipeline = QueryPipeline::new(PipelineConfig::default());
+            let modern_provider = ModernProvider::load(
+                &mut modern_pipeline,
+                &[],
+                None,
+                scratch.0.join("cache"),
+                &DisabledPlugins::default(),
+            );
+            let modern = ModernDriver::spawn(modern_provider, modern_pipeline, |_| {});
+            let mut router = crate::PluginActionRouter::default();
+            router
+                .register_with_permissions(driver.permissions(), driver.action_executor())
+                .unwrap();
+            search.set_plugin_action_router(Arc::new(router));
+            let mut service = PreviewService::new(&driver, &modern, || {});
+            let mut model = LauncherViewModel::new();
+            model.activate();
+            model.apply(UiCommand::SetQuery("Preview text".into()));
+            model.begin_generation(generation);
+            model.publish(generation, rows, false);
+            let selection = model.preview_selection().unwrap();
+            assert_eq!(selection.item, item.stable_id);
+            service.synchronize(&mut model, &search);
+            let initial = model.frame().unwrap();
+            let starts = fs::read_to_string(witnesses.join("starts")).unwrap();
+            assert_eq!(starts.lines().count(), 1);
+            if replacement {
+                assert!(matches!(initial.preview.status, Some(PreviewStatus::Content(_))));
+                let origin = driver.preview_endpoint.incarnation(&owner).unwrap();
+                driver.submit(generation, "Preview text", 1, Vec::new(), false, 0);
+                wait_for("gated suggestion entered", || {
+                    witnesses.join("suggest-started").exists().then_some(())
+                });
+                service.synchronize(&mut model, &search);
+                assert!(!witnesses.join("preview-calls").exists());
+                fs::write(witnesses.join("suggest-release"), "").unwrap();
+                wait_for("second provider holds collection", || {
+                    collection_witnesses
+                        .join("collection-started")
+                        .exists()
+                        .then_some(())
+                });
+                wait_for("suggestion cached before admission", || {
+                    driver.preview_endpoint.source_origin(
+                        &owner,
+                        &item.stable_id,
+                        crikey_ui::PreviewSource::Suggestion,
+                        None,
+                    )
+                });
+                assert!(!collection_witnesses.join("collection-terminal").exists());
+                assert!(!collection_witnesses.join("collection-cancelled").exists());
+                if let Some(outcome) = driver.take_outcome() {
+                    // Query admission may publish an empty Pending frame before
+                    // a later Refresh dispatches the physical callbacks.
+                    assert_eq!(outcome.generation, generation);
+                    assert!(outcome.pending_plugins, "unexpected settled outcome: {outcome:?}");
+                    assert!(
+                        !outcome.rows.iter().any(|row| row.target == target),
+                        "gated collection published the matching suggestion early: {outcome:?}"
+                    );
+                }
+                let mut unchanged = model.selected_preview_row().unwrap().clone();
+                unchanged.description = "Catalog cosmetic update".into();
+                model.publish(generation, vec![unchanged], false);
+                service.synchronize(&mut model, &search);
+                let before_admission = model.frame().unwrap();
+                assert!(
+                    matches!(&before_admission.preview.status, Some(PreviewStatus::Content(content))
+                    if content.content.text == Some(PreviewText::Plain("Catalog cosmetic update".into())))
+                );
+                assert!(!witnesses.join("preview-calls").exists());
+                assert_eq!(model.preview_selection(), Some(selection.clone()));
+                fs::write(collection_witnesses.join("collection-release"), "").unwrap();
+                let outcome = wait_for("same-generation suggestion", || {
+                    driver.take_outcome().filter(|frame| {
+                        frame.generation == generation
+                            && !frame.pending_plugins
+                            && frame.rows.iter().any(|row| row.target == target)
+                    })
+                });
+                model.publish(generation, outcome.rows.to_vec(), false);
+                assert_eq!(model.preview_selection(), Some(selection.clone()));
+                let link_target = wait_for("rebound deferred preview", || {
+                    service.synchronize(&mut model, &search);
+                    model.frame().and_then(|frame| {
+                        expected_worker_text(&frame, "rebound preview").map(|_| frame.preview.link_target)
+                    })
+                });
+                assert_eq!(driver.preview_endpoint.incarnation(&owner), Some(origin));
+                let mut row = model.selected_preview_row().unwrap().clone();
+                row.description = "Cosmetic publication".into();
+                model.publish(generation, vec![row], false);
+                service.synchronize(&mut model, &search);
+                assert_eq!(model.preview_selection(), Some(selection.clone()));
+                let cosmetic = model.frame().unwrap();
+                assert!(matches!(cosmetic.preview.status, Some(PreviewStatus::Content(_))));
+                assert_eq!(cosmetic.preview.link_target, link_target);
+                assert_eq!(
+                    fs::read_to_string(witnesses.join("preview-calls")).unwrap(),
+                    "text\n"
+                );
+                assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+
+                // The reverse cache update is also not a publication. Keep the
+                // admitted deferred content until the new metadata row wins.
+                fs::remove_file(collection_witnesses.join("collection-release")).unwrap();
+                fs::remove_file(collection_witnesses.join("collection-started")).unwrap();
+                fs::remove_file(collection_witnesses.join("collection-terminal")).unwrap();
+                fs::write(witnesses.join("suggest-metadata"), "").unwrap();
+                driver.submit(generation, "Preview text", 2, Vec::new(), false, 0);
+                wait_for("unmarked suggestion cached before admission", || {
+                    driver
+                        .preview_endpoint
+                        .items
+                        .lock()
+                        .unwrap()
+                        .get(&(owner.clone(), item.stable_id.clone()))
+                        .is_some_and(|(item, _)| !item.metadata.contains_key("crikey.preview"))
+                        .then_some(())
+                });
+                wait_for("second provider reenters collection gate", || {
+                    collection_witnesses
+                        .join("collection-started")
+                        .exists()
+                        .then_some(())
+                });
+                assert!(!collection_witnesses.join("collection-terminal").exists());
+                assert!(!collection_witnesses.join("collection-cancelled").exists());
+                if let Some(outcome) = driver.take_outcome() {
+                    assert_eq!(outcome.generation, generation);
+                    // An earlier deferred frame or the new query's initial
+                    // Pending frame is legal. The cached metadata replacement
+                    // must not yet appear in any published matching row.
+                    assert!(
+                        outcome
+                            .rows
+                            .iter()
+                            .filter(|row| row.target == target)
+                            .all(
+                                |row| row.deferred_preview == Some(crikey_ui::PreviewSource::Suggestion)
+                                    && row.description != "Suggestion metadata"
+                            ),
+                        "gated collection published the matching metadata replacement early: {outcome:?}"
+                    );
+                    if outcome.rows.is_empty() {
+                        assert!(
+                            outcome.pending_plugins,
+                            "empty query-admission frame must be Pending: {outcome:?}"
+                        );
+                    }
+                }
+                service.synchronize(&mut model, &search);
+                assert!(model
+                    .frame()
+                    .is_none_or(|frame| selected_worker_text(&frame).is_some()
+                        && frame.preview.link_target == link_target));
+                fs::write(collection_witnesses.join("collection-release"), "").unwrap();
+                let outcome = wait_for("same-generation metadata replacement", || {
+                    driver.take_outcome().filter(|frame| {
+                        frame.generation == generation
+                            && !frame.pending_plugins
+                            && frame
+                                .rows
+                                .iter()
+                                .any(|row| row.target == target && row.deferred_preview.is_none())
+                    })
+                });
+                let queued_link = UiCommand::OpenPreviewLink {
+                    target: Box::new(link_target.clone().expect("real deferred preview link target")),
+                    url: "https://github.com/yichenchong/CriKey".into(),
+                };
+                model.publish(generation, outcome.rows.to_vec(), false);
+                assert!(
+                    model.apply(queued_link).is_none(),
+                    "old-frame links must retire before service sync"
+                );
+                service.synchronize(&mut model, &search);
+                assert_eq!(model.preview_selection(), Some(selection));
+                let metadata = model.frame().unwrap();
+                assert!(
+                    matches!(&metadata.preview.status, Some(PreviewStatus::Content(content))
+                    if content.content.text == Some(PreviewText::Plain("Suggestion metadata".into())))
+                );
+                assert!(metadata.preview.link_target.is_none());
+                assert_eq!(driver.preview_endpoint.incarnation(&owner), Some(origin));
+                assert_eq!(
+                    fs::read_to_string(witnesses.join("preview-calls")).unwrap(),
+                    "text\n"
+                );
+            } else {
+                assert!(matches!(
+                    initial.preview.status,
+                    Some(PreviewStatus::Unavailable(_))
+                ));
+                assert_eq!(driver.preview_endpoint.incarnation(&owner), None);
+                let mut row = model.selected_preview_row().unwrap().clone();
+                row.description = "Still actionable".into();
+                model.publish(generation, vec![row], false);
+                service.synchronize(&mut model, &search);
+                assert_eq!(model.preview_selection(), Some(selection));
+                assert!(!witnesses.join("preview-calls").exists());
+                assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+                let Some(crikey_ui::UiEffect::Execute { owner, item, action }) =
+                    model.apply(UiCommand::ExecuteDefault)
+                else {
+                    panic!("preview refusal must not disable ordinary execution")
+                };
+                assert!(matches!(
+                    search.execute_owned(&owner, &item, &action).unwrap().submission,
+                    crate::ActionSubmission::Completed
+                ));
+                wait_for("unsupported preview ordinary action", || {
+                    fs::read_to_string(witnesses.join("ordinary-executed"))
+                        .ok()
+                        .filter(|text| text == "ordinary execution")
+                });
+                assert_eq!(driver.preview_endpoint.incarnation(&owner), None);
+                assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
+                assert!(!witnesses.join("preview-calls").exists());
+            }
+        }
+    }
+
+    #[test]
     fn blocked_native_preview_yields_once_without_releasing_quota_or_retagging_origin() {
         let executable = preview_executable().canonicalize().unwrap();
         for mode in ["execute", "cancel", "stale"] {
@@ -674,6 +1056,7 @@ mod tests {
                 .submit(
                     PreviewRequest {
                         identity: identity.clone(),
+                        source: crikey_ui::PreviewSource::Suggestion,
                     },
                     Arc::new(move |update| send.send(update).unwrap()),
                 )
@@ -850,6 +1233,7 @@ mod tests {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: Some(crikey_ui::PreviewSource::Catalog),
         };
         let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
         let endpoint = &driver.preview_endpoint;
@@ -998,7 +1382,8 @@ mod tests {
         assert!(endpoint
             .submit(
                 PreviewRequest {
-                    identity: old_identity.clone()
+                    identity: old_identity.clone(),
+                    source: crikey_ui::PreviewSource::Catalog,
                 },
                 Arc::clone(&publish)
             )
@@ -1007,7 +1392,13 @@ mod tests {
         retagged.incarnation = replacement;
         assert!(
             endpoint
-                .submit(PreviewRequest { identity: retagged }, publish)
+                .submit(
+                    PreviewRequest {
+                        identity: retagged,
+                        source: crikey_ui::PreviewSource::Catalog
+                    },
+                    publish
+                )
                 .is_err(),
             "even a replacement-tagged request cannot inherit the old item"
         );
