@@ -831,6 +831,7 @@ mod tests {
             icon: None,
             category: String::new(),
             plugin_name: String::new(),
+            deferred_preview: None,
             highlights: Vec::new(),
             argument_hint: None,
             status: None,

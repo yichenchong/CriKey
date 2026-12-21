@@ -1504,13 +1504,13 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
             assert_eq!(model.preview_selection(), Some(selection));
             assert!(!witnesses.join("preview-calls").exists());
             assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
-            let Some(crikey_ui::UiEffect::Execute { item, action }) =
+            let Some(crikey_ui::UiEffect::Execute { owner, item, action }) =
                 model.apply(crikey_ui::UiCommand::ExecuteDefault)
             else {
                 panic!("preview refusal must not disable ordinary execution")
             };
             assert!(matches!(
-                search.execute(&item, &action).unwrap(),
+                search.execute_owned(&owner, &item, &action).unwrap(),
                 crikey_app::ActionSubmission::Completed
             ));
             wait_for(|| {
