@@ -106,7 +106,7 @@ class UnsupportedCatalog(Plugin):
             pathlib.Path(__file__).with_name("preview-witness-directory")
             .read_text(encoding="utf-8"))
         self.pid = os.getpid()
-        with (self.root / "starts").open("a") as log:
+        with (self.root / "starts").open("a", encoding="utf-8", newline="\n") as log:
             log.write(str(self.pid) + "\n")
 
     def build_catalog(self):
@@ -158,7 +158,7 @@ class DeferredPublication(UnsupportedCatalog):
 
     def preview(self, item, context):
         assert os.getpid() == self.pid
-        with (self.root / "preview-calls").open("a") as log:
+        with (self.root / "preview-calls").open("a", encoding="utf-8", newline="\n") as log:
             log.write(item.stable_id + "\n")
         return Preview(text=f"Publication preview from {self.pid}")
 
