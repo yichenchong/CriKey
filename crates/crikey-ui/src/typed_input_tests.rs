@@ -55,6 +55,7 @@ fn paint(
     let mut commands = Vec::new();
     let mut submission = None;
     let mut first = true;
+    editor.capture_input_focus(context);
     let output = context.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -189,6 +190,105 @@ fn ordered_native_input_cannot_cancel_a_replacement_typed_context() {
         }
         model.finish_input_batch(42);
         assert!(model.inline_arguments().is_none());
+    }
+}
+
+#[test]
+fn enter_follows_pointer_and_tab_transfers_to_multiline_and_dropdown_fields() {
+    for dropdown in [false, true] {
+        for pointer in [false, true] {
+            let mut schema = (*password_schema()).clone();
+            schema.fields[0].kind = FieldKind::Password {
+                min_bytes: 1,
+                max_bytes: 8,
+            };
+            schema.fields.push(ArgumentField {
+                id: FieldId("next".into()),
+                label: "Next".into(),
+                required: false,
+                placeholder: None,
+                validation_message: None,
+                kind: if dropdown {
+                    FieldKind::Dropdown {
+                        options: vec![DropdownOption {
+                            id: OptionId("first".into()),
+                            label: "First choice".into(),
+                        }],
+                        default: Some(OptionId("first".into())),
+                    }
+                } else {
+                    FieldKind::Text {
+                        min_bytes: 0,
+                        max_bytes: 8,
+                        default: None,
+                        multiline: true,
+                    }
+                },
+            });
+            let mut model = model(Arc::new(schema));
+            let input = model.inline_arguments().unwrap().clone();
+            let context = crate::create_launcher_context();
+            let mut editor = TypedEditor::default();
+            paint(&context, &mut editor, &input, vec![]);
+            paint(&context, &mut editor, &input, vec![egui::Event::Text("a".into())]);
+            let mut events = if pointer {
+                click(editor.fields[1].1.center())
+            } else {
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let (_, commands, submission) = paint(&context, &mut editor, &input, events);
+            assert!(submission.is_none(), "Enter belongs to the new field");
+            for command in commands {
+                model.apply(command);
+            }
+            assert!(model.inline_arguments().is_some());
+            if dropdown {
+                assert!(context.memory(|memory| memory.any_popup_open()));
+                let (_, commands, submission) = paint(
+                    &context,
+                    &mut editor,
+                    &input,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                assert!(submission.is_none(), "open popup retains Enter ownership");
+                for command in commands {
+                    model.apply(command);
+                }
+                assert!(model.inline_arguments().is_some());
+            } else {
+                assert!(matches!(
+                    editor.values.0.get(&FieldId("next".into())),
+                    Some(StructuredValue::NonSecret(NonSecretValue::Text(value))) if value == "\n"
+                ));
+                assert!(matches!(
+                    model.inline_arguments().unwrap().draft.values.get(&FieldId("next".into())),
+                    Some(NonSecretValue::Text(value)) if value == "\n"
+                ));
+            }
+            assert!(matches!(
+                editor.values.0.get(&FieldId("password".into())),
+                Some(StructuredValue::Password(value)) if value.expose_plaintext() == "a"
+            ));
+        }
     }
 }
 

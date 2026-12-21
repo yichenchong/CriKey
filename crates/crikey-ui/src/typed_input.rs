@@ -93,6 +93,8 @@ pub(crate) struct TypedEditor {
     values: ArgumentValues,
     composing: bool,
     errors: Vec<FieldError>,
+    fields: Vec<(egui::Id, egui::Rect)>,
+    input_focus: Option<Option<egui::Id>>,
 }
 
 /// egui indexes characters; the schema and retained-value budget bound UTF-8 bytes.
@@ -160,6 +162,10 @@ impl egui::TextBuffer for BoundedTextBuffer<'_> {
 }
 
 impl TypedEditor {
+    pub(crate) fn capture_input_focus(&mut self, context: &egui::Context) {
+        self.input_focus = Some(context.memory(|memory| memory.focused()));
+    }
+
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
@@ -184,6 +190,10 @@ impl TypedEditor {
             self.clear();
             return None;
         };
+        let input_focus = self
+            .input_focus
+            .take()
+            .unwrap_or_else(|| ui.memory(|memory| memory.focused()));
         let fresh = self
             .revision
             .as_ref()
@@ -199,35 +209,98 @@ impl TypedEditor {
                     .insert(id.clone(), StructuredValue::NonSecret(value.clone()));
             }
         }
-        if admit_input {
-            ui.input(|state| {
-                for event in &state.events {
-                    match event {
-                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
-                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
-                            self.composing = false
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
         let ime_batch = ui.input(|state| {
             state
                 .events
                 .iter()
                 .any(|event| matches!(event, egui::Event::Ime(_)))
         });
+        // Resolve the commit boundary before any widget drains the batch. In
+        // particular, a private password must not absorb text after Enter.
+        let mut enter_submit = false;
+        if admit_input {
+            let mut focused_field = if fresh {
+                (!input.schema.fields.is_empty()).then_some(0)
+            } else {
+                self.fields.iter().position(|(id, _)| Some(*id) == input_focus)
+            };
+            let mut popup_owned = ui.memory(|memory| memory.any_popup_open());
+            ui.input_mut(|state| {
+                state.events.retain(|event| {
+                    if enter_submit {
+                        // This tail belongs to the retired input turn, never to
+                        // the outgoing value or a replacement editor.
+                        return false;
+                    }
+                    match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } if !popup_owned => {
+                            focused_field = self.fields.iter().position(|(_, rect)| rect.contains(*pos));
+                            popup_owned = focused_field.is_some_and(|index| {
+                                matches!(input.schema.fields[index].kind, FieldKind::Dropdown { .. })
+                            });
+                        }
+                        egui::Event::Key {
+                            key: egui::Key::Tab,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !popup_owned && !input.schema.fields.is_empty() => {
+                            let count = input.schema.fields.len();
+                            focused_field = Some(match focused_field {
+                                Some(index) if modifiers.shift => (index + count - 1) % count,
+                                Some(index) => (index + 1) % count,
+                                None if modifiers.shift => count - 1,
+                                None => 0,
+                            });
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                            self.composing = !text.is_empty();
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                            self.composing = false;
+                        }
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => {
+                            if self.composing {
+                                // The IME owns this key, not the submit action.
+                                return false;
+                            }
+                            let singleline_focus = focused_field.is_some_and(|index| {
+                                matches!(
+                                    input.schema.fields[index].kind,
+                                    FieldKind::Password { .. } | FieldKind::Text { multiline: false, .. }
+                                )
+                            });
+                            if !popup_owned
+                                && (modifiers.matches_logically(egui::Modifiers::COMMAND)
+                                    || singleline_focus && modifiers.is_none())
+                            {
+                                enter_submit = true;
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+            });
+        }
         let cancel = admit_input
             && !self.composing
             && !ime_batch
             && ui.input_mut(|state| state.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         ui.separator();
         let mut changed = false;
-        let mut enter_submit = admit_input
-            && !self.composing
-            && !ime_batch
-            && ui.input_mut(|state| state.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        self.fields.clear();
         for (index, field) in input.schema.fields.iter().enumerate() {
             ui.label(if field.required {
                 format!("{} *", field.label)
@@ -253,11 +326,10 @@ impl TypedEditor {
                         if fresh && index == 0 {
                             ui.memory_mut(|memory| memory.request_focus(id));
                         }
-                        let enter = ui.input(|state| state.key_pressed(egui::Key::Enter));
                         let response =
                             ui.add(edit.id(id).hint_text(field.placeholder.as_deref().unwrap_or("")));
+                        self.fields.push((id, response.rect));
                         changed |= response.changed();
-                        enter_submit |= !*multiline && response.lost_focus() && enter;
                     }
                 }
                 FieldKind::Password { max_bytes, .. } => {
@@ -267,7 +339,6 @@ impl TypedEditor {
                     if let StructuredValue::Password(password) = entry {
                         // A fixed mask is the only password text ever painted. Editing is
                         // append/backspace native text input, not a cloneable egui buffer.
-                        let enter = ui.input(|state| state.key_pressed(egui::Key::Enter));
                         let label = if password.is_empty() {
                             "Enter password"
                         } else {
@@ -281,10 +352,10 @@ impl TypedEditor {
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
                         });
+                        self.fields.push((id, response.rect));
                         if response.clicked() || fresh && index == 0 {
                             response.request_focus();
                         }
-                        enter_submit |= enter && response.has_focus();
                         if response.has_focus() {
                             ui.painter().rect_stroke(
                                 response.rect,
@@ -331,7 +402,7 @@ impl TypedEditor {
                         Some(StructuredValue::NonSecret(NonSecretValue::Dropdown(id))) => Some(id.clone()),
                         _ => None,
                     };
-                    egui::ComboBox::from_id_salt((&field.id.0, input.revision))
+                    let response = egui::ComboBox::from_id_salt((&field.id.0, input.revision))
                         .selected_text(
                             options
                                 .iter()
@@ -354,6 +425,7 @@ impl TypedEditor {
                                 }
                             }
                         });
+                    self.fields.push((response.response.id, response.response.rect));
                 }
             }
             let invalid = self
@@ -393,7 +465,7 @@ impl TypedEditor {
         if (ui.button("Run command").clicked() || enter_submit)
             && admit_input
             && !self.composing
-            && !ime_batch
+            && (enter_submit || !ime_batch)
         {
             match input.schema.validate_values(&self.values) {
                 Ok(()) => {

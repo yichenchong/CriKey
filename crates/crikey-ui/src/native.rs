@@ -541,6 +541,7 @@ fn build_launcher_frame_with_transparency(
     let mut commands = Vec::new();
     let mut pass_commands = Vec::new();
     let mut first_pass = true;
+    editor.capture_input_focus(context);
     let output = context.run(input, |context| {
         pass_commands.clear();
         draw_launcher(

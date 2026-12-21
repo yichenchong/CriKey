@@ -144,6 +144,7 @@ pub(super) fn draw(
                             for (offset, row) in chunk.iter().enumerate() {
                                 let index = start + offset;
                                 let presentation = presentations.next();
+                                let background = ui.painter().add(egui::Shape::Noop);
                                 let tile = ui.allocate_ui_with_layout(
                                     egui::vec2(width, 140.0),
                                     egui::Layout::top_down(egui::Align::Center),
@@ -161,13 +162,26 @@ pub(super) fn draw(
                                                 );
                                             }
                                         }
-                                        let response =
-                                            ui.selectable_label(index == model.selected, &row.label);
+                                        ui.add(egui::Label::new(&row.label).selectable(false));
                                         ui.small(&row.description);
-                                        response
                                     },
                                 );
-                                let response = tile.inner;
+                                // One stable owner covers image, label and tile whitespace.
+                                let response = ui.interact(
+                                    tile.response.rect,
+                                    ui.id().with(("standard-grid-tile", index)),
+                                    egui::Sense::click(),
+                                );
+                                if index == model.selected {
+                                    ui.painter().set(
+                                        background,
+                                        egui::Shape::rect_filled(
+                                            response.rect,
+                                            ui.visuals().widgets.inactive.rounding,
+                                            colors.accent_soft,
+                                        ),
+                                    );
+                                }
                                 let visible_rect = tile.response.rect.intersect(scroll_viewport);
                                 if first_visible.is_none()
                                     && visible_rect.width() > 0.0
