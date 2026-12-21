@@ -5058,7 +5058,7 @@ mod tests {
         let mut search = page_service(&runtime);
         let mut model = LauncherViewModel::new();
         let mut web = web_page_runtime();
-        model.set_settings(settings::rows(None));
+        model.set_settings(crikey_app::launcher_settings::rows(None));
         model.activate();
         let (entered, entries) = mpsc::channel();
         let (release, released) = mpsc::channel();

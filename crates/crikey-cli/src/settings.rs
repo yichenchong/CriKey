@@ -1720,6 +1720,185 @@ mod tests {
         )
     }
 
+    /// Establish and paint a valid source-owned editor before Settings covers
+    /// its logical navigation entry. Pushing Settings retires the live editor;
+    /// only its bounded nonsecret restoration state belongs to navigation.
+    fn covered_typed_surface_context(model: &mut LauncherViewModel, form: bool) -> egui::Context {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, OwnedItem,
+        };
+        use crikey_core::structured_view::{
+            ActionMenuEntry, ActionSection, ExecutablePresentation, FormView, RouteId, RouteItemDefinition,
+            StandardView, StructuredRouteOutcome, ViewDescriptor, ViewExecutionContext, ViewReply,
+        };
+        use crikey_core::{
+            ArgumentPolicy, Category, ExecutionPolicy, Generation, HitPolicy, Item, ItemId, PluginId,
+        };
+        use std::num::NonZeroU64;
+
+        let owner = PluginId("native.covered-settings".into());
+        let target = OwnedItem {
+            owner: owner.clone(),
+            item: ItemId("covered-command".into()),
+        };
+        let executable = ExecutableKey {
+            target: target.clone(),
+            action: None,
+        };
+        let schema = Arc::new(ArgumentSchema {
+            fields: vec![
+                ArgumentField {
+                    id: FieldId("covered-text".into()),
+                    label: "Covered text".into(),
+                    required: false,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Text {
+                        min_bytes: 0,
+                        max_bytes: 128,
+                        multiline: false,
+                        default: Some("covered-root-value".into()),
+                    },
+                },
+                ArgumentField {
+                    id: FieldId("covered-password".into()),
+                    label: "Covered password".into(),
+                    required: false,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Password {
+                        min_bytes: 0,
+                        max_bytes: 128,
+                    },
+                },
+            ],
+        });
+        if form {
+            let descriptor = Arc::new(ViewDescriptor {
+                title: "Covered typed form".into(),
+                definitions: vec![RouteItemDefinition {
+                    item: Item {
+                        stable_id: target.item.clone(),
+                        plugin_id: owner.clone(),
+                        category: Category::Application,
+                        label: "Covered form submit".into(),
+                        description: String::new(),
+                        target: "route-local".into(),
+                        search_terms: vec![],
+                        icon_reference: None,
+                        argument_policy: ArgumentPolicy::Forbidden,
+                        hit_policy: HitPolicy::Ignored,
+                        score_hint: 0,
+                        metadata: Default::default(),
+                        actions: vec![],
+                    },
+                    actionless_policy: Some(ExecutionPolicy::Plugin),
+                    primary_action: None,
+                    action_sections: vec![ActionSection {
+                        id: "main".into(),
+                        label: "Actions".into(),
+                        entries: vec![ActionMenuEntry::Action(ExecutablePresentation {
+                            action: None,
+                            shortcut: None,
+                            destructive: false,
+                            schema: Some(schema),
+                        })],
+                    }],
+                }]
+                .into(),
+                view: StandardView::Form(FormView { submit: executable }),
+            });
+            let request = model
+                .open_standard_route(
+                    owner.clone(),
+                    7,
+                    StructuredRouteOutcome::Push(RouteId("covered-form".into())),
+                )
+                .expect("admitted form route");
+            assert!(model.publish_standard_view(
+                owner,
+                7,
+                ViewReply {
+                    context: ViewExecutionContext {
+                        route: request.route,
+                        session: request.session,
+                        revision: NonZeroU64::new(11).unwrap(),
+                    },
+                    descriptor,
+                }
+            ));
+        } else {
+            let generation = Generation::from_raw(17);
+            model.apply(UiCommand::SetQuery("covered typed command".into()));
+            model.begin_generation(generation);
+            model.set_root_presentation(generation, Vec::new(), Vec::new(), vec![target.clone()]);
+            model.publish(
+                generation,
+                vec![crikey_ui::ResultRow {
+                    target: crikey_ui::ActionTarget::Result {
+                        owner: owner.clone(),
+                        item: target.item.clone(),
+                    },
+                    source: Some(crikey_ui::ResultSource {
+                        owner,
+                        item: target.item.clone(),
+                        kind: crikey_ui::ResultSourceKind::Ordinary,
+                    }),
+                    command_state: None,
+                    label: "Covered typed command".into(),
+                    description: String::new(),
+                    deferred_preview: None,
+                    icon_reference: None,
+                    icon: None,
+                    category: "command".into(),
+                    plugin_name: "Covered typed fixture".into(),
+                    highlights: Vec::new(),
+                    argument_hint: None,
+                    status: None,
+                    default_action: None,
+                    alternate_actions: Vec::new(),
+                }],
+                false,
+            );
+            assert!(model.open_inline_arguments(
+                71,
+                executable,
+                schema,
+                crikey_ui::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 7
+                },
+                None,
+            ));
+        }
+        let input = model
+            .inline_arguments()
+            .expect("real model installed the typed editor");
+        assert_eq!(input.view_context.is_some(), form);
+        assert!(model.accepts_typed_input(input.revision, input.view, input.generation));
+        let context = create_launcher_context();
+        let visible = model.frame().expect("source-owned typed surface publication");
+        let painted = build_launcher_frame(
+            &context,
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            &visible,
+        );
+        assert!(
+            painted.output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == "covered-root-value"
+            )),
+            "the covered editor must really have rendered before opening Settings"
+        );
+        context
+    }
+
     #[test]
     fn unavailable_schema_retires_private_input_through_the_real_worker_and_renderer() {
         use crate::command_preferences::SettingsOperation;
@@ -1956,11 +2135,12 @@ mod tests {
             command: true,
             ..Default::default()
         };
-        for search_destination in [true, false] {
-            let directory = ConfigDir::new(if search_destination {
-                "private-to-search"
-            } else {
-                "private-to-public"
+        for (form, search_destination) in [(false, true), (false, false), (true, true), (true, false)] {
+            let directory = ConfigDir::new(match (form, search_destination) {
+                (false, true) => "private-inline-to-search",
+                (false, false) => "private-inline-to-public",
+                (true, true) => "private-form-to-search",
+                (true, false) => "private-form-to-public",
             });
             let environment = [
                 "HOME",
@@ -2017,8 +2197,15 @@ mod tests {
             .unwrap();
             let mut model = LauncherViewModel::new();
             model.activate();
+            let context = covered_typed_surface_context(&mut model, form);
+            let covered_view = model.inline_arguments().unwrap().view;
             model.open_settings(None);
             let view = model.view().unwrap().0;
+            assert_ne!(view, covered_view);
+            assert!(
+                model.inline_arguments().is_none(),
+                "Settings retires the live covered editor"
+            );
             let mut management = Management::new();
             management.search(
                 view,
@@ -2058,8 +2245,8 @@ mod tests {
                         .position(|field| field.key == secret_key)
                         .unwrap()
             );
-            let context = create_launcher_context();
             let mut frame = model.frame().unwrap();
+            assert!(frame.settings_open && frame.navigation.inline_arguments.is_none());
             paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
             let initial = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
             let mask = center(&initial, "Enter secret");
@@ -2298,199 +2485,218 @@ mod tests {
                 .expect("actual editor submission must reach its host save consumer")
         }
 
-        let directory = ConfigDir::new("tab-and-private-receipts");
-        let environment = [
-            "HOME",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "CRIKEY_CONFIG_DIR",
-            "CRIKEY_DATA_DIR",
-            "CRIKEY_CACHE_DIR",
-            "CRIKEY_STATE_DIR",
-        ]
-        .into_iter()
-        .fold(DirectoryEnvironment::new(), |environment, variable| {
-            environment.set(variable, directory.root.as_os_str())
-        });
-        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
-        let root = directory.root.join("packages");
-        let package = root.join("fixture");
-        std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(
-            package.join("crikey.toml"),
-            concat!(
-                include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
-                "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
-                "\n[[configuration.field]]\nname = \"endpoint\"\ntype = \"string\"\n",
-            ),
-        )
-        .unwrap();
-        let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
-        let secret_key = format!("plugins.{}.settings.token", plugin.0);
-        let public_key = format!("plugins.{}.settings.endpoint", plugin.0);
-        let (wake, wakes) = mpsc::channel();
-        let mut worker = PreferenceWorker::spawn(
-            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
-            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
-            directories.clone(),
-            Vec::new(),
-            None,
-            vec![root],
-            move || {
-                let _ = wake.send(());
-            },
-        )
-        .unwrap();
-        let mut jobs = crikey_app::package_jobs::PackageJobs::new(
-            directories,
-            Vec::new(),
-            None,
-            worker.package_configuration(),
-            Arc::new(|| {}),
-        )
-        .unwrap();
-        let mut model = LauncherViewModel::new();
-        model.activate();
-        model.open_settings(None);
-        let view = model.view().unwrap().0;
-        let mut management = Management::new();
-        management.search(view, SettingsOperation::BrowsePlugin { plugin }, &worker, None);
-        receive(&mut management, &worker, view, &wakes);
-        let context = create_launcher_context();
-        let mut frame = model.frame().unwrap();
-        let initial = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
-        let mask = center(&initial, "Enter secret");
-        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
-        let private = egui::Id::new(("managed-setting", Some(view.get()), secret_key.as_str(), true))
-            .with("private-input");
-        let public =
-            egui::Id::new(("managed-setting", Some(view.get()), public_key.as_str(), false)).with("text");
-        assert_eq!(context.memory(|memory| memory.focused()), Some(private));
+        for form in [false, true] {
+            let directory = ConfigDir::new(if form {
+                "form-tab-and-private-receipts"
+            } else {
+                "inline-tab-and-private-receipts"
+            });
+            let environment = [
+                "HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "CRIKEY_CONFIG_DIR",
+                "CRIKEY_DATA_DIR",
+                "CRIKEY_CACHE_DIR",
+                "CRIKEY_STATE_DIR",
+            ]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |environment, variable| {
+                environment.set(variable, directory.root.as_os_str())
+            });
+            let directories =
+                StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+            let root = directory.root.join("packages");
+            let package = root.join("fixture");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("crikey.toml"),
+                concat!(
+                    include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+                    "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
+                    "\n[[configuration.field]]\nname = \"endpoint\"\ntype = \"string\"\n",
+                ),
+            )
+            .unwrap();
+            let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+            let secret_key = format!("plugins.{}.settings.token", plugin.0);
+            let public_key = format!("plugins.{}.settings.endpoint", plugin.0);
+            let (wake, wakes) = mpsc::channel();
+            let mut worker = PreferenceWorker::spawn(
+                Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+                Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+                directories.clone(),
+                Vec::new(),
+                None,
+                vec![root],
+                move || {
+                    let _ = wake.send(());
+                },
+            )
+            .unwrap();
+            let mut jobs = crikey_app::package_jobs::PackageJobs::new(
+                directories,
+                Vec::new(),
+                None,
+                worker.package_configuration(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut model = LauncherViewModel::new();
+            model.activate();
+            let context = covered_typed_surface_context(&mut model, form);
+            let covered_view = model.inline_arguments().unwrap().view;
+            model.open_settings(None);
+            let view = model.view().unwrap().0;
+            assert_ne!(view, covered_view);
+            assert!(
+                model.inline_arguments().is_none(),
+                "Settings retires the live covered editor"
+            );
+            let mut management = Management::new();
+            management.search(view, SettingsOperation::BrowsePlugin { plugin }, &worker, None);
+            receive(&mut management, &worker, view, &wakes);
+            let mut frame = model.frame().unwrap();
+            assert!(frame.settings_open && frame.navigation.inline_arguments.is_none());
+            let initial = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            let mask = center(&initial, "Enter secret");
+            deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+            let private = egui::Id::new(("managed-setting", Some(view.get()), secret_key.as_str(), true))
+                .with("private-input");
+            let public =
+                egui::Id::new(("managed-setting", Some(view.get()), public_key.as_str(), false)).with("text");
+            assert_eq!(context.memory(|memory| memory.focused()), Some(private));
 
-        let (forward, _) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![
-                key(egui::Key::Tab, false),
-                egui::Event::Text("public-after-tab".into()),
-            ],
-        );
-        assert_eq!(context.memory(|memory| memory.focused()), Some(public));
-        center(&forward, "public-after-tab");
-        let (_, effects) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![key(egui::Key::Enter, false)],
-        );
-        let request = edit(effects, &public_key, "public-after-tab");
-        assert_ne!(
-            context.memory(|memory| memory.focused()),
-            Some(public),
-            "submission retires editing focus"
-        );
-        management.request(request, view, &worker, &jobs);
-        receive(&mut management, &worker, view, &wakes);
-        let saved = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
-        assert_ne!(
-            context.memory(|memory| memory.focused()),
-            Some(public),
-            "matching receipt cannot restore focus"
-        );
-        assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
-        assert_eq!(directory.store().get(&secret_key), None);
+            let (forward, _) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![
+                    key(egui::Key::Tab, false),
+                    egui::Event::Text("public-after-tab".into()),
+                ],
+            );
+            assert_eq!(context.memory(|memory| memory.focused()), Some(public));
+            center(&forward, "public-after-tab");
+            let (_, effects) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![key(egui::Key::Enter, false)],
+            );
+            let request = edit(effects, &public_key, "public-after-tab");
+            assert_ne!(
+                context.memory(|memory| memory.focused()),
+                Some(public),
+                "submission retires editing focus"
+            );
+            management.request(request, view, &worker, &jobs);
+            receive(&mut management, &worker, view, &wakes);
+            let saved = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            assert_ne!(
+                context.memory(|memory| memory.focused()),
+                Some(public),
+                "matching receipt cannot restore focus"
+            );
+            assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
+            assert_eq!(directory.store().get(&secret_key), None);
 
-        let target = center(&saved, "public-after-tab");
-        deliver(&context, &mut model, &management.panel, &mut frame, click(target));
-        let (backward, _) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![
-                key(egui::Key::Tab, true),
-                egui::Event::Text("private-after-tab".into()),
-            ],
-        );
-        assert_eq!(context.memory(|memory| memory.focused()), Some(private));
-        center(&backward, "••••••••");
-        assert!(!format!("{:?}", backward.output.shapes).contains("private-after-tab"));
-        let (_, effects) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![key(egui::Key::Enter, false)],
-        );
-        let request = edit(effects, &secret_key, "private-after-tab");
-        assert_ne!(
-            context.memory(|memory| memory.focused()),
-            Some(private),
-            "private submission retires focus"
-        );
-        management.request(request, view, &worker, &jobs);
+            let target = center(&saved, "public-after-tab");
+            deliver(&context, &mut model, &management.panel, &mut frame, click(target));
+            let (backward, _) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![
+                    key(egui::Key::Tab, true),
+                    egui::Event::Text("private-after-tab".into()),
+                ],
+            );
+            assert_eq!(context.memory(|memory| memory.focused()), Some(private));
+            center(&backward, "••••••••");
+            assert!(!format!("{:?}", backward.output.shapes).contains("private-after-tab"));
+            let (_, effects) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![key(egui::Key::Enter, false)],
+            );
+            let request = edit(effects, &secret_key, "private-after-tab");
+            assert_ne!(
+                context.memory(|memory| memory.focused()),
+                Some(private),
+                "private submission retires focus"
+            );
+            management.request(request, view, &worker, &jobs);
 
-        // Hold the real receipt in the worker mailbox while the user
-        // deliberately refocuses and creates a newer private draft.
-        let (pending, _) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![egui::Event::Text("ignored-without-refocus".into())],
-        );
-        let mask = center(&pending, "••••••••");
-        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
-        deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![egui::Event::Text("-newer".into())],
-        );
-        receive(&mut management, &worker, view, &wakes);
-        let newer = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
-        assert_eq!(
-            context.memory(|memory| memory.focused()),
-            Some(private),
-            "an older receipt must not retire the explicitly refocused newer draft"
-        );
-        assert_eq!(directory.store().get(&secret_key), Some("private-after-tab"));
-        assert!(!format!("{:?}", newer.output.shapes).contains("private-after-tab"));
-        let rebase = center(&newer, "Rebase draft");
-        let (rebased, _) = deliver(&context, &mut model, &management.panel, &mut frame, click(rebase));
-        let mask = center(&rebased, "••••••••");
-        deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
-        let (_, effects) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![key(egui::Key::Enter, false)],
-        );
-        let request = edit(effects, &secret_key, "private-after-tab-newer");
-        assert_ne!(context.memory(|memory| memory.focused()), Some(private));
-        management.request(request, view, &worker, &jobs);
-        receive(&mut management, &worker, view, &wakes);
-        let (acknowledged, _) = deliver(
-            &context,
-            &mut model,
-            &management.panel,
-            &mut frame,
-            vec![egui::Event::Text("also-ignored-without-refocus".into())],
-        );
-        assert_ne!(context.memory(|memory| memory.focused()), Some(private));
-        center(&acknowledged, "Enter secret");
-        assert_eq!(
-            directory.store().get(&secret_key),
-            Some("private-after-tab-newer")
-        );
-        assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
-        jobs.shutdown().unwrap();
-        worker.take_shutdown().unwrap().join().unwrap();
+            // Hold the real receipt in the worker mailbox while the user
+            // deliberately refocuses and creates a newer private draft.
+            let (pending, _) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![egui::Event::Text("ignored-without-refocus".into())],
+            );
+            let mask = center(&pending, "••••••••");
+            deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+            deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![egui::Event::Text("-newer".into())],
+            );
+            receive(&mut management, &worker, view, &wakes);
+            let newer = paint(&context, &mut model, &management.panel, &mut frame, Vec::new());
+            assert_eq!(
+                context.memory(|memory| memory.focused()),
+                Some(private),
+                "an older receipt must not retire the explicitly refocused newer draft"
+            );
+            assert_eq!(directory.store().get(&secret_key), Some("private-after-tab"));
+            assert!(!format!("{:?}", newer.output.shapes).contains("private-after-tab"));
+            let rebase = center(&newer, "Rebase draft");
+            let (rebased, _) = deliver(&context, &mut model, &management.panel, &mut frame, click(rebase));
+            let mask = center(&rebased, "••••••••");
+            deliver(&context, &mut model, &management.panel, &mut frame, click(mask));
+            let (_, effects) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![key(egui::Key::Enter, false)],
+            );
+            let request = edit(effects, &secret_key, "private-after-tab-newer");
+            assert_ne!(context.memory(|memory| memory.focused()), Some(private));
+            management.request(request, view, &worker, &jobs);
+            receive(&mut management, &worker, view, &wakes);
+            let (acknowledged, _) = deliver(
+                &context,
+                &mut model,
+                &management.panel,
+                &mut frame,
+                vec![egui::Event::Text("also-ignored-without-refocus".into())],
+            );
+            assert_ne!(context.memory(|memory| memory.focused()), Some(private));
+            center(&acknowledged, "Enter secret");
+            assert_eq!(
+                directory.store().get(&secret_key),
+                Some("private-after-tab-newer")
+            );
+            assert_eq!(directory.store().get(&public_key), Some("public-after-tab"));
+            model.apply(UiCommand::Cancel);
+            assert!(
+                !model.is_settings_open(),
+                "Cancel closes Settings over the saved typed navigation entry"
+            );
+            jobs.shutdown().unwrap();
+            worker.take_shutdown().unwrap().join().unwrap();
+        }
     }
 
     #[test]
