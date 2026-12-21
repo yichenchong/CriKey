@@ -115,6 +115,7 @@ fn row(id: &str) -> ResultRow {
         status: None,
         default_action: Some(action("run")),
         alternate_actions: Vec::new(),
+        deferred_preview: None,
     }
 }
 
@@ -1209,6 +1210,7 @@ fn published_rows_reach_the_frame_with_every_display_field_intact() {
         status: Some("indexing".to_owned()),
         default_action: Some(action("launch")),
         alternate_actions: vec![action("open-private"), action("reveal")],
+        deferred_preview: None,
     };
 
     let mut view_model = LauncherViewModel::new();
@@ -2550,6 +2552,70 @@ fn preview_link_intent_cannot_follow_a_changed_selection() {
         }),
         None
     );
+}
+
+#[test]
+fn admitted_preview_declaration_retires_queued_links_before_service_synchronization() {
+    use crikey_ui::{prepare_preview, PreviewLinkTarget, PreviewSource, PreviewStatus};
+    for (before, after) in [
+        (PreviewSource::Catalog, None),
+        (PreviewSource::Suggestion, None),
+        (PreviewSource::Catalog, Some(PreviewSource::Suggestion)),
+        (PreviewSource::Suggestion, Some(PreviewSource::Catalog)),
+    ] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.apply(UiCommand::SetQuery("preview".into()));
+        let generation = Generation::from_raw(1);
+        model.begin_generation(generation);
+        let mut selected = row("A");
+        selected.deferred_preview = Some(before);
+        model.publish(generation, vec![selected.clone()], false);
+        let selection = model.preview_selection().unwrap();
+        let content = Arc::new(
+            prepare_preview(Arc::new(crikey_core::PreviewContent {
+                text: Some(crikey_core::PreviewText::Plain("Old selected detail".into())),
+                values: vec![crikey_core::PreviewValue {
+                    label: "Documentation".into(),
+                    value: "https://example.org/".into(),
+                    kind: crikey_core::PreviewValueKind::Link,
+                }],
+                ..Default::default()
+            }))
+            .unwrap(),
+        );
+        model.publish_preview(&selection, PreviewStatus::Content(Arc::clone(&content)));
+        let target = PreviewLinkTarget {
+            plugin: selection.plugin.clone(),
+            selection: selection.clone(),
+            incarnation: 3,
+            request: 5,
+        };
+        model.set_preview_link_target(target.clone());
+        selected.description = "Cosmetic publication".into();
+        model.publish(generation, vec![selected.clone()], false);
+        let cosmetic = expect_frame(&mut model);
+        assert_eq!(cosmetic.preview.link_target, Some(target.clone()));
+        let Some(PreviewStatus::Content(retained)) = cosmetic.preview.status else {
+            panic!("a cosmetic publication retired the preview");
+        };
+        assert!(Arc::ptr_eq(&retained, &content));
+
+        // This click was queued from the old frame. The real host reduces it
+        // after publishing provider rows and before synchronizing previews.
+        let queued_click = UiCommand::OpenPreviewLink {
+            target,
+            url: "https://example.org/".into(),
+        };
+        selected.deferred_preview = after;
+        model.publish(generation, vec![selected], false);
+        assert!(model.apply(queued_click).is_none());
+        assert_eq!(model.preview_selection(), Some(selection));
+        let retired = expect_frame(&mut model);
+        assert_eq!(selected_id(&retired), "A");
+        assert!(retired.preview.status.is_none());
+        assert!(retired.preview.link_target.is_none());
+    }
 }
 
 #[test]
