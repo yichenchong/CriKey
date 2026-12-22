@@ -96,6 +96,21 @@ class IdleExit(CatalogOnly):
         return super().build_catalog()
 
 
+class IdleExitSuggestions(IdleExit):
+    """Idle controlled death with executable rows for settlement tests."""
+
+    def suggest(self, query, context):
+        from crikey_sdk import Action
+
+        self._selected_details = {item.stable_id: "Selected " + item.stable_id for item in rows()}
+        for item in rows():
+            item.actions = [Action("primary", "Primary", execution_policy="plugin")]
+            context.emit(item)
+
+    def execute(self, item, action_id, argument):
+        raise RuntimeError("a retired supervisor must not execute this fixture action")
+
+
 class UnsupportedCatalog(Plugin):
     """Marked static catalog remains executable without preview negotiation."""
 
