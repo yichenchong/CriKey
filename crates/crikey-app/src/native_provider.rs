@@ -1893,13 +1893,15 @@ impl NativeProvider {
         if !ready.is_empty() {
             let CollectedSuggestions {
                 mut by_plugin,
-                dead_plugins,
+                terminal,
                 outstanding,
             } = self.collect_suggestions(query, generation, &ready);
             for plugin in ready {
                 self.pending.remove(&plugin);
-                if dead_plugins.contains(&plugin) {
+                if terminal.get(&plugin) == Some(&BatchState::Failed) {
                     let _ = pipeline.fail_request(&plugin, generation, now);
+                } else if terminal.get(&plugin) == Some(&BatchState::Cancelled) {
+                    let _ = pipeline.cancel_request(&plugin, generation, now);
                 } else if !outstanding.contains(&plugin) {
                     let _ = pipeline.deliver(
                         ResultBatch {
@@ -1980,7 +1982,7 @@ impl NativeProvider {
             .collect();
         let mut pending = 0usize;
 
-        let mut dead_plugins = BTreeSet::new();
+        let mut terminal = BTreeMap::new();
         // Only physically available plugins are admitted by `drive_current`.
         let mut dispatched = BTreeSet::new();
         for (plugin, key, soft_timeout) in targets {
@@ -1988,7 +1990,7 @@ impl NativeProvider {
             let supervisor = match self.pool.supervisors.get(&key) {
                 Some(supervisor) => Arc::clone(supervisor),
                 None => {
-                    dead_plugins.insert(plugin);
+                    terminal.insert(plugin, BatchState::Failed);
                     continue;
                 }
             };
@@ -2045,7 +2047,7 @@ impl NativeProvider {
                         plugin.clone(),
                         format!("native dispatch thread did not start: {error}"),
                     );
-                    dead_plugins.insert(plugin);
+                    terminal.insert(plugin, BatchState::Failed);
                     continue;
                 }
             };
@@ -2061,7 +2063,6 @@ impl NativeProvider {
         }
 
         let mut by_plugin = BTreeMap::new();
-        let mut answered = BTreeSet::new();
         let deadline = Instant::now() + self.collection_window;
         while pending != 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2085,23 +2086,19 @@ impl NativeProvider {
                 continue;
             }
             pending = pending.saturating_sub(1);
-            answered.insert(plugin.clone());
-            let failed =
+            let state =
                 self.apply_dispatch_result(completion.plugin, completion.result, Some(&mut by_plugin));
-            if failed {
-                dead_plugins.insert(plugin);
-            }
+            terminal.insert(plugin, state);
         }
 
-        // Dispatched, not answered by the time the window closed, and not
-        // already declared dead: those are the calls still genuinely running.
+        // Only calls without a terminal disposition remain genuinely running.
         let outstanding = dispatched
             .into_iter()
-            .filter(|plugin| !answered.contains(plugin) && !dead_plugins.contains(plugin))
+            .filter(|plugin| !terminal.contains_key(plugin))
             .collect();
         CollectedSuggestions {
             by_plugin,
-            dead_plugins,
+            terminal,
             outstanding,
         }
     }
@@ -2137,11 +2134,13 @@ impl NativeProvider {
             let generation = Generation::from_raw(completion.generation);
             let mut collected = BTreeMap::new();
             let output = (pipeline.visible_generation() == Some(generation)).then_some(&mut collected);
-            let dead = self.apply_dispatch_result(plugin.clone(), completion.result, output);
-            if dead {
-                // The call failed outright, so the request is abandoned rather
-                // than answered: what a dead plugin gets inside the window too.
+            let state = self.apply_dispatch_result(plugin.clone(), completion.result, output);
+            if state == BatchState::Failed {
                 let _ = pipeline.fail_request(&plugin, generation, now);
+                continue;
+            }
+            if state == BatchState::Cancelled {
+                let _ = pipeline.cancel_request(&plugin, generation, now);
                 continue;
             }
             let items = collected.remove(&plugin).unwrap_or_default();
@@ -2173,7 +2172,7 @@ impl NativeProvider {
         plugin: PluginId,
         result: Result<ProducedSuggestions, HostError>,
         output: Option<&mut BTreeMap<PluginId, Vec<Item>>>,
-    ) -> bool {
+    ) -> BatchState {
         match result {
             Ok(ProducedSuggestions { suggestions, .. })
                 if matches!(suggestions.state, crikey_native_host::BatchState::Failed) =>
@@ -2184,16 +2183,14 @@ impl NativeProvider {
                     .filter(|message| !message.is_empty())
                     .unwrap_or_else(|| "the native plugin reported a failure".to_owned());
                 self.pool.record_dispatch_failure(plugin.clone(), reason);
-                // A failure is an answer: the call is over and the plugin will
-                // send nothing more for this generation. Recorded as a reply
-                // carrying no rows so the caller retires the request. Left out,
-                // the request stays outstanding for a call that has already
-                // finished, nothing can ever retire it, and the launcher says
-                // "Providers are still responding" until the next keystroke.
-                if let Some(output) = output {
-                    output.insert(plugin, Vec::new());
-                }
-                false
+                // The callback finished unsuccessfully, but the worker remains
+                // usable. Retire this request as failed, never successful Empty.
+                BatchState::Failed
+            }
+            Ok(ProducedSuggestions { suggestions, .. })
+                if matches!(suggestions.state, crikey_native_host::BatchState::Cancelled) =>
+            {
+                BatchState::Cancelled
             }
             Ok(ProducedSuggestions {
                 suggestions,
@@ -2215,7 +2212,7 @@ impl NativeProvider {
                     }
                     output.insert(plugin, items);
                 }
-                false
+                BatchState::Final
             }
             Err(error) => {
                 self.pool
@@ -2224,7 +2221,7 @@ impl NativeProvider {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .retain(|(owner, _), _| owner != &plugin);
-                true
+                BatchState::Failed
             }
         }
     }
@@ -2240,8 +2237,8 @@ impl Drop for NativeProvider {
 struct CollectedSuggestions {
     /// Rows per plugin that answered in time.
     by_plugin: BTreeMap<PluginId, Vec<Item>>,
-    /// Plugins whose call could not be made or failed outright.
-    dead_plugins: BTreeSet<PluginId>,
+    /// Per-request outcome, independent of the worker's continued usability.
+    terminal: BTreeMap<PluginId, BatchState>,
     /// Plugins with a call for this generation still running when the window
     /// closed. Only these may keep a pipeline request open: every other
     /// request is retired now, because nothing is coming for it.
@@ -4023,6 +4020,13 @@ mod command_preview_handoff_tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/support/native_command_fixture.rs"
     ));
+    mod catalog_assertions {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/native_catalog_assertion.rs"
+        ));
+    }
+    use catalog_assertions::assert_catalog;
     #[test]
     fn real_deferred_preview_yields_to_one_frozen_canonical_intent() {
         use crikey_app::{NativeDriver, PreviewIdentity, PreviewRequest, PreviewState};

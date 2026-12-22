@@ -70,7 +70,7 @@ use crikey_ui::{ResultRow, ViewModel};
 use crate::plugin_preview::{
     PreviewDispatcher, PreviewIdentity, PreviewPublish, PreviewRequest, PreviewState, PreviewUpdate,
 };
-use crate::preview_action_budget::{ForegroundActionAdmission, PreviewActionGate};
+use crate::preview_action_budget::{ForegroundActionAdmission, PreviewActionGate, PreviewBudgetGuard};
 use crate::{
     plugin_icons::PluginIconResolver, ActionRequestId, BatchState, CatalogBuildResult, CatalogDispatchError,
     DisabledPlugins, ObsoleteCatalogBuild, PluginActionCompletion, QueryPipeline, ResultBatch,
@@ -168,6 +168,7 @@ impl ModernPreviewEndpoint {
     /// Runs only on the supervisor. Publish retirement before dropping a worker,
     /// whose bounded pipe cleanup must never delay the UI's invalidation wake.
     fn refresh_liveness(&self, provider: &mut ModernProvider) {
+        self.settle_retiring(provider);
         for state in provider.pool.workers.values_mut() {
             if let WorkerLifecycle::Live(worker) = state {
                 worker.poll_alive();
@@ -197,13 +198,19 @@ impl ModernPreviewEndpoint {
         }
     }
 
-    fn complete(&self, job: ModernPreviewJob, state: PreviewState) {
-        let identity = job.request.identity;
+    fn forget_pending(&self, identity: &PreviewIdentity) {
         self.pending
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|(candidate, _)| candidate != &identity);
-        let state = if job.cancelled.load(Ordering::Acquire) {
+            .retain(|(candidate, _)| candidate != identity);
+    }
+
+    fn complete(&self, job: ModernPreviewJob, state: PreviewState) {
+        let identity = job.request.identity;
+        self.forget_pending(&identity);
+        // Transport failure is already classified. A liveness-triggered cancel
+        // after that classification cannot replace its exact diagnostic.
+        let state = if job.cancelled.load(Ordering::Acquire) && !matches!(&state, PreviewState::Error(_)) {
             PreviewState::Cancelled
         } else {
             state
@@ -211,10 +218,57 @@ impl ModernPreviewEndpoint {
         (job.publish)(PreviewUpdate { identity, state });
     }
 
+    fn settle_retiring(&self, provider: &mut ModernProvider) {
+        let mut settled = Vec::new();
+        let mut failed = Vec::new();
+        for (key, slot) in &mut provider.pool.workers {
+            let WorkerLifecycle::Retiring(retiring) = slot else {
+                continue;
+            };
+            if retiring.settlement_error.is_some() {
+                continue;
+            }
+            match retiring.worker.poll_preview_settled() {
+                Ok(true) => settled.push(key.clone()),
+                Ok(false) => {}
+                Err(error) => {
+                    let reason = format!("preview producer settlement failed: {error}");
+                    retiring.settlement_error = Some(reason.clone());
+                    failed.push((retiring.job.request.identity.plugin.clone(), reason));
+                }
+            }
+        }
+        for (owner, reason) in failed {
+            provider.pool.record_dispatch_failure(owner, reason);
+        }
+        for key in settled {
+            let Some(WorkerLifecycle::Retiring(retiring)) = provider.pool.workers.remove(&key) else {
+                unreachable!("only settled retiring slots are removed");
+            };
+            let RetiringPreview {
+                worker,
+                guard,
+                job,
+                state,
+                ..
+            } = *retiring;
+            let reason = match &state {
+                PreviewState::Error(reason) => reason.clone(),
+                _ => "preview producer retired".into(),
+            };
+            drop(worker);
+            drop(guard);
+            provider.pool.fail(&key, reason);
+            self.complete(job, state);
+        }
+    }
+
     /// Runs on the existing query supervisor, using the exact child instance
     /// which emitted the selected suggestion. Never starts a preview process.
     fn execute(&self, provider: &mut ModernProvider, job: ModernPreviewJob) {
         let identity = &job.request.identity;
+        let mut preview_guard = None;
+        let mut worker_key = None;
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<PreviewState, String> {
             if job.cancelled.load(Ordering::Acquire) || self.action_in_flight.load(Ordering::Acquire) != 0 {
                 job.cancelled.store(true, Ordering::Release);
@@ -231,13 +285,15 @@ impl ModernPreviewEndpoint {
                 .ok_or("modern preview owner budget unavailable")?;
             let cancellation: Arc<dyn crate::preview_action_budget::PreviewCancellation> =
                 job.cancelled.clone();
-            let Some(_guard) = gate.try_preview(cancellation) else {
+            let Some(guard) = gate.try_preview(cancellation) else {
                 return Ok(PreviewState::Cancelled);
             };
+            preview_guard = Some(guard);
             if self.action_in_flight.load(Ordering::Acquire) != 0 {
                 job.cancelled.store(true, Ordering::Release);
                 return Ok(PreviewState::Cancelled);
             }
+            worker_key = Some(loaded.key.clone());
             let worker = provider
                 .pool
                 .live_mut(&loaded.key)
@@ -260,45 +316,60 @@ impl ModernPreviewEndpoint {
                     "selected item belongs to a retired worker".into(),
                 ));
             }
-            worker.cancel_handle().reset();
-            let control = Arc::new(ModernCallControl::new());
-            control.install(worker.cancel_handle());
-            let watcher_control = Arc::clone(&control);
-            let token = Arc::clone(&job.cancelled);
-            let watcher = thread::Builder::new()
-                .name("crikey-preview-cancel".into())
-                .spawn(move || {
-                    while !watcher_control.finished.load(Ordering::Acquire) {
-                        if token.load(Ordering::Acquire) {
-                            watcher_control.cancel();
-                            Arc::clone(&watcher_control).watch_cancel();
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                })
-                .map_err(|error| error.to_string())?;
             let wire_identity = serde_json::json!({
                 "view":identity.view, "query":identity.query.get(),
                 "plugin":identity.plugin.0, "incarnation":identity.incarnation,
                 "item":identity.item.0, "selection":identity.selection, "request":identity.request,
             });
-            if job.cancelled.load(Ordering::Acquire) {
-                control.cancel();
-            }
-            let reply = worker.preview(&current, &wire_identity);
-            control.finish();
-            let _ = watcher.join();
+            let reply = worker.preview_with_cancel(&current, &wire_identity, &job.cancelled);
+            let reply = reply.map_err(|error| error.to_string())?;
             if job.cancelled.load(Ordering::Acquire) {
                 return Ok(PreviewState::Cancelled);
             }
-            decode_modern_preview(reply.map_err(|error| error.to_string())?)
+            decode_modern_preview(reply)
         }));
         let state = match result {
             Ok(Ok(state)) => state,
             Ok(Err(reason)) => PreviewState::Error(reason),
             Err(_) => PreviewState::Error("modern preview supervisor panicked".into()),
         };
+        // Freeze classification/cancellation before any liveness publication can
+        // wake the host and cause a second lifecycle cancellation.
+        self.forget_pending(&job.request.identity);
+        if let Some(key) = worker_key {
+            if let Some(worker) = provider.pool.live_mut(&key) {
+                if !worker.is_alive() {
+                    let settlement = worker.poll_preview_settled();
+                    if !matches!(settlement, Ok(true)) {
+                        let Some(WorkerLifecycle::Live(worker)) = provider.pool.workers.remove(&key) else {
+                            unreachable!("preview retains the exact live slot until retirement");
+                        };
+                        let guard = preview_guard.take().expect("preview settlement owns admission");
+                        let settlement_error = settlement
+                            .err()
+                            .map(|error| format!("preview producer settlement failed: {error}"));
+                        if let Some(reason) = &settlement_error {
+                            provider
+                                .pool
+                                .record_dispatch_failure(job.request.identity.plugin.clone(), reason.clone());
+                        }
+                        provider.pool.workers.insert(
+                            key,
+                            WorkerLifecycle::Retiring(Box::new(RetiringPreview {
+                                worker,
+                                guard,
+                                job,
+                                state,
+                                settlement_error,
+                            })),
+                        );
+                        self.refresh_liveness(provider);
+                        return;
+                    }
+                }
+            }
+        }
+        drop(preview_guard);
         self.refresh_liveness(provider);
         self.complete(job, state);
     }
@@ -507,6 +578,11 @@ impl PreviewDispatcher for ModernPreviewEndpoint {
             return Err("selected modern item does not declare deferred preview".into());
         }
         let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+        // shutdown sets stopped before taking this same admission lock. A
+        // submitter that passed the earlier origin check cannot race the drain.
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("modern preview runtime stopped".into());
+        }
         if pending.len() >= 2 || pending.iter().any(|(candidate, _)| candidate == id) {
             return Err("modern preview mailbox is full".into());
         }
@@ -1257,9 +1333,20 @@ enum WorkerLifecycle {
     Live(ModernWorker),
     /// The same child is temporarily owned by an admitted catalog callback.
     CatalogBusy,
+    /// Failed preview still owns its exact child and shared action permit.
+    /// Refresh polls settlement; neither restart nor dispatch may borrow it.
+    Retiring(Box<RetiringPreview>),
     /// The child failed to start, crashed, or lost its transport. The plugin
     /// stays unavailable with this reason until a supervised restart.
     Failed { reason: String },
+}
+
+struct RetiringPreview {
+    worker: ModernWorker,
+    guard: PreviewBudgetGuard,
+    job: ModernPreviewJob,
+    state: PreviewState,
+    settlement_error: Option<String>,
 }
 
 impl WorkerLifecycle {
@@ -1270,6 +1357,10 @@ impl WorkerLifecycle {
             Self::NeverStarted => "never-started".to_owned(),
             Self::Live(_) => "live".to_owned(),
             Self::CatalogBusy => "catalog-busy".to_owned(),
+            Self::Retiring(retiring) => retiring
+                .settlement_error
+                .clone()
+                .unwrap_or_else(|| "preview-settlement-pending".into()),
             Self::Failed { reason } => format!("failed: {reason}"),
         }
     }
@@ -1326,7 +1417,10 @@ impl ModernWorkerPool {
         match self.workers.get_mut(key) {
             Some(WorkerLifecycle::Live(worker)) => Some(worker),
             Some(
-                WorkerLifecycle::NeverStarted | WorkerLifecycle::Failed { .. } | WorkerLifecycle::CatalogBusy,
+                WorkerLifecycle::NeverStarted
+                | WorkerLifecycle::Failed { .. }
+                | WorkerLifecycle::CatalogBusy
+                | WorkerLifecycle::Retiring(_),
             )
             | None => None,
         }
@@ -1774,6 +1868,9 @@ impl ModernProvider {
             Some(WorkerLifecycle::CatalogBusy) => {
                 return Err("modern worker is serving a catalog callback".into())
             }
+            Some(WorkerLifecycle::Retiring(_)) => {
+                return Err("modern preview producer settlement is pending".into())
+            }
             Some(WorkerLifecycle::Failed { reason }) => return Err(reason.clone()),
             Some(WorkerLifecycle::NeverStarted) | None => {}
         }
@@ -2003,7 +2100,11 @@ impl ModernProvider {
         let worker = match self.pool.workers.remove(&key) {
             Some(WorkerLifecycle::Live(worker)) => Some(worker),
             Some(WorkerLifecycle::NeverStarted) | None => None,
-            Some(state @ (WorkerLifecycle::CatalogBusy | WorkerLifecycle::Failed { .. })) => {
+            Some(
+                state @ (WorkerLifecycle::CatalogBusy
+                | WorkerLifecycle::Retiring(_)
+                | WorkerLifecycle::Failed { .. }),
+            ) => {
                 self.pool.workers.insert(key, state);
                 return Err(CatalogDispatchError::BudgetRefused {
                     plugin: plugin.clone(),
@@ -2480,13 +2581,26 @@ impl ModernProvider {
 
             let requested: BTreeSet<PluginId> =
                 requests.iter().map(|request| request.plugin.clone()).collect();
-            let (mut suggestions, newly_dead) = self.collect_suggestions(query, generation, &requested);
+            let CollectedSuggestions {
+                by_plugin: mut suggestions,
+                terminal,
+                dead_plugins: newly_dead,
+            } = self.collect_suggestions(query, generation, &requested);
             for request in requests {
-                if newly_dead.contains(&request.plugin) {
+                if terminal.get(&request.plugin) == Some(&BatchState::Cancelled) {
+                    let _ = pipeline.cancel_request(&request.plugin, request.generation, at);
+                    continue;
+                }
+                if newly_dead.contains(&request.plugin)
+                    || terminal.get(&request.plugin) == Some(&BatchState::Failed)
+                {
                     let _ = pipeline.fail_request(&request.plugin, request.generation, at);
                     continue;
                 }
-                let items = suggestions.remove(&request.plugin).unwrap_or_default();
+                let Some(items) = suggestions.remove(&request.plugin) else {
+                    let _ = pipeline.fail_request(&request.plugin, request.generation, at);
+                    continue;
+                };
                 let _ = pipeline.deliver(
                     ResultBatch {
                         generation: request.generation,
@@ -2531,12 +2645,18 @@ impl ModernProvider {
                 self.pool.record_dispatch_failure(plugin, reason);
             }
         }
-        for (_, state) in std::mem::take(&mut self.pool.workers) {
-            // Best effort: the child is reaped on drop even if orderly shutdown
-            // reports an error, so no worker is leaked. A slot that never
-            // started or already failed owns no child to tear down.
-            if let WorkerLifecycle::Live(worker) = state {
-                let _ = worker.shutdown();
+        for (key, state) in std::mem::take(&mut self.pool.workers) {
+            match state {
+                WorkerLifecycle::Live(worker) => {
+                    let _ = worker.shutdown();
+                }
+                // Failed preview responsibility cannot be dropped merely
+                // because admission closed. The driver retains this supervisor
+                // until physical settlement is observed.
+                state @ WorkerLifecycle::Retiring(_) => {
+                    self.pool.workers.insert(key, state);
+                }
+                _ => {}
             }
         }
     }
@@ -2556,7 +2676,7 @@ impl ModernProvider {
         query: &str,
         generation: Generation,
         requested: &BTreeSet<PluginId>,
-    ) -> (BTreeMap<PluginId, Vec<Item>>, BTreeSet<PluginId>) {
+    ) -> CollectedSuggestions {
         let request = SuggestRequest {
             generation: generation.get(),
             text: query.to_owned(),
@@ -2572,6 +2692,7 @@ impl ModernProvider {
             .collect();
 
         let mut by_plugin: BTreeMap<PluginId, Vec<Item>> = BTreeMap::new();
+        let mut terminal = BTreeMap::new();
         let mut dead_plugins = BTreeSet::new();
 
         for (plugin, key, soft_timeout) in targets {
@@ -2593,8 +2714,13 @@ impl ModernProvider {
                 self.pool.record_dispatch_failure(plugin, reason);
                 continue;
             }
-            if matches!(self.pool.workers.get(&key), Some(WorkerLifecycle::CatalogBusy)) {
-                by_plugin.insert(plugin, Vec::new());
+            if matches!(
+                self.pool.workers.get(&key),
+                Some(WorkerLifecycle::CatalogBusy | WorkerLifecycle::Retiring(_))
+            ) {
+                // This applicable callback was refused, not successfully empty.
+                // Keep worker liveness separate so a fresh query can recover.
+                terminal.insert(plugin, BatchState::Failed);
                 continue;
             }
             if self.pool.never_started(&key) {
@@ -2621,6 +2747,7 @@ impl ModernProvider {
                 .map(|worker| worker.is_alive())
                 .unwrap_or(false);
             if !alive {
+                dead_plugins.insert(plugin.clone());
                 let reason = "the modern worker is no longer alive".to_owned();
                 self.pool.fail(&key, reason.clone());
                 self.pool.record_dispatch_failure(plugin.clone(), reason);
@@ -2684,7 +2811,11 @@ impl ModernProvider {
                         .map(|error| error.message)
                         .filter(|message| !message.is_empty())
                         .unwrap_or_else(|| "the modern plugin reported a failure".to_owned());
+                    terminal.insert(plugin.clone(), BatchState::Failed);
                     self.pool.record_dispatch_failure(plugin, reason);
+                }
+                Ok(suggestions) if suggestions.state == WorkerBatchState::Cancelled => {
+                    terminal.insert(plugin, BatchState::Cancelled);
                 }
                 Ok(suggestions) => {
                     let mut items = suggestions.items;
@@ -2720,8 +2851,19 @@ impl ModernProvider {
             }
         }
 
-        (by_plugin, dead_plugins)
+        CollectedSuggestions {
+            by_plugin,
+            terminal,
+            dead_plugins,
+        }
     }
+}
+
+/// Terminal request outcomes do not imply that a usable worker must be retired.
+struct CollectedSuggestions {
+    by_plugin: BTreeMap<PluginId, Vec<Item>>,
+    terminal: BTreeMap<PluginId, BatchState>,
+    dead_plugins: BTreeSet<PluginId>,
 }
 
 /// One query handed to the modern supervisor thread, tagged with the search
@@ -2826,6 +2968,15 @@ impl ModernActionEndpoint {
         argument: Option<&str>,
         query_history_allowed: bool,
     ) -> crikey_core::Result<crate::plugin_action::PluginActionReceipt> {
+        // Fence every action/declared-command ingress against the final drain.
+        // Keep this lock through quota reservation and enqueue, not just one
+        // caller's validation, so no accepted work can outlive its consumer.
+        let mailbox_admission = self.mailbox.0.lock().unwrap_or_else(|error| error.into_inner());
+        if mailbox_admission.stop {
+            return Err(crikey_core::CoreError::Invalid(
+                "modern action runtime stopped".into(),
+            ));
+        }
         let reserved = self
             .in_flight
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -2907,6 +3058,7 @@ impl ModernActionEndpoint {
                 )),
             });
         }
+        drop(mailbox_admission);
         self.mailbox.1.notify_one();
         Ok(crate::plugin_action::PluginActionReceipt {
             request_id,
@@ -3173,6 +3325,9 @@ pub struct ModernDriver {
     current: Arc<AtomicU64>,
     cancellation: Arc<ModernCancellation>,
     has_plugins: bool,
+    // True only after the supervisor has closed admission and confirmed it
+    // retains an unresolved exact child, permit and terminal responsibility.
+    shutdown_disposition: Receiver<bool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -3241,6 +3396,7 @@ impl ModernDriver {
         let thread_outcome = Arc::clone(&outcome);
         let thread_search_summary = Arc::clone(&search_summary);
         let thread_current = Arc::clone(&current);
+        let (shutdown_sender, shutdown_disposition) = mpsc::sync_channel(1);
         let thread_completion_mailbox = Arc::clone(&completion_mailbox);
         let thread_action_wake = action_endpoint.action_wake.clone();
         let thread_preview_endpoint = Arc::clone(&preview_endpoint);
@@ -3284,8 +3440,32 @@ impl ModernDriver {
                                 if let Some(request) = deferred_preview.take() {
                                     thread_preview_endpoint.complete(request, PreviewState::Cancelled);
                                 }
+                                drop(action_receiver);
+                                drop(preview_receiver);
                                 drop(slot);
                                 provider.shutdown(last_now);
+                                let retiring = provider.pool.workers.values()
+                                    .any(|slot| matches!(slot, WorkerLifecycle::Retiring(_)));
+                                let _ = shutdown_sender.send(retiring);
+                                if retiring {
+                                    // Admission is closed. Drop may detach only
+                                    // after receiving the ownership handshake.
+                                    // No other owner remains on this thread.
+                                    while !provider.pool.workers.is_empty() {
+                                        thread_preview_endpoint.settle_retiring(&mut provider);
+                                        provider.pool.workers.retain(|_, slot| matches!(slot, WorkerLifecycle::Retiring(_)));
+                                        if provider.pool.workers.values().any(|slot| {
+                                            matches!(slot, WorkerLifecycle::Retiring(retiring) if retiring.settlement_error.is_none())
+                                        }) {
+                                            thread::sleep(Duration::from_millis(10));
+                                        } else if !provider.pool.workers.is_empty() {
+                                            // Reported wait errors are permanent
+                                            // quarantine, not permission to
+                                            // retry or release ownership.
+                                            thread::park();
+                                        }
+                                    }
+                                }
                                 return;
                             }
                             if let Ok(request) = action_receiver.try_recv() {
@@ -3480,6 +3660,7 @@ impl ModernDriver {
                 current,
                 cancellation,
                 has_plugins,
+                shutdown_disposition,
                 worker: Some(worker),
             },
             Err(_) => Self {
@@ -3496,6 +3677,7 @@ impl ModernDriver {
                 current,
                 cancellation,
                 has_plugins: false,
+                shutdown_disposition,
                 worker: None,
             },
         }
@@ -3715,8 +3897,8 @@ impl Drop for ModernDriver {
         // Cancel any callback before signalling shutdown, so a cooperative
         // child can return and let the supervisor join promptly.
         self.cancellation.cancel_all();
-        // Signal shutdown and join, so the supervisor thread and every child it
-        // owns are torn down with the launcher — no thread leak.
+        // Ordinary shutdown joins. Unresolved preview settlement may detach
+        // only after the supervisor explicitly confirms retained ownership.
         {
             let (lock, cvar) = &*self.mailbox;
             let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -3725,7 +3907,9 @@ impl Drop for ModernDriver {
             cvar.notify_one();
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if !matches!(self.shutdown_disposition.recv(), Ok(true)) {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -4162,6 +4346,181 @@ mod preview_origin_tests {
             } else {
                 assert!(!root.join("executions").exists());
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "Linux-only lifecycle regression uses pidfd syscalls and poll on owned descriptors to target only the exact child and observe death"
+    )]
+    fn retiring_preview_keeps_exact_child_permit_and_terminal_without_blocking_foreign_queries() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        for shutdown_while_unsettled in [false, true] {
+            let (fixture, mut provider, mut pipeline) = Fixture::load_owners("IdleExitSuggestions", true);
+            assert!(matches!(
+                Fixture::catalog(&mut provider),
+                CatalogBuildResult::Complete(_)
+            ));
+            provider.drive_query(&mut pipeline, "preview", 1).unwrap();
+            let owner = PluginId("modern.fixture".into());
+            let sibling = PluginId("modern.second".into());
+            let key = provider
+                .loaded
+                .iter()
+                .find(|loaded| loaded.plugin == owner)
+                .unwrap()
+                .key
+                .clone();
+            let budget = pipeline.plugin_budget(&owner).unwrap().clone();
+            let pid: libc::pid_t = provider.action_items.lock().unwrap()
+                [&(owner.clone(), ItemId("B".into()))]
+                .0
+                .metadata["fixture.pid"]
+                .parse()
+                .unwrap();
+            let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as libc::c_int };
+            assert!(raw >= 0);
+            let process = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+            let cleanup_process = Arc::clone(&process);
+            let (cleanup_done, cleanup_requested) = mpsc::channel();
+            let cleanup = thread::spawn(move || {
+                if cleanup_requested.recv_timeout(Duration::from_secs(3)).is_err() {
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            cleanup_process.as_raw_fd(),
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            0u32,
+                        );
+                    }
+                }
+            });
+            let (sender, _receiver) = mpsc::sync_channel(2);
+            let endpoint = ModernPreviewEndpoint::new(&provider, sender);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let guard = endpoint.gates[&owner].try_preview(cancelled.clone()).unwrap();
+            let Some(WorkerLifecycle::Live(mut worker)) = provider.pool.workers.remove(&key) else {
+                panic!("controlled origin must be live");
+            };
+            assert!(
+                !worker.poll_preview_settled().unwrap(),
+                "a live child is not reap proof"
+            );
+            let identity = PreviewIdentity {
+                view: 1,
+                query: Generation::from_raw(1),
+                plugin: owner.clone(),
+                incarnation: worker.incarnation(),
+                item: ItemId("B".into()),
+                selection: 1,
+                request: 1,
+            };
+            let (send, receive) = mpsc::channel();
+            // Seed only the incomplete-cleanup boundary. Thereafter use the
+            // real pool, owned gate and Child status, not a fake reaper. This
+            // avoids relying on nondeterministic OS uninterruptible sleep.
+            provider.pool.workers.insert(
+                key.clone(),
+                WorkerLifecycle::Retiring(Box::new(RetiringPreview {
+                    worker,
+                    guard,
+                    job: ModernPreviewJob {
+                        request: PreviewRequest {
+                            identity,
+                            source: crikey_ui::PreviewSource::Suggestion,
+                        },
+                        publish: Arc::new(move |update| {
+                            let _ = send.send(update);
+                        }),
+                        cancelled,
+                    },
+                    state: PreviewState::Error(crikey_python_host::HostError::Timeout.to_string()),
+                    settlement_error: None,
+                })),
+            );
+            endpoint.refresh_liveness(&mut provider);
+            assert_eq!(budget.in_flight(BudgetKind::Action), 1);
+            assert!(
+                receive.try_recv().is_err(),
+                "missing reap proof cannot publish terminal"
+            );
+            assert!(provider.restart_worker(&owner).is_err());
+            assert!(provider
+                .request_catalog_build(&owner, 1, Generation::ZERO)
+                .is_err());
+            let frame = provider.drive_query(&mut pipeline, "preview again", 2).unwrap();
+            assert!(
+                frame.rows.iter().any(|row| row.plugin == sibling),
+                "foreign query must progress"
+            );
+            assert!(!frame.rows.iter().any(|row| row.plugin == owner));
+            assert_eq!(budget.in_flight(BudgetKind::Action), 1);
+            assert!(receive.try_recv().is_err());
+
+            let terminal = if shutdown_while_unsettled {
+                let sibling_item = provider.action_items.lock().unwrap()
+                    [&(sibling.clone(), ItemId("B".into()))]
+                    .0
+                    .clone();
+                let sibling_budget = pipeline.plugin_budget(&sibling).unwrap().clone();
+                let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+                let retained_actions = driver.action_executor();
+                let action_count = Arc::clone(&driver.action_endpoint.in_flight);
+                let started = Instant::now();
+                drop(driver);
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "shutdown waited on unresolved child"
+                );
+                let mut descriptor = libc::pollfd {
+                    fd: process.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(
+                    unsafe { libc::poll(&mut descriptor, 1, 0) },
+                    0,
+                    "Drop must return while child is alive"
+                );
+                assert_eq!(budget.in_flight(BudgetKind::Action), 1);
+                assert!(receive.try_recv().is_err());
+                assert!(
+                    retained_actions
+                        .submit_plugin_action(&sibling, &sibling_item, &ActionId("primary".into()), None,)
+                        .is_err(),
+                    "retained foreign executor must reject after consumer shutdown"
+                );
+                assert_eq!(sibling_budget.in_flight(BudgetKind::Action), 0);
+                assert_eq!(action_count.load(Ordering::Acquire), 0);
+                fs::write(fixture.root.join("plugins/fixture/exit-now"), "").unwrap();
+                receive.recv_timeout(Duration::from_secs(5)).unwrap()
+            } else {
+                fs::write(fixture.root.join("plugins/fixture/exit-now"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    endpoint.refresh_liveness(&mut provider);
+                    if let Ok(terminal) = receive.try_recv() {
+                        break terminal;
+                    }
+                    assert!(Instant::now() < deadline, "controlled producer was not settled");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            assert_eq!(
+                terminal.state,
+                PreviewState::Error(crikey_python_host::HostError::Timeout.to_string())
+            );
+            assert_eq!(budget.in_flight(BudgetKind::Action), 0);
+            assert!(
+                receive.try_recv().is_err(),
+                "only one terminal may release the operation"
+            );
+            let _ = cleanup_done.send(());
+            cleanup.join().unwrap();
         }
     }
 

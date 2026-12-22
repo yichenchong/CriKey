@@ -81,6 +81,9 @@ pub struct QueryHistoryStore {
     entries: VecDeque<Entry>,
     mode: QueryHistoryMode,
     path: Option<PathBuf>,
+    // Only the first authoritative opt-in may import an existing snapshot.
+    // An explicit opt-out or Clear consumes that authority even if deletion fails.
+    saved_snapshot_pending: bool,
     clock: Arc<dyn QueryHistoryClock>,
     expiry: Duration,
 }
@@ -101,6 +104,7 @@ impl QueryHistoryStore {
             entries: VecDeque::new(),
             mode: QueryHistoryMode::Session,
             path: Some(path.into()),
+            saved_snapshot_pending: true,
             clock,
             expiry,
         }
@@ -111,6 +115,7 @@ impl QueryHistoryStore {
             entries: VecDeque::new(),
             mode: QueryHistoryMode::Session,
             path: None,
+            saved_snapshot_pending: false,
             clock: Arc::new(MonotonicQueryHistoryClock::default()),
             expiry,
         }
@@ -119,6 +124,7 @@ impl QueryHistoryStore {
         self.mode
     }
     /// No file is read until the caller supplies an explicit Persistent opt-in.
+    /// Opting in merges saved recall with newer session submissions within the bounds.
     /// Disabling persistence stops writes immediately; deletion failure is reported.
     pub fn set_mode(&mut self, mode: QueryHistoryMode) -> io::Result<()> {
         if mode == self.mode && mode != QueryHistoryMode::Session {
@@ -132,15 +138,21 @@ impl QueryHistoryStore {
                     "no private state directory is available for durable query history",
                 )
             })?;
-            if entries.is_empty() {
+            if self.saved_snapshot_pending {
                 if let Some(text) = read_bounded(path, MAX_FILE_BYTES) {
                     let queries = parse(&text)
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid query history"))?;
                     let now = self.clock.now();
-                    entries = queries
+                    // Session submissions are newer, but do not grant permission
+                    // to overwrite durable recall that has not yet been loaded.
+                    let mut saved: VecDeque<_> = queries
                         .into_iter()
+                        .filter(|text| !entries.iter().any(|entry| entry.text == *text))
                         .map(|text| Entry { text, submitted: now })
                         .collect();
+                    saved.append(&mut entries);
+                    entries = saved;
+                    Self::bound_entries(&mut entries);
                 } else if path.exists() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -153,6 +165,7 @@ impl QueryHistoryStore {
             // Off/session stops collection/persistence immediately, even if
             // deleting an old durable file fails and must be reported.
             self.mode = mode;
+            self.saved_snapshot_pending = false;
             self.entries = if mode == QueryHistoryMode::Off {
                 VecDeque::new()
             } else {
@@ -162,6 +175,7 @@ impl QueryHistoryStore {
         }
         self.entries = entries;
         self.mode = mode;
+        self.saved_snapshot_pending = false;
         Ok(())
     }
     /// Call only on deliberate nonsecret root submission, never on keystrokes,
@@ -182,12 +196,7 @@ impl QueryHistoryStore {
             text: query.into(),
             submitted: self.clock.now(),
         });
-        let mut bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
-        while entries.len() > MAX_ENTRIES || bytes > MAX_TOTAL_BYTES {
-            if let Some(entry) = entries.pop_front() {
-                bytes -= entry.text.len();
-            }
-        }
+        Self::bound_entries(&mut entries);
         if self.mode == QueryHistoryMode::Persistent {
             self.save_entries(&entries)?;
         }
@@ -203,6 +212,7 @@ impl QueryHistoryStore {
             .collect()
     }
     pub fn clear(&mut self) -> io::Result<()> {
+        self.saved_snapshot_pending = false;
         self.entries.clear();
         self.remove_saved()
     }
@@ -214,6 +224,14 @@ impl QueryHistoryStore {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
+        }
+    }
+    fn bound_entries(entries: &mut VecDeque<Entry>) {
+        let mut bytes: usize = entries.iter().map(|entry| entry.text.len()).sum();
+        while entries.len() > MAX_ENTRIES || bytes > MAX_TOTAL_BYTES {
+            if let Some(entry) = entries.pop_front() {
+                bytes -= entry.text.len();
+            }
         }
     }
     fn live_entries(&self) -> VecDeque<Entry> {
@@ -329,6 +347,146 @@ mod tests {
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Clock(AtomicU64);
+    impl QueryHistoryClock for Clock {
+        fn now(&self) -> Duration {
+            Duration::from_secs(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn failed_opt_out_or_clear_cannot_reimport_discarded_snapshot() {
+        for operation in ["session", "off", "clear"] {
+            let path = std::env::temp_dir().join(format!(
+                "crikey-query-history-discard-{}-{operation}",
+                std::process::id()
+            ));
+            let backup = path.with_extension("saved");
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&backup);
+            let clock = Arc::new(Clock(AtomicU64::new(0)));
+            let expiry = Duration::from_secs(60);
+            let mut history = QueryHistoryStore::with_clock(&path, expiry, clock.clone());
+            history.set_mode(QueryHistoryMode::Persistent).unwrap();
+            history.record_submitted("old").unwrap();
+            clock.0.store(60, Ordering::Relaxed);
+            assert!(history.snapshot().is_empty());
+            if operation == "clear" {
+                // Clear must also revoke an as-yet-unconsumed first-load snapshot.
+                history = QueryHistoryStore::with_clock(&path, expiry, clock.clone());
+            }
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+            let result = match operation {
+                "session" => history.set_mode(QueryHistoryMode::Session),
+                "off" => history.set_mode(QueryHistoryMode::Off),
+                _ => history.clear(),
+            };
+            assert!(result.is_err(), "directory at file path forces deletion refusal");
+            assert!(history.snapshot().is_empty());
+            fs::remove_dir(&path).unwrap();
+            fs::rename(&backup, &path).unwrap();
+            if operation == "off" {
+                assert!(!history.record_submitted("ignored").unwrap());
+                history.set_mode(QueryHistoryMode::Persistent).unwrap();
+                assert!(history.snapshot().is_empty(), "Off discarded the old snapshot");
+                history.record_submitted("new").unwrap();
+            } else {
+                history.record_submitted("new").unwrap();
+                history.set_mode(QueryHistoryMode::Persistent).unwrap();
+            }
+            assert_eq!(history.snapshot(), ["new"]);
+            drop(history);
+            let mut restarted = QueryHistoryStore::with_clock(&path, expiry, clock);
+            restarted.set_mode(QueryHistoryMode::Persistent).unwrap();
+            assert_eq!(restarted.snapshot(), ["new"]);
+            restarted.clear().unwrap();
+        }
+    }
+
+    #[test]
+    fn first_load_merge_preserves_provisional_monotonic_expiry() {
+        let path = std::env::temp_dir().join(format!(
+            "crikey-query-history-merge-expiry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let expiry = Duration::from_secs(60);
+        let clock = Arc::new(Clock(AtomicU64::new(0)));
+        {
+            let mut saved = QueryHistoryStore::with_clock(&path, expiry, clock.clone());
+            saved.set_mode(QueryHistoryMode::Persistent).unwrap();
+            saved.record_submitted("saved").unwrap();
+        }
+        let mut history = QueryHistoryStore::with_clock(&path, expiry, clock.clone());
+        history.record_submitted("expired provisional").unwrap();
+        clock.0.store(30, Ordering::Relaxed);
+        history.record_submitted("live provisional").unwrap();
+        clock.0.store(60, Ordering::Relaxed);
+        history.set_mode(QueryHistoryMode::Persistent).unwrap();
+        assert_eq!(history.snapshot(), ["live provisional", "saved"]);
+        clock.0.store(90, Ordering::Relaxed);
+        assert_eq!(
+            history.snapshot(),
+            ["saved"],
+            "merge must not refresh session timestamps"
+        );
+        history.clear().unwrap();
+    }
+
+    #[test]
+    fn persistent_opt_in_merges_session_recency_without_duplicates_within_bounds() {
+        for query_bytes in [8, MAX_QUERY_BYTES] {
+            let path = std::env::temp_dir().join(format!(
+                "crikey-query-history-merge-{}-{query_bytes}",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&path);
+            let expiry = Duration::from_secs(600);
+            let query = |index| format!("{index:03}{}", "x".repeat(query_bytes - 3));
+            {
+                let mut saved = QueryHistoryStore::new(&path, expiry);
+                saved.set_mode(QueryHistoryMode::Persistent).unwrap();
+                for index in 0..60 {
+                    saved.record_submitted(&query(index)).unwrap();
+                }
+            }
+            let mut session = QueryHistoryStore::new(&path, expiry);
+            for index in 50..110 {
+                session.record_submitted(&query(index)).unwrap();
+            }
+            session.set_mode(QueryHistoryMode::Persistent).unwrap();
+            let retained = MAX_ENTRIES.min(MAX_TOTAL_BYTES / query_bytes);
+            let expected: Vec<_> = (110 - retained..110).rev().map(query).collect();
+            assert_eq!(session.snapshot(), expected);
+            drop(session);
+            let mut restarted = QueryHistoryStore::new(&path, expiry);
+            restarted.set_mode(QueryHistoryMode::Persistent).unwrap();
+            assert_eq!(restarted.snapshot(), expected);
+            restarted.clear().unwrap();
+        }
+    }
+
+    #[test]
+    fn persistent_opt_in_with_session_entries_cannot_overwrite_invalid_saved_history() {
+        let path = std::env::temp_dir().join(format!(
+            "crikey-query-history-invalid-merge-{}",
+            std::process::id()
+        ));
+        let saved = b"invalid saved history";
+        fs::write(&path, saved).unwrap();
+        let mut history = QueryHistoryStore::new(&path, Duration::from_secs(600));
+        history.record_submitted("session query").unwrap();
+        assert!(history.set_mode(QueryHistoryMode::Persistent).is_err());
+        assert_eq!(history.mode(), QueryHistoryMode::Session);
+        assert_eq!(history.snapshot(), ["session query"]);
+        drop(history);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn durable_is_opt_in_and_clear_off_remove_saved_queries() {
         let path =
