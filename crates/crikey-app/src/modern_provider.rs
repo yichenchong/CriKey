@@ -3427,9 +3427,13 @@ mod preview_origin_tests {
             let actions = ModernActionEndpoint {
                 sender: action_sender,
                 completions: Arc::new(Mutex::new(VecDeque::new())),
+                action_wake: crate::plugin_action::CompletionWake::default(),
                 gates: endpoint.gates.clone(),
                 preview: Arc::clone(&endpoint),
                 items: Arc::clone(&provider.action_items),
+                catalog_items: Arc::clone(&provider.catalog.items),
+                static_catalog_items: Arc::clone(&provider.catalog.static_items),
+                incarnations: Arc::clone(&endpoint.incarnations),
                 pending: Arc::new(Mutex::new(BTreeMap::new())),
                 in_flight: Arc::clone(&endpoint.action_in_flight),
                 next_id: Arc::new(AtomicU64::new(0)),
@@ -3510,6 +3514,7 @@ mod preview_origin_tests {
             let outcome = provider.execute_action_request(queued_action);
             enqueue_modern_completion(
                 &actions.completions,
+                &actions.action_wake,
                 PluginActionCompletion {
                     request_id: request_id.clone(),
                     plugin: owner.clone(),
