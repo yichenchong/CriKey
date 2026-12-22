@@ -202,6 +202,7 @@ impl Calculator {
         let text = format_value(calculation.value);
         let item = ItemId::derived(&self.owner, &Category::Expression, &expression);
         let row = ResultRow {
+            plugin: self.owner.clone(),
             item: item.clone(),
             label: text.clone(),
             description: expression,
@@ -214,6 +215,7 @@ impl Calculator {
             status: None,
             default_action: Some(copy_action()),
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         };
         self.published = Some(PublishedResult {
             generation,

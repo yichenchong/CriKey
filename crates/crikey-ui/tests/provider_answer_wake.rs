@@ -299,6 +299,7 @@ mod linux {
 
     fn returned_row() -> ResultRow {
         ResultRow {
+            plugin: crikey_core::PluginId("wake-regression".into()),
             item: ItemId("return-query-result".to_owned()),
             label: "Returned provider result".to_owned(),
             description: String::new(),
@@ -311,6 +312,7 @@ mod linux {
             status: None,
             default_action: None,
             alternate_actions: Vec::new(),
+            deferred_preview: None,
         }
     }
 
@@ -329,6 +331,7 @@ mod linux {
             page: None,
             show_hints: true,
             rounded_corners: true,
+            preview: Default::default(),
         }
     }
 

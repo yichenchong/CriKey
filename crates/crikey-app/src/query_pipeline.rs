@@ -818,6 +818,7 @@ impl QueryPipeline {
             show_hints: true,
             rounded_corners: true,
             page: None,
+            preview: Default::default(),
         })
     }
 
@@ -855,7 +856,7 @@ impl QueryPipeline {
             let Some(reference) = row.icon_reference.as_deref() else {
                 continue;
             };
-            if let Some(image) = icons.resolve(&row.plugin_name, reference) {
+            if let Some(image) = icons.resolve(&row.plugin.0, reference) {
                 row.icon = Some(image);
                 changed = true;
             }
@@ -1300,9 +1301,12 @@ fn result_row(item: Item, icons: Option<&Arc<PluginIconResolver>>) -> ResultRow 
         .and_then(|(resolver, reference)| resolver.resolve(&item.plugin_id.0, reference));
 
     ResultRow {
+        plugin: item.plugin_id.clone(),
         item: item.stable_id,
         label: item.label,
         description: item.description,
+        deferred_preview: (item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
+            .then_some(crikey_ui::PreviewSource::Suggestion),
         icon,
         icon_reference: item.icon_reference,
         category: item.category.as_str().to_owned(),
