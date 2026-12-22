@@ -1937,10 +1937,19 @@ mod tests {
             search.intake_native_commands(&snapshot).unwrap();
             assert!(
                 !search.command_snapshot().commands.contains_key(&reference),
-                "permanent package withdrawal cannot revive retained Ready facts"
+                "permanent package withdrawal must remove retained command metadata"
             );
             let deadline = Instant::now() + Duration::from_secs(10);
-            while jobs.snapshot(job).unwrap().outcome.is_none() {
+            loop {
+                // Like Management::drain, acknowledge the coalesced snapshot
+                // before waiting. A read-only snapshot does not rearm wakes.
+                if jobs
+                    .drain_events(128)
+                    .into_iter()
+                    .any(|snapshot| snapshot.id == job && snapshot.outcome.is_some())
+                {
+                    break;
+                }
                 package_wakes
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap();

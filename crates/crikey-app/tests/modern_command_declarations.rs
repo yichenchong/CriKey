@@ -634,6 +634,215 @@ fn live_policy_resume_restores_exact_source_without_new_provider_publication() {
 }
 
 #[test]
+fn permanent_modern_withdrawal_removes_rows_but_accepts_fresh_source_without_churning_siblings() {
+    use crikey_app::{App, CommandCompositionContext, CommandInvokeError, SearchService};
+    use crikey_ui::ActionTarget;
+
+    for ready_first in [false, true] {
+        let callback = format!("{READY}\n{EXECUTE}");
+        let (fixture, mut provider, pipeline) =
+            Fixture::load_packages(&[("fixture", &callback), ("sibling", &callback)]);
+        let sibling = PluginId("modern.sibling".into());
+        let mut search = SearchService::new(App::new());
+        for stage in [
+            crikey_app::StartupStage::WindowAndHotkey,
+            crikey_app::StartupStage::PersistedCatalog,
+            crikey_app::StartupStage::AcceptQueries,
+        ] {
+            search.complete_stage(stage).unwrap();
+        }
+        let mut original_catalog = None;
+        for current in [&owner(), &sibling] {
+            provider
+                .request_catalog_build(current, 1, Generation::ZERO)
+                .unwrap();
+            let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+                panic!("initial real catalog must complete");
+            };
+            if current == &owner() {
+                original_catalog = Some((catalog.instance, catalog.generation, catalog.items.clone()));
+            }
+            catalog.publish(&mut search).unwrap();
+        }
+        let original_catalog = original_catalog.expect("original owner must publish an SDK catalog");
+        let installed = provider.command_snapshot();
+        search.intake_modern_commands(&installed).unwrap();
+        let reference = installed.owners[&owner()].declarations[0].reference.clone();
+        let sibling_ref = installed.owners[&sibling].declarations[0].reference.clone();
+        let label = installed.owners[&owner()].declarations[0].label.clone();
+        let sibling_epoch = search.command_snapshot().commands[&sibling_ref].incarnation;
+        let mut preferences = (*search.command_preferences_snapshot()).clone();
+        preferences.revision += 1;
+        preferences.preferences.favorites = vec![sibling_ref.clone()];
+        search.publish_command_preferences(std::sync::Arc::new(preferences));
+        let old_revision = search.command_snapshot().revision;
+        let mut query_generation = search.submit_query(&label).unwrap();
+        assert!(search
+            .compose_command_rows(CommandCompositionContext::root(query_generation, &label))
+            .iter()
+            .any(|row| row.target == ActionTarget::Command(reference.clone())));
+
+        search.revoke_runtime_owners(&[owner()]).unwrap();
+        let withdrawn_revision = search.command_snapshot().revision;
+        assert!(!search.command_snapshot().commands.contains_key(&reference));
+        assert!(search
+            .command_management_rows()
+            .iter()
+            .all(|row| row.target != ActionTarget::Command(reference.clone())));
+        let mut home = CommandCompositionContext::root(query_generation, "");
+        home.compact = false;
+        let saved = search.compose_command_rows(home);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].target, ActionTarget::Command(sibling_ref.clone()));
+        assert!(saved[0].command_state.as_ref().unwrap().available);
+        assert_eq!(saved[0].command_state.as_ref().unwrap().favorite, Some(0));
+
+        search.set_command_owner_enabled(&owner(), true).unwrap();
+        // Restore the original canonical SDK items before any stale delivery:
+        // absence must depend on retained source guards, not a missing target.
+        search
+            .replace_catalog(&owner(), original_catalog.0, original_catalog.2.clone())
+            .unwrap();
+        search
+            .accept_command_catalog(&owner(), original_catalog.0, original_catalog.1)
+            .unwrap();
+        let ExecutableTarget::Item { item_id, action_id } =
+            &installed.owners[&owner()].declarations[0].executable_target
+        else {
+            panic!("real modern declaration must target its canonical item");
+        };
+        let original = original_catalog
+            .2
+            .iter()
+            .find(|item| &item.stable_id == item_id)
+            .unwrap();
+        search.submit_query(&original.label).unwrap();
+        let canonical = search
+            .results()
+            .iter()
+            .find(|hit| hit.item.plugin_id == owner() && &hit.item.stable_id == item_id)
+            .expect("old canonical target must actually be present before replay");
+        assert_eq!(canonical.item.label, original.label);
+        assert_eq!(canonical.item.target, original.target);
+        assert!(canonical
+            .item
+            .actions
+            .iter()
+            .any(|action| Some(&action.action_id) == action_id.as_ref()));
+        query_generation = search.submit_query(&label).unwrap();
+        search.intake_modern_commands(&installed).unwrap();
+        assert_eq!(search.command_snapshot().revision, withdrawn_revision);
+        assert!(search
+            .command_management_rows()
+            .iter()
+            .all(|row| row.target != ActionTarget::Command(reference.clone())));
+        assert!(!search.command_snapshot().commands.contains_key(&reference));
+        assert_eq!(
+            search.command_snapshot().commands[&sibling_ref].incarnation,
+            sibling_epoch
+        );
+        assert!(matches!(
+            search.invoke_command(&reference, None, old_revision),
+            Err(CommandInvokeError::Stale { .. })
+        ));
+        assert!(matches!(
+            search.invoke_command(&reference, None, withdrawn_revision),
+            Err(CommandInvokeError::Unavailable)
+        ));
+        let rows = search.compose_command_rows(CommandCompositionContext::root(query_generation, &label));
+        assert!(rows
+            .iter()
+            .all(|row| row.target != ActionTarget::Command(reference.clone())));
+        assert!(rows
+            .iter()
+            .any(|row| row.target == ActionTarget::Command(sibling_ref.clone())));
+
+        // A genuine unrelated provider publication advances the complete census
+        // while retaining exactly the old withdrawn owner's Ready record.
+        let fresh_generation = Generation::from_raw(2);
+        provider
+            .request_catalog_build(&sibling, 2, fresh_generation)
+            .unwrap();
+        let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+            panic!("real sibling catalog must complete");
+        };
+        catalog.publish(&mut search).unwrap();
+        let unrelated = provider.command_snapshot();
+        assert!(unrelated.revision > installed.revision);
+        assert!(std::sync::Arc::ptr_eq(
+            &installed.owners[&owner()],
+            &unrelated.owners[&owner()]
+        ));
+        search.submit_query(&original.label).unwrap();
+        assert!(search.results().iter().any(|hit| {
+            hit.item.plugin_id == owner()
+                && &hit.item.stable_id == item_id
+                && hit.item.target == original.target
+                && hit
+                    .item
+                    .actions
+                    .iter()
+                    .any(|action| Some(&action.action_id) == action_id.as_ref())
+        }));
+        query_generation = search.submit_query(&label).unwrap();
+        search.intake_modern_commands(&unrelated).unwrap();
+        search.set_command_owner_enabled(&owner(), false).unwrap();
+        search.set_command_owner_enabled(&owner(), true).unwrap();
+        assert!(!search.command_snapshot().commands.contains_key(&reference));
+        assert!(search
+            .compose_command_rows(CommandCompositionContext::root(query_generation, &label))
+            .iter()
+            .all(|row| row.target != ActionTarget::Command(reference.clone())));
+
+        provider
+            .request_catalog_build(&owner(), 2, fresh_generation)
+            .unwrap();
+        let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+            panic!("fresh withdrawn-owner catalog must complete");
+        };
+        let fresh = provider.command_snapshot();
+        assert!(fresh.owners[&owner()].request_id > installed.owners[&owner()].request_id);
+        if ready_first {
+            search.intake_modern_commands(&fresh).unwrap();
+            assert!(!search.command_snapshot().commands.contains_key(&reference));
+        }
+        catalog.publish(&mut search).unwrap();
+        search.intake_modern_commands(&fresh).unwrap();
+        let admitted_revision = search.command_snapshot().revision;
+        search.intake_modern_commands(&installed).unwrap();
+        assert_eq!(search.command_snapshot().revision, admitted_revision);
+        query_generation = search.submit_query(&label).unwrap();
+        let rows = search.compose_command_rows(CommandCompositionContext::root(query_generation, &label));
+        let row = rows
+            .iter()
+            .find(|row| row.target == ActionTarget::Command(reference.clone()))
+            .unwrap();
+        assert!(row.source.is_some());
+        assert!(row.command_state.as_ref().unwrap().available);
+        let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+        let endpoint = action_search(&driver, &mut search);
+        invoke_and_complete(&search, endpoint.as_ref(), &reference, None);
+        invoke_and_complete(&search, endpoint.as_ref(), &sibling_ref, None);
+        assert_eq!(
+            fixture
+                .events()
+                .lines()
+                .filter(|line| line.starts_with("execute-canonical:"))
+                .count(),
+            1
+        );
+        let sibling_events = fs::read_to_string(fixture.root.join("plugins/sibling/events")).unwrap();
+        assert_eq!(
+            sibling_events
+                .lines()
+                .filter(|line| line.starts_with("execute-canonical:"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn policy_resume_revalidates_canonical_items_and_observes_source_invalidation() {
     use crikey_app::{App, CommandInvokeError, SearchService};
 

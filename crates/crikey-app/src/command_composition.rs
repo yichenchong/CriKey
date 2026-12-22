@@ -602,11 +602,14 @@ impl SearchService {
             Ok(())
         }
     }
+    /// Withdraws catalog-derived declarations, including their projected metadata.
+    /// Preserve delivery watermarks so retained Ready snapshots cannot reinstall
+    /// the withdrawn publication; a genuinely newer source can be admitted later.
     pub fn withdraw_command_catalog(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
         self.command_sources.accepted.remove(owner);
         self.command_sources.ready.remove(owner);
         self.command_sources.refused.remove(owner);
-        self.command_registry.revoke_owner(owner)?;
+        self.command_registry.withdraw_owner(owner)?;
         Ok(())
     }
     fn revoke_command_source(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
