@@ -14,6 +14,14 @@ use crikey_core::{Generation, PluginId};
 use crikey_plugin_supervisor::BudgetKind;
 
 include!("support/native_command_fixture.rs");
+include!("support/command_fallback_evidence.rs");
+mod catalog_assertions {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/native_catalog_assertion.rs"
+    ));
+}
+use catalog_assertions::assert_catalog;
 fn await_catalog_retirement(pipeline: &QueryPipeline, owner: &PluginId) {
     wait_for(|| {
         (pipeline
@@ -23,6 +31,98 @@ fn await_catalog_retirement(pipeline: &QueryPipeline, owner: &PluginId) {
             == 0)
             .then_some(())
     });
+}
+
+#[test]
+fn native_guest_failure_blocks_fallback_and_same_worker_can_succeed_in_both_collection_paths() {
+    use crikey_app::{
+        App, CommandCompositionContext, NativeDriver, OrdinaryProviderState, SearchService, StartupStage,
+    };
+    use crikey_ui::ActionTarget;
+
+    for collection_window in [Duration::from_secs(5), Duration::ZERO] {
+        let (scratch, pipeline, mut provider, owner) =
+            setup_with_collection_window("soft-fail", collection_window);
+        provider
+            .request_catalog_build(&owner, 1, Generation::ZERO)
+            .unwrap();
+        let CatalogBuildResult::Complete(catalog) = complete(&mut provider) else {
+            panic!("fallback catalog must complete");
+        };
+        let mut search = SearchService::new(App::new());
+        for stage in [
+            StartupStage::WindowAndHotkey,
+            StartupStage::PersistedCatalog,
+            StartupStage::AcceptQueries,
+        ] {
+            search.complete_stage(stage).unwrap();
+        }
+        catalog.publish(&mut search).unwrap();
+        let commands = snapshot(&provider, &owner);
+        let reference = commands.declarations[0].reference.clone();
+        search.intake_native_commands(&commands).unwrap();
+        let mut preferences = (*search.command_preferences_snapshot()).clone();
+        preferences.revision += 1;
+        preferences.preferences.fallbacks = vec![reference.clone()];
+        search.publish_command_preferences(Arc::new(preferences));
+        let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
+
+        // The genuinely absent runtime has an explicit empty provider census,
+        // not an injected success for the applicable failing Native owner.
+        let mut absent_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut absent = crikey_app::ModernProvider::load(
+            &mut absent_pipeline,
+            &[],
+            None,
+            scratch.0.join("absent-modern-cache"),
+            &DisabledPlugins::default(),
+        );
+        for (now, query, expected) in [
+            (0, "failed-request", OrdinaryProviderState::Failed),
+            (1000, "empty-request", OrdinaryProviderState::Empty),
+        ] {
+            let generation = search.submit_query(query).unwrap();
+            assert!(search.results().is_empty());
+            driver.submit(generation, query, now, Vec::new(), false, 0);
+            let summary = wait_for(|| {
+                driver.ordinary_search_summary(1).filter(|summary| {
+                    summary.generation == generation
+                        && summary
+                            .providers
+                            .iter()
+                            .all(|provider| provider.state != OrdinaryProviderState::Pending)
+                })
+            });
+            assert_eq!(summary.providers.len(), 1);
+            assert_eq!(summary.providers[0].plugin, owner);
+            assert_eq!(summary.providers[0].state, expected);
+            let _ = absent.drive_query(&mut absent_pipeline, query, now);
+            let absent_summary = absent_pipeline.ordinary_search_summary(1);
+            assert!(absent_summary.providers.is_empty());
+            let fallback = fallback_from_search(&search, query, &[summary, absent_summary]);
+            let mut context = CommandCompositionContext::root(generation, query);
+            context.fallback = Some(&fallback);
+            let rows = search.compose_command_rows(context);
+            if expected == OrdinaryProviderState::Failed {
+                assert!(!fallback.eligible());
+                assert!(rows.is_empty());
+            } else {
+                assert!(fallback.eligible());
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].target, ActionTarget::Command(reference.clone()));
+                assert_eq!(
+                    rows[0].command_state.as_ref().unwrap().argument.as_deref(),
+                    Some(query)
+                );
+            }
+        }
+        let queries = fs::read_to_string(scratch.0.join("commands/queries")).unwrap();
+        let records: Vec<_> = queries.lines().collect();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].starts_with("failed-request:"));
+        assert!(records[1].starts_with("empty-request:"));
+        assert_eq!(records[0].rsplit(':').next(), records[1].rsplit(':').next());
+    }
 }
 
 #[test]

@@ -97,7 +97,9 @@ pub struct PreviewService {
     // A semantic rebind can retain the UI selection revision. Its cancelled
     // request still occupies admission until terminal, but cannot paint again.
     active_retired: bool,
-    presented: Option<(PreviewIdentity, usize, Arc<crikey_ui::PreparedPreview>)>,
+    // Both successful outcomes depend on their producer. Only content carries
+    // link authority; Empty retains just the origin for idle retirement.
+    presented: Option<(PreviewIdentity, usize, Option<Arc<crikey_ui::PreparedPreview>>)>,
     metadata: Option<Arc<PreviewContent>>,
     terminal: Arc<std::sync::Mutex<Option<PreviewUpdate>>>,
     publish: PreviewPublish,
@@ -301,7 +303,7 @@ impl PreviewService {
             }
         }
         // Retirement is a lifecycle event, not necessarily a terminal reply.
-        // Revalidate retained content on every wake, even with no new selection.
+        // Revalidate retained successes on every wake, even with no new selection.
         if self.presented.as_ref().is_some_and(|(identity, endpoint, _)| {
             self.endpoints[*endpoint].incarnation(&identity.plugin) != Some(identity.incarnation)
                 || !self.selected.as_ref().is_some_and(|selection| {
@@ -375,16 +377,21 @@ impl PreviewService {
                         }
                     };
                     self.presented = None;
-                    let content = match &state {
-                        PreviewStatus::Content(content) => Some(Arc::clone(content)),
+                    let retained = match &state {
+                        PreviewStatus::Content(content) => Some(Some(Arc::clone(content))),
+                        PreviewStatus::Empty => Some(None),
                         _ => None,
                     };
                     if model.publish_preview(self.selected.as_ref().unwrap(), state) {
-                        if let Some(content) = content {
+                        if let Some(content) = retained {
                             self.presented = Some((identity.clone(), endpoint, content));
                         }
                     }
-                    if self.presented.is_some() {
+                    if self
+                        .presented
+                        .as_ref()
+                        .is_some_and(|(_, _, content)| content.is_some())
+                    {
                         model.set_preview_link_target(crikey_ui::PreviewLinkTarget {
                             selection: self.selected.as_ref().unwrap().clone(),
                             plugin: identity.plugin,
@@ -483,6 +490,7 @@ impl PreviewService {
     ) -> Result<(), String> {
         crikey_core::preview::validate_preview_link(url).map_err(|error| error.to_string())?;
         let (identity, endpoint, content) = self.presented.as_ref().ok_or("Preview link has retired")?;
+        let content = content.as_ref().ok_or("Preview link has retired")?;
         if self.selected.as_ref() != Some(&target.selection)
             || target.plugin != identity.plugin
             || target.incarnation != identity.incarnation
@@ -603,11 +611,11 @@ fn catalog_source<'a>(
     if selection.source.owner != selection.plugin || selection.source.item != selection.item {
         return Err(());
     }
-    match selection.source.kind {
-        crikey_ui::ResultSourceKind::Ordinary => Ok(None),
+    match &selection.source.kind {
+        crikey_ui::ResultSourceKind::Ordinary | crikey_ui::ResultSourceKind::Publication(_) => Ok(None),
         crikey_ui::ResultSourceKind::Standard { .. } => Err(()),
         crikey_ui::ResultSourceKind::DeclaredCatalog { epoch } => search
-            .declared_catalog_source(&selection.plugin, epoch)
+            .declared_catalog_source(&selection.plugin, *epoch)
             .map(Some)
             .ok_or(()),
     }

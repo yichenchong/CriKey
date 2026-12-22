@@ -112,9 +112,10 @@ pub struct ResultSource {
     pub kind: ResultSourceKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResultSourceKind {
     Ordinary,
+    Publication(ResultPublication),
     DeclaredCatalog {
         epoch: u64,
     },
@@ -123,6 +124,26 @@ pub enum ResultSourceKind {
         surface: u64,
         revision: u64,
     },
+}
+
+/// Immutable presentation admitted with the row, not a lookup in a newer
+/// provider ledger. Equality follows publication identity, not display content.
+#[derive(Debug, Clone)]
+pub struct ResultPublication {
+    pub identity: PublicationIdentity,
+    pub section: Option<Arc<crikey_core::result_presentation::Section>>,
+    pub scopes: Arc<[crikey_core::result_presentation::ScopeId]>,
+}
+impl PartialEq for ResultPublication {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+impl Eq for ResultPublication {}
+impl std::hash::Hash for ResultPublication {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.identity, state);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
