@@ -1837,6 +1837,27 @@ impl ModernProvider {
     /// the worker outcome is converted to `CoreResult` covers failures,
     /// cancellation, timeout and panic/unwind paths.
     fn execute_action_request(&mut self, request: ModernActionRequest) -> crikey_core::Result<()> {
+        let loaded = self
+            .loaded
+            .iter()
+            .find(|loaded| loaded.plugin == request.plugin)
+            .ok_or_else(|| {
+                crikey_core::CoreError::Invalid(format!(
+                    "modern action owner `{}` is no longer loaded",
+                    request.plugin.0
+                ))
+            })?;
+        // Retiring retains the preview permit until this supervisor observes
+        // physical reap. Waiting on its handoff here would prevent that very
+        // observation and strand unrelated owners behind the action deadline.
+        if matches!(
+            self.pool.workers.get(&loaded.key),
+            Some(WorkerLifecycle::Retiring(_))
+        ) {
+            return Err(crikey_core::CoreError::Invalid(
+                "modern preview producer settlement is pending".into(),
+            ));
+        }
         let _guard = request.guard.acquire(request.deadline, &request.cancelled)?;
         let plugin = request.plugin;
         // Consume the item whose admission produced the history receipt.
@@ -1848,16 +1869,6 @@ impl ModernProvider {
                 item.stable_id.0, item.plugin_id.0, plugin.0
             )));
         }
-        let loaded = self
-            .loaded
-            .iter()
-            .find(|loaded| loaded.plugin == plugin)
-            .ok_or_else(|| {
-                crikey_core::CoreError::Invalid(format!(
-                    "modern action owner `{}` is no longer loaded",
-                    plugin.0
-                ))
-            })?;
         let action = item
             .actions
             .iter()
@@ -3409,6 +3420,44 @@ mod preview_origin_tests {
             let endpoint = ModernPreviewEndpoint::new(&provider, sender);
             let cancelled = Arc::new(AtomicBool::new(false));
             let guard = endpoint.gates[&owner].try_preview(cancelled.clone()).unwrap();
+            let selected_item = provider.action_items.lock().unwrap()[&(owner.clone(), ItemId("B".into()))]
+                .0
+                .clone();
+            let (action_sender, action_receiver) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
+            let actions = ModernActionEndpoint {
+                sender: action_sender,
+                completions: Arc::new(Mutex::new(VecDeque::new())),
+                gates: endpoint.gates.clone(),
+                preview: Arc::clone(&endpoint),
+                items: Arc::clone(&provider.action_items),
+                pending: Arc::new(Mutex::new(BTreeMap::new())),
+                in_flight: Arc::clone(&endpoint.action_in_flight),
+                next_id: Arc::new(AtomicU64::new(0)),
+                mailbox: Arc::new((
+                    Mutex::new(ModernRequestSlot {
+                        job: None,
+                        configuration: None,
+                        stop: false,
+                    }),
+                    Condvar::new(),
+                )),
+            };
+            let action_id = ActionId("primary".into());
+            let request_id = crate::PluginActionExecutor::submit_plugin_action(
+                &actions,
+                &owner,
+                &selected_item,
+                &action_id,
+                None,
+            )
+            .unwrap();
+            let mut queued_action = action_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(matches!(
+                &queued_action.guard,
+                ForegroundActionAdmission::AfterPreview(_)
+            ));
+            // Bound the old self-wait without changing the production deadline.
+            queued_action.deadline = Instant::now() + Duration::from_secs(1);
             let Some(WorkerLifecycle::Live(mut worker)) = provider.pool.workers.remove(&key) else {
                 panic!("controlled origin must be live");
             };
@@ -3458,12 +3507,43 @@ mod preview_origin_tests {
             assert!(provider
                 .request_catalog_build(&owner, 1, Generation::ZERO)
                 .is_err());
+            let outcome = provider.execute_action_request(queued_action);
+            enqueue_modern_completion(
+                &actions.completions,
+                PluginActionCompletion {
+                    request_id: request_id.clone(),
+                    plugin: owner.clone(),
+                    item_id: selected_item.stable_id,
+                    action_id,
+                    outcome: outcome.map(|()| crate::ActionEffect::Completed),
+                },
+            );
+            let completions = crate::PluginActionExecutor::poll_plugin_actions(&actions);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(completions[0].request_id, request_id);
+            assert!(matches!(
+                &completions[0].outcome,
+                Err(crikey_core::CoreError::Invalid(reason))
+                    if reason == "modern preview producer settlement is pending"
+            ));
+            assert_eq!(budget.in_flight(BudgetKind::Action), 1);
+            assert_eq!(actions.in_flight.load(Ordering::Acquire), 0);
             let frame = provider.drive_query(&mut pipeline, "preview again", 2).unwrap();
             assert!(
                 frame.rows.iter().any(|row| row.plugin == sibling),
                 "foreign query must progress"
             );
             assert!(!frame.rows.iter().any(|row| row.plugin == owner));
+            let mut alive = libc::pollfd {
+                fd: process.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(
+                unsafe { libc::poll(&mut alive, 1, 0) },
+                0,
+                "queued action and foreign query must settle while the producer is alive"
+            );
             assert_eq!(budget.in_flight(BudgetKind::Action), 1);
             assert!(receive.try_recv().is_err());
 
