@@ -5960,7 +5960,12 @@ impl Plugin for Worker {
         if request.action.as_ref().map(|action| action.0.as_str()) != Some("open") || request.argument.is_some() {
             return Err(crikey_core::CoreError::Invalid("invalid root navigation action".into()));
         }
-        Ok(ExecuteOutcome::Navigate(StructuredRouteOutcome::Replace(RouteId(route.into()))))
+        let outcome = if route == "grid" {
+            StructuredRouteOutcome::Push(RouteId(route.into()))
+        } else {
+            StructuredRouteOutcome::Replace(RouteId(route.into()))
+        };
+        Ok(ExecuteOutcome::Navigate(outcome))
     }
     fn page(&mut self, request: PageRequest, _: &dyn PluginContext) -> Result<PageFrame> {
         if request.page_id == "parent" {
@@ -6063,119 +6068,7 @@ fn main() {
         let mut model = LauncherViewModel::new();
         model.activate();
         let mut web = web_page_runtime();
-        open_plugin_page(
-            &mut search,
-            &mut model,
-            &mut web,
-            &owner,
-            "parent",
-            (800, 600),
-            &crikey_ui::appearance::ResolvedAppearance::default(),
-        )
-        .unwrap();
         let mut bytes = [0; 128];
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"parent-opened");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(update) = search.poll_page() {
-                assert_eq!(
-                    admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
-                    crikey_ui::PageUpdate::Published
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "parent page did not publish");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        open_plugin_page(
-            &mut search,
-            &mut model,
-            &mut web,
-            &owner,
-            "budget",
-            (800, 600),
-            &crikey_ui::appearance::ResolvedAppearance::default(),
-        )
-        .unwrap();
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"parent-closed");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let update = loop {
-            if let Some(update) = search.poll_page() {
-                break update;
-            }
-            assert!(Instant::now() < deadline, "page did not produce its first frame");
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert!(!update.closed);
-        update.frame.validate().unwrap();
-        assert_eq!(
-            admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
-            crikey_ui::PageUpdate::ResourceRefused
-        );
-        assert!(search.page_owner().is_none());
-        assert!(model.page().is_none());
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"closed:1:1");
-        let Some(crikey_ui::NavigationRoute::CustomPage { plugin, page_id, .. }) = model.take_page_reopen()
-        else {
-            panic!("quota notice must not strand valid parent");
-        };
-        assert_eq!(page_id, "parent");
-        open_plugin_page(
-            &mut search,
-            &mut model,
-            &mut web,
-            &plugin,
-            &page_id,
-            (800, 600),
-            &crikey_ui::appearance::ResolvedAppearance::default(),
-        )
-        .unwrap();
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(
-            &bytes[..count],
-            b"parent-opened",
-            "B Closed precedes fresh A Opened"
-        );
-        assert_eq!(model.page().unwrap().page_id, "parent");
-        assert!(model
-            .frame()
-            .unwrap()
-            .navigation
-            .unavailable
-            .unwrap()
-            .contains("resource limit"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(update) = search.poll_page() {
-                assert_eq!(
-                    admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
-                    crikey_ui::PageUpdate::Published
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "reopened parent page did not publish");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        driver.submit(Generation::from_raw(1), "barrier", 0, Vec::new(), false, 0);
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(
-            &bytes[..count],
-            b"barrier:1:1",
-            "serialized subsequent callback observes one Closed and no redraw after retirement"
-        );
-        assert!(model
-            .frame()
-            .unwrap()
-            .navigation
-            .unavailable
-            .unwrap()
-            .contains("resource limit"));
-        search.close_page();
-        let count = socket.recv(&mut bytes).unwrap();
-        assert_eq!(&bytes[..count], b"parent-closed");
 
         // The same real worker supplies the typed root declaration. Cover an
         // unrelated empty-query standard route through the production shortcut
@@ -6346,7 +6239,17 @@ fn main() {
                 );
                 std::thread::sleep(Duration::from_millis(2));
             };
-            assert!(matches!(&outcome, StructuredRouteOutcome::Replace(actual) if actual.0 == route));
+            if route == "grid" {
+                assert!(
+                    matches!(&outcome, StructuredRouteOutcome::Push(actual) if actual.0 == route),
+                    "the actual Grid navigation must retain the root for Back"
+                );
+            } else {
+                assert!(
+                    matches!(&outcome, StructuredRouteOutcome::Replace(actual) if actual.0 == route),
+                    "the actual Detail navigation must replace Grid, not its root ancestor"
+                );
+            }
             // Match the production Navigate consumer: retain the one model's
             // monotonically fresh surface identity, then retire only the old
             // route before requesting its replacement from the same producer.
@@ -6438,6 +6341,134 @@ fn main() {
                 );
             }
         }
+
+        // Every preceding foreground request has its correlated host terminal.
+        // Keep this independent page scenario last: an SDK Closed datagram is
+        // emitted before its RPC reply and action-guard release, not after.
+        let surface = model.standard_surface().unwrap().clone();
+        model.apply(crikey_ui::UiCommand::Back);
+        search.retire_view(&surface.owner, surface.context.session);
+        assert!(model.standard_surface().is_none());
+        assert_eq!(model.view().unwrap().1, crikey_ui::ViewKind::RootList);
+        let query = model
+            .take_query_refresh()
+            .expect("Back must refresh the restored root");
+        admit_root_query(
+            &mut search,
+            &mut catalog_pipeline,
+            &application_owner,
+            &mut model,
+            &mut retained,
+            &query,
+            0,
+        )
+        .unwrap()
+        .1
+        .unwrap();
+        // Keep the existing model's monotonic view/session identities; opening
+        // pages must not reuse ids remembered by this same physical producer.
+        let page_owner = reference.provider_id.clone();
+        open_plugin_page(
+            &mut search,
+            &mut model,
+            &mut web,
+            &page_owner,
+            "parent",
+            (800, 600),
+        )
+        .unwrap();
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"parent-opened");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(update) = search.poll_page() {
+                assert_eq!(
+                    admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
+                    crikey_ui::PageUpdate::Published
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "parent page did not publish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        open_plugin_page(
+            &mut search,
+            &mut model,
+            &mut web,
+            &page_owner,
+            "budget",
+            (800, 600),
+        )
+        .unwrap();
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"parent-closed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let update = loop {
+            if let Some(update) = search.poll_page() {
+                break update;
+            }
+            assert!(Instant::now() < deadline, "page did not produce its first frame");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(!update.closed);
+        update.frame.validate().unwrap();
+        assert_eq!(
+            admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
+            crikey_ui::PageUpdate::ResourceRefused
+        );
+        assert!(search.page_owner().is_none());
+        assert!(model.page().is_none());
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"closed:1:1");
+        let Some(crikey_ui::NavigationRoute::CustomPage { plugin, page_id, .. }) = model.take_page_reopen()
+        else {
+            panic!("quota notice must not strand valid parent");
+        };
+        assert_eq!(page_id, "parent");
+        open_plugin_page(&mut search, &mut model, &mut web, &plugin, &page_id, (800, 600)).unwrap();
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(
+            &bytes[..count],
+            b"parent-opened",
+            "B Closed precedes fresh A Opened"
+        );
+        assert_eq!(model.page().unwrap().page_id, "parent");
+        assert!(model
+            .frame()
+            .unwrap()
+            .navigation
+            .unavailable
+            .unwrap()
+            .contains("resource limit"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(update) = search.poll_page() {
+                assert_eq!(
+                    admit_page_frame(&mut search, &mut model, &mut web, Arc::new(update.frame)),
+                    crikey_ui::PageUpdate::Published
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "reopened parent page did not publish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        driver.submit(Generation::from_raw(1), "barrier", 0, Vec::new(), false, 0);
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(
+            &bytes[..count],
+            b"barrier:1:1",
+            "serialized subsequent callback observes one Closed and no redraw after retirement"
+        );
+        assert!(model
+            .frame()
+            .unwrap()
+            .navigation
+            .unavailable
+            .unwrap()
+            .contains("resource limit"));
+        search.close_page();
+        let count = socket.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"parent-closed");
     }
 
     #[test]

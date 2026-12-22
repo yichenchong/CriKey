@@ -1346,7 +1346,7 @@ mod tests {
         emit("Ctrl+A");
         assert!(hotkeys.drain_events().is_empty());
         assert_eq!(
-            *resources.lock().unwrap().held,
+            resources.lock().unwrap().held,
             BTreeSet::from(["Ctrl+B".into(), "Ctrl+C".into()])
         );
         assert!(hotkeys.shutdown().is_empty());
