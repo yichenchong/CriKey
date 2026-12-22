@@ -178,6 +178,27 @@ pub(crate) fn retained_bytes<'a>(entries: impl Iterator<Item = &'a Entry>) -> us
                 + row.plugin_name.capacity();
             if let Some(source) = &row.source {
                 bytes += source.owner.0.capacity() + source.item.0.capacity();
+                if let crate::ResultSourceKind::Publication(publication) = &source.kind {
+                    if let Some(section) = &publication.section {
+                        let section_bytes = 2 * std::mem::size_of::<usize>()
+                            + std::mem::size_of_val(section.as_ref())
+                            + section.id.0.capacity()
+                            + section.label.capacity();
+                        if typed.charge_shared(section, section_bytes, 0).is_err() {
+                            return usize::MAX;
+                        }
+                    }
+                    let scope_bytes = 2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of_val(publication.scopes.as_ref())
+                        + publication
+                            .scopes
+                            .iter()
+                            .map(|scope| scope.0.capacity())
+                            .sum::<usize>();
+                    if typed.charge_shared(&publication.scopes, scope_bytes, 0).is_err() {
+                        return usize::MAX;
+                    }
+                }
             }
             if let Some(state) = &row.command_state {
                 bytes += state.unavailable_reason.as_ref().map_or(0, String::capacity)

@@ -2080,6 +2080,13 @@ impl NativeProvider {
             }
         }
         self.retire_late_answers(pipeline, now);
+        pipeline.set_root_publications(
+            self.catalog
+                .ledger
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .snapshots(),
+        );
         pipeline
             .present(now)
             .filter(|frame| frame.generation == generation)

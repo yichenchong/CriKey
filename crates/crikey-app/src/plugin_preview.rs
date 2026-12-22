@@ -597,10 +597,10 @@ fn catalog_source<'a>(
     if selection.source.owner != selection.plugin || selection.source.item != selection.item {
         return Err(());
     }
-    match selection.source.kind {
-        crikey_ui::ResultSourceKind::Ordinary => Ok(None),
+    match &selection.source.kind {
+        crikey_ui::ResultSourceKind::Ordinary | crikey_ui::ResultSourceKind::Publication(_) => Ok(None),
         crikey_ui::ResultSourceKind::DeclaredCatalog { epoch } => search
-            .declared_catalog_source(&selection.plugin, epoch)
+            .declared_catalog_source(&selection.plugin, *epoch)
             .map(Some)
             .ok_or(()),
     }

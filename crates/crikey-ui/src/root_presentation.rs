@@ -2,7 +2,7 @@
 use crikey_core::result_presentation::ScopeId;
 use crikey_core::{Generation, PluginId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PublicationIdentity {
     Catalog {
         instance: u64,

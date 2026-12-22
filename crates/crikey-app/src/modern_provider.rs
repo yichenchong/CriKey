@@ -2750,6 +2750,13 @@ impl ModernProvider {
 
         // Every synchronous producer has returned its final batch. No later
         // presentation tick will drain any answer left behind by a frame budget.
+        pipeline.set_root_publications(
+            self.catalog
+                .root
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .snapshots(),
+        );
         let frame = pipeline.present_drained(at);
         frame.filter(|frame| frame.generation == generation)
     }
