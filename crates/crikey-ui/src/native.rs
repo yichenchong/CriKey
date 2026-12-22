@@ -1106,6 +1106,10 @@ fn build_launcher_frame_with_transparency(
     } else {
         let host_boundary = action_boundary.is_some();
         if let Some(command) = action_boundary {
+            // The splitter removed this admitted key before egui saw input.
+            // Retire after painting its prefix too: a first click in that
+            // prefix must not survive the later semantic key's host handoff.
+            standard_render::clear_pointer_gesture(context);
             collection_navigation_after_command(Some(context), Some(model), &command);
             commands.push(command);
         }
@@ -4933,7 +4937,7 @@ mod settings_input_boundary_tests {
             }
             match &command {
                 UiCommand::ExecuteDefault => *activations += 1,
-                UiCommand::SetQuery(_) | UiCommand::SetLogicalScroll(_) => {}
+                UiCommand::SetQuery(_) | UiCommand::SetLogicalScroll { .. } => {}
                 command => panic!("unexpected root command after Settings retirement: {command:?}"),
             }
             assert!(matches!(
@@ -12061,9 +12065,10 @@ mod window_geometry_tests {
             "the batch must cancel exactly once"
         );
         assert!(
-            commands
-                .iter()
-                .all(|command| matches!(command, UiCommand::ActionBack | UiCommand::SetLogicalScroll(_))),
+            commands.iter().all(|command| matches!(
+                command,
+                UiCommand::ActionBack | UiCommand::SetLogicalScroll { .. }
+            )),
             "only layout scroll reporting may accompany Cancel: {commands:?}"
         );
         for command in frame.commands {

@@ -6449,7 +6449,7 @@ fn consume_scope_frame(
                 command,
                 UiCommand::SetQuery(_)
                     | UiCommand::SetScope(_)
-                    | UiCommand::SetLogicalScroll(_)
+                    | UiCommand::SetLogicalScroll { .. }
                     | UiCommand::UserActivity
             ),
             "unexpected scope command: {command:?}"
@@ -6549,7 +6549,7 @@ fn keyboard_scope_picker_rejects_shift_alt_down() {
     assert!(queries.is_empty());
     assert!(commands
         .iter()
-        .all(|command| matches!(command, UiCommand::SetLogicalScroll(_))));
+        .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
     assert!(state.selected_scope().is_none());
     assert_eq!(state.navigation_restoration().query, "scope");
     assert!(state.admits_root_generation(generation));
@@ -6679,7 +6679,7 @@ fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queri
         assert!(queries.is_empty());
         assert!(commands
             .iter()
-            .all(|command| matches!(command, UiCommand::SetLogicalScroll(_))));
+            .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
         assert!(!context.memory(|memory| memory.any_popup_open()));
         assert_eq!(
             context.memory(|memory| memory.focused()),
@@ -6981,7 +6981,7 @@ fn an_unavailable_restored_scope_requires_explicit_all_selection() {
     let (commands, queries) = consume_scope_frame(&mut state, &mut frame);
     assert!(commands
         .iter()
-        .all(|command| matches!(command, UiCommand::SetLogicalScroll(_))));
+        .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
     assert!(queries.is_empty());
     assert!(state.selected_scope().is_some());
     if let Some(current) = state.frame() {
@@ -8755,7 +8755,7 @@ fn standard_pointer_intervening_query_click_or_key_retires_first_click() {
                     route_target(0).owner,
                     7,
                     ViewReply {
-                        context,
+                        context: context.clone(),
                         descriptor: renderer_route(grid, 3),
                     }
                 ));
@@ -8769,6 +8769,50 @@ fn standard_pointer_intervening_query_click_or_key_retires_first_click() {
                 .iter()
                 .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
             assert!(state.take_standard_activation().is_none());
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            // The third click is a genuinely new first click. An ordinary
+            // repaint must preserve it, so the next same-target click can
+            // complete one new pair rather than leaving the widget inert.
+            let idle = frames.draw(&view, vec![]);
+            let effects = consume_route_frame(&mut state, idle);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let fourth = frames.draw(&view, click_at(a));
+            let mut pair_effects = consume_route_frame(&mut state, fourth);
+            if view.navigation.standard_refresh_pending {
+                context.revision = std::num::NonZeroU64::new(13).unwrap();
+                assert!(state.publish_standard_view(
+                    route_target(0).owner,
+                    7,
+                    ViewReply {
+                        context: context.clone(),
+                        descriptor: renderer_route(grid, 3),
+                    }
+                ));
+                if let Some(effect) = state.take_standard_activation() {
+                    pair_effects.push(effect);
+                }
+            }
+            assert!(matches!(
+                pair_effects.as_slice(),
+                [crikey_ui::UiEffect::ExecuteStandard { owner, executable, .. }]
+                    if owner == &route_target(0).owner && executable.target == route_target(0)
+            ));
+            assert!(state.take_standard_activation().is_none());
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let repaint = frames.draw(&view, vec![]);
+            let effects = consume_route_frame(&mut state, repaint);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
         }
     }
 }
@@ -8904,7 +8948,8 @@ fn standard_pointer_back_rejects_late_departed_viewport_before_reopen_reply() {
         let paint = frames.settle_model(&mut state, &mut b);
         let b_scroll = state.navigation_restoration().scroll;
         assert_ne!(saved, b_scroll);
-        let back = position_of(&paint, "Back  Esc") + egui::vec2(4.0, 4.0);
+        // The native button paints its label and compiled shortcut separately.
+        let back = position_of(&paint, "Back") + egui::vec2(4.0, 4.0);
         let clicked = frames.draw(&b, click_at(back));
         let back_index = clicked
             .commands

@@ -5363,7 +5363,7 @@ mod tests {
                     let _ = wake.send(());
                 },
             );
-            let activation = settings::configured_hotkey(None);
+            let activation = crikey_app::launcher_settings::configured_hotkey(None);
             let mut inputs = HotkeyInputs::new(&search);
             inputs.reconcile(
                 &hotkeys,
@@ -5377,6 +5377,8 @@ mod tests {
                 search.command_preferences_store(),
                 None,
                 directories,
+                Vec::new(),
+                None,
                 Vec::new(),
                 move || {
                     let _ = preference_wake.send(());
@@ -5487,7 +5489,7 @@ mod tests {
             let scratch = Scratch::new("launcher-healthy-startup");
             let directories = hotkey_test_directories(&scratch);
             let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
-            let activation = settings::configured_hotkey(Some(&config));
+            let activation = crikey_app::launcher_settings::configured_hotkey(Some(&config));
             let key = crikey_platform::Accelerator::parse(&activation)
                 .unwrap()
                 .canonical();
@@ -5530,6 +5532,8 @@ mod tests {
                 search.command_preferences_store(),
                 Some(config),
                 directories,
+                Vec::new(),
+                None,
                 Vec::new(),
                 move || {
                     let _ = preference_wake.send(());
@@ -5639,7 +5643,7 @@ mod tests {
         )
         .unwrap();
         let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
-        let activation = settings::configured_hotkey(Some(&config));
+        let activation = crikey_app::launcher_settings::configured_hotkey(Some(&config));
         let key = crikey_platform::Accelerator::parse(&activation)
             .unwrap()
             .canonical();
@@ -5665,6 +5669,8 @@ mod tests {
             search.command_preferences_store(),
             Some(config),
             directories,
+            Vec::new(),
+            None,
             Vec::new(),
             move || {
                 let _ = preference_wake.send(());

@@ -242,31 +242,6 @@ pub(crate) fn retained_bytes<'a>(entries: impl Iterator<Item = &'a Entry>) -> us
         bytes += std::mem::size_of_val(entry.rows.as_ref()) + 2 * std::mem::size_of::<usize>();
         for row in entry.rows.iter() {
             bytes = bytes.saturating_add(row_retained_bytes(row, &mut allocations));
-            if let Some(crate::ResultSource {
-                kind: crate::ResultSourceKind::Publication(publication),
-                ..
-            }) = &row.source
-            {
-                if let Some(section) = &publication.section {
-                    let section_bytes = 2 * std::mem::size_of::<usize>()
-                        + std::mem::size_of_val(section.as_ref())
-                        + section.id.0.capacity()
-                        + section.label.capacity();
-                    if typed.charge_shared(section, section_bytes, 0).is_err() {
-                        return usize::MAX;
-                    }
-                }
-                let scope_bytes = 2 * std::mem::size_of::<usize>()
-                    + std::mem::size_of_val(publication.scopes.as_ref())
-                    + publication
-                        .scopes
-                        .iter()
-                        .map(|scope| scope.0.capacity())
-                        .sum::<usize>();
-                if typed.charge_shared(&publication.scopes, scope_bytes, 0).is_err() {
-                    return usize::MAX;
-                }
-            }
         }
     }
     if typed.charge(renderer_bytes, renderer_pixels).is_err() {
