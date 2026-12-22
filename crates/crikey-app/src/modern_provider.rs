@@ -6731,7 +6731,7 @@ class ViewIdleExitSuggestions(HeldExitSuggestions):
             }
             let positive_cancelled = Arc::new(AtomicBool::new(false));
             let positive_preview_guard = endpoint.gates[&owner]
-                .try_preview(Arc::clone(&positive_cancelled))
+                .try_preview(positive_cancelled.clone())
                 .unwrap();
             let Some(WorkerLifecycle::Live(mut worker)) = provider.pool.workers.remove(&key) else {
                 panic!("controlled origin must be live");

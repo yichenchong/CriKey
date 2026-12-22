@@ -6375,6 +6375,7 @@ fn main() {
             &page_owner,
             "parent",
             (800, 600),
+            &crikey_ui::appearance::ResolvedAppearance::default(),
         )
         .unwrap();
         let count = socket.recv(&mut bytes).unwrap();
@@ -6398,6 +6399,7 @@ fn main() {
             &page_owner,
             "budget",
             (800, 600),
+            &crikey_ui::appearance::ResolvedAppearance::default(),
         )
         .unwrap();
         let count = socket.recv(&mut bytes).unwrap();
@@ -6425,7 +6427,16 @@ fn main() {
             panic!("quota notice must not strand valid parent");
         };
         assert_eq!(page_id, "parent");
-        open_plugin_page(&mut search, &mut model, &mut web, &plugin, &page_id, (800, 600)).unwrap();
+        open_plugin_page(
+            &mut search,
+            &mut model,
+            &mut web,
+            &plugin,
+            &page_id,
+            (800, 600),
+            &crikey_ui::appearance::ResolvedAppearance::default(),
+        )
+        .unwrap();
         let count = socket.recv(&mut bytes).unwrap();
         assert_eq!(
             &bytes[..count],
