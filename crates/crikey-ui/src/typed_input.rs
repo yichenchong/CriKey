@@ -106,22 +106,31 @@ struct TypedInputBatch {
     enter_submit: bool,
     cancel: bool,
     changed: bool,
-    public_events: Vec<(egui::Id, Vec<egui::Event>)>,
+    public_events: Vec<(egui::Id, crate::native::NativeEventStream)>,
     owner: Option<usize>,
     external_focus: Option<egui::Id>,
 }
 
 /// egui indexes characters; the schema and retained-value budget bound UTF-8 bytes.
-struct BoundedTextBuffer<'a> {
+pub(crate) struct BoundedTextBuffer<'a> {
     text: &'a mut String,
     max_bytes: usize,
+    rejected: bool,
 }
 
 impl<'a> BoundedTextBuffer<'a> {
-    fn new(text: &'a mut String, max_bytes: usize) -> Self {
-        let mut buffer = Self { text, max_bytes };
+    pub(crate) fn new(text: &'a mut String, max_bytes: usize) -> Self {
+        let mut buffer = Self {
+            text,
+            max_bytes,
+            rejected: false,
+        };
         buffer.compact();
         buffer
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.rejected
     }
 
     fn compact(&mut self) {
@@ -155,6 +164,7 @@ impl egui::TextBuffer for BoundedTextBuffer<'_> {
             .checked_add(text.len())
             .filter(|bytes| *bytes <= self.max_bytes)
         else {
+            self.rejected = true;
             return 0;
         };
         let at = self.byte_index(character);
@@ -225,10 +235,31 @@ impl TypedEditor {
         // This is the only event-time owner scan. Private edits are applied
         // directly, public edits move to their owner's stream, and all pointer
         // events in the admitted prefix remain in raw input for real egui.
-        raw.events.retain_mut(|event| {
+        crate::native::route_native_input(context, &mut raw.events, |event, native_key| {
+            let exact = native_key.as_ref().map(|key| key.modifiers);
             if batch.enter_submit {
                 return false;
             }
+            let (plain_key, command_key) = match event {
+                egui::Event::Key { modifiers, .. } => (
+                    exact.map_or(modifiers.is_none(), |modifiers| {
+                        !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta
+                    }),
+                    exact.map_or(
+                        modifiers.matches_logically(egui::Modifiers::COMMAND),
+                        |modifiers| {
+                            !modifiers.alt
+                                && !modifiers.shift
+                                && if cfg!(target_os = "macos") {
+                                    modifiers.meta && !modifiers.ctrl
+                                } else {
+                                    modifiers.ctrl && !modifiers.meta
+                                }
+                        },
+                    ),
+                ),
+                _ => (false, false),
+            };
             match event {
                 egui::Event::Key {
                     key: egui::Key::Tab,
@@ -268,11 +299,10 @@ impl TypedEditor {
                 egui::Event::Key {
                     key: egui::Key::Enter | egui::Key::Space,
                     pressed: true,
-                    modifiers,
                     ..
                 } if !self.composing
                     && !popup_owned
-                    && modifiers.is_none()
+                    && plain_key
                     && batch.owner.is_some_and(|index| {
                         matches!(input.schema.fields[index].kind, FieldKind::Dropdown { .. })
                     }) =>
@@ -282,7 +312,6 @@ impl TypedEditor {
                 egui::Event::Key {
                     key: egui::Key::Enter,
                     pressed: true,
-                    modifiers,
                     ..
                 } => {
                     if self.composing {
@@ -294,10 +323,7 @@ impl TypedEditor {
                             FieldKind::Password { .. } | FieldKind::Text { multiline: false, .. }
                         )
                     });
-                    if !popup_owned
-                        && (modifiers.matches_logically(egui::Modifiers::COMMAND)
-                            || singleline && modifiers.is_none())
-                    {
+                    if !popup_owned && (command_key || singleline && plain_key) {
                         batch.enter_submit = true;
                         return false;
                     }
@@ -305,9 +331,8 @@ impl TypedEditor {
                 egui::Event::Key {
                     key: egui::Key::Escape,
                     pressed: true,
-                    modifiers,
                     ..
-                } if !popup_owned && !self.composing && !batch.ime_batch && modifiers.is_none() => {
+                } if !popup_owned && !self.composing && !batch.ime_batch && plain_key => {
                     batch.cancel = true;
                     return false;
                 }
@@ -337,9 +362,11 @@ impl TypedEditor {
                     let event = std::mem::replace(event, egui::Event::Copy);
                     if let Some((_, events)) = batch.public_events.iter_mut().find(|(owner, _)| *owner == id)
                     {
-                        events.push(event);
+                        events.push(event, native_key);
                     } else {
-                        batch.public_events.push((id, vec![event]));
+                        let mut events = crate::native::NativeEventStream::default();
+                        events.push(event, native_key);
+                        batch.public_events.push((id, events));
                     }
                     false
                 }
@@ -431,10 +458,11 @@ impl TypedEditor {
         self.fields.clear();
         ui.separator();
         for (index, field) in input.schema.fields.iter().enumerate() {
-            ui.label(if field.required {
-                format!("{} *", field.label)
-            } else {
-                field.label.clone()
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&field.label);
+                if field.required {
+                    ui.weak("*");
+                }
             });
             match &field.kind {
                 FieldKind::Text {
@@ -460,7 +488,8 @@ impl TypedEditor {
                             .find(|(owner, _)| *owner == id)
                             .map(|(_, events)| std::mem::take(events))
                             .unwrap_or_default();
-                        let has_events = !events.is_empty();
+                        let has_events = !events.events.is_empty();
+                        let previous_native = crate::native::swap_native_input(ui.ctx(), events.native);
                         let temporary_focus = has_events && owner_index != Some(index);
                         let previous_ime =
                             temporary_focus.then(|| ui.ctx().output_mut(|output| output.ime.take()));
@@ -481,16 +510,20 @@ impl TypedEditor {
                             // already removed before egui derived interactions.
                             let pointer = (has_events && owner_index != Some(index))
                                 .then(|| std::mem::take(&mut state.pointer));
-                            (std::mem::replace(&mut state.events, events), pointer)
+                            (std::mem::replace(&mut state.events, events.events), pointer)
                         });
-                        let response =
-                            ui.add(edit.id(id).hint_text(field.placeholder.as_deref().unwrap_or("")));
+                        let response = ui.add(
+                            edit.id(id)
+                                .desired_width(ui.available_width())
+                                .hint_text(field.placeholder.as_deref().unwrap_or("")),
+                        );
                         ui.input_mut(|state| {
                             state.events = remaining;
                             if let Some(pointer) = pointer {
                                 state.pointer = pointer;
                             }
                         });
+                        crate::native::swap_native_input(ui.ctx(), previous_native);
                         if let Some(ime) = previous_ime {
                             // Prefix editing must not replace the destination
                             // field's OS composition anchor with this field's.

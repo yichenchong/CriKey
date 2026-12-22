@@ -3172,6 +3172,105 @@ fn retained_navigation_counts_overallocated_icons_once_per_shared_allocation() {
 }
 
 #[test]
+fn referenced_shared_root_metadata_near_budget_keeps_settings_and_route_navigation_available() {
+    use crikey_core::result_presentation::{ScopeId, Section, SectionId};
+    use crikey_ui::{PublicationIdentity, ResultPublication, ResultSourceKind, ScopeChoice, ScopeIdentity};
+
+    let generation = Generation::from_raw(1);
+    let publication = PublicationIdentity::Suggestion {
+        generation,
+        producer: 17,
+    };
+    let scope = ScopeIdentity {
+        owner: PluginId("core".into()),
+        id: ScopeId("retained-scope".into()),
+        source: publication.clone(),
+    };
+    let scopes: Arc<[ScopeId]> = Arc::from([scope.id.clone()]);
+    let sections = (0..128)
+        .map(|index| {
+            Arc::new(Section {
+                id: SectionId(format!("section-{index}")),
+                label: format!("{index:03}{}", "s".repeat(8192 - 3)),
+            })
+        })
+        .collect::<Vec<_>>();
+    // Rows plus their bounded descriptions occupy 6.5 MiB. Referenced section
+    // metadata adds another MiB, shared by eight rows per section. Charging
+    // those same allocations again falsely crosses the existing 8 MiB limit.
+    let count = 1024;
+    let description_bytes =
+        13 * crikey_ui::navigation::MAX_NAVIGATION_BYTES / 16 / count - std::mem::size_of::<ResultRow>();
+    let rows = (0..count)
+        .map(|index| {
+            let mut result = row(&format!("item-{index}"));
+            result.description = "d".repeat(description_bytes);
+            result.source.as_mut().unwrap().kind = ResultSourceKind::Publication(ResultPublication {
+                identity: publication.clone(),
+                section: Some(sections[index / 8].clone()),
+                scopes: scopes.clone(),
+            });
+            result
+        })
+        .collect();
+    let mut model = LauncherViewModel::new();
+    model.activate();
+    model.restore_navigation_state(crikey_ui::NavigationRestoration {
+        query: "referenced metadata".into(),
+        scope: Some(scope.clone()),
+        ..Default::default()
+    });
+    model.begin_generation(generation);
+    model.set_root_presentation(
+        generation,
+        vec![ScopeChoice {
+            identity: scope.clone(),
+            label: "Retained scope".into(),
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    model.publish(generation, rows, false);
+    assert_eq!(
+        model.apply(UiCommand::ExecuteDefault),
+        Some(UiEffect::Execute {
+            owner: scope.owner.clone(),
+            item: ItemId("item-0".into()),
+            action: ActionId("run".into()),
+        }),
+        "the scoped publication must retain its admitted executable target"
+    );
+
+    model.open_settings(None);
+    assert!(
+        model.frame().unwrap().settings_open,
+        "valid referenced metadata must leave Settings reachable within the existing budget"
+    );
+    model.close_settings();
+    let restored = model.frame().unwrap();
+    assert_eq!(restored.query, "referenced metadata");
+    assert_eq!(restored.navigation.selected_scope.as_ref(), Some(&scope));
+    for index in [0, 7, 8, 1023] {
+        let source = restored.rows[index].source.as_ref().unwrap();
+        assert_eq!(source.owner, scope.owner);
+        assert_eq!(source.item, ItemId(format!("item-{index}")));
+        let ResultSourceKind::Publication(retained) = &source.kind else {
+            panic!("root publication provenance must survive Settings and Back");
+        };
+        assert_eq!(retained.identity, publication);
+        assert_eq!(retained.scopes.as_ref(), scopes.as_ref());
+        assert_eq!(
+            retained.section.as_ref().unwrap().as_ref(),
+            sections[index / 8].as_ref()
+        );
+    }
+    assert!(
+        model.open_page(web_page_surface()),
+        "another route must remain reachable after returning from Settings"
+    );
+}
+
+#[test]
 fn recall_picker_selects_a_bounded_submission_without_executing_it() {
     let mut model = LauncherViewModel::new();
     model.activate();

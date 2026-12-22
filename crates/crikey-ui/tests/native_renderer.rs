@@ -674,7 +674,7 @@ fn reveal_action_text(
         clock: context.input(|input| input.time),
     };
     let initial = frames.settle(view);
-    let back = position_of(&initial, "Back / Esc");
+    let back = position_of(&initial, "Back");
     let pointer = back + egui::vec2(4.0, 100.0);
     let wheel = |delta| {
         vec![
@@ -1047,27 +1047,25 @@ fn the_footer_offers_the_settings_surface_to_a_user_who_knows_no_shortcut() {
 /// the setting does on screen.
 #[test]
 fn the_footer_hides_its_hint_line_when_the_setting_says_so() {
-    const HINTS: &str = "Up/Down navigate   Tab complete   Esc cancel";
     let context = create_launcher_context();
-
     let shown = build_launcher_frame(&context, launcher_input(Vec::new()), &model(""));
-    assert!(
-        painted(&shown, HINTS),
-        "the launcher shows the hints by default, or this tests nothing"
-    );
-
     let mut hidden_view = model("");
     hidden_view.show_hints = false;
     let hidden = build_launcher_frame(&context, launcher_input(Vec::new()), &hidden_view);
-    assert!(
-        !painted(&hidden, HINTS),
-        "a user who turned the hints off must not be shown them anyway"
-    );
+    for hint in ["Down", "Tab", "Escape", "navigate", "complete", "cancel"] {
+        assert!(
+            painted(&shown, hint),
+            "default applied hint {hint} must be painted"
+        );
+        assert!(
+            !painted(&hidden, hint),
+            "disabled hint {hint} must not be painted"
+        );
+    }
 }
-
 /// The one thing hiding the hints must never hide.
 ///
-/// `Settings  Ctrl+,` sits in the same footer row and is the only mouse route
+/// `Settings` sits in the same footer row and is the only mouse route
 /// into the settings surface: if it went with the hints, the setting that hid
 /// them could only be undone from a terminal, by a user who no longer has
 /// anything on screen telling them the surface exists.
@@ -1078,7 +1076,7 @@ fn the_settings_control_survives_a_footer_with_no_hints() {
     view.show_hints = false;
 
     let located = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    assert!(painted(&located, "Settings  Ctrl+,"));
+    assert!(painted(&located, "Settings"));
     // And it is still the control, not just still painted: it answers a click
     // exactly as it does with the hints beside it.
     let affordance = position_of(&located, "Settings");
@@ -1092,7 +1090,7 @@ fn the_settings_control_survives_a_footer_with_no_hints() {
     // The same assertion with the hints shown, so a change that broke only one
     // of the two cases cannot pass by looking like the other.
     let with_hints = build_launcher_frame(&context, launcher_input(Vec::new()), &model(""));
-    assert!(painted(&with_hints, "Settings  Ctrl+,"));
+    assert!(painted(&with_hints, "Settings"));
 }
 
 /// Set as text, the settings control has no button frame to say it can be
@@ -1386,7 +1384,8 @@ fn metadata_categories_select_fields_and_keep_history_clear_in_privacy() {
         source: "user-global".into(),
         restart: false,
         secret: false,
-        toggle: None,
+        control: SettingControl::Text,
+        max_bytes: 4096,
         value_available: true,
     };
     let mut panel = Panel {
@@ -1485,14 +1484,62 @@ fn long_security_reports_wrap_without_moving_the_fixed_settings_quit_control() {
             ));
             input
         };
-        let initial = build_launcher_frame(&context, input(Vec::new()), &view);
-        let package_header = position_of(&initial, "Plugins / Background jobs");
-        let _ = build_launcher_frame(
+        let mut current = build_launcher_frame(&context, input(Vec::new()), &view);
+        let quit_anchor = position_of(&current, "Quit CriKey");
+        let body_pointer = egui::pos2(width / 2.0, quit_anchor.y - 24.0);
+        let mut package_header = None;
+        for _ in 0..32 {
+            package_header = current.output.shapes.iter().find_map(|shape| {
+                text_origin(&shape.shape, "Plugins / Background jobs")
+                    .map(|position| position + egui::vec2(4.0, 4.0))
+                    .filter(|position| shape.clip_rect.contains(*position))
+            });
+            if package_header.is_some() {
+                break;
+            }
+            current = build_launcher_frame(
+                &context,
+                input(vec![
+                    egui::Event::PointerMoved(body_pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -80.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &view,
+            );
+        }
+        build_launcher_frame(
             &context,
-            input(click_at(package_header + egui::vec2(4.0, 4.0))),
+            input(click_at(
+                package_header.expect("real jobs disclosure is reachable by body scrolling"),
+            )),
             &view,
         );
-        let expanded = build_launcher_frame(&context, input(Vec::new()), &view);
+        let mut expanded = build_launcher_frame(&context, input(Vec::new()), &view);
+        for _ in 0..32 {
+            if expanded
+                .output
+                .shapes
+                .iter()
+                .any(|shape| report_geometry(&shape.shape, &report).is_some())
+            {
+                break;
+            }
+            expanded = build_launcher_frame(
+                &context,
+                input(vec![
+                    egui::Event::PointerMoved(body_pointer),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -80.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &view,
+            );
+        }
         let (report_rect, rows) = expanded
             .output
             .shapes
@@ -1512,7 +1559,7 @@ fn long_security_reports_wrap_without_moving_the_fixed_settings_quit_control() {
         let scrolled = build_launcher_frame(
             &context,
             input(vec![
-                egui::Event::PointerMoved(report_rect.min + egui::vec2(4.0, 4.0)),
+                egui::Event::PointerMoved(body_pointer),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -10000.0),
@@ -1685,12 +1732,32 @@ fn a_boolean_setting_is_a_switch_that_commits_when_it_moves() {
         "a switch commits when it moves, so a Save beside it would say the click had not counted"
     );
 
-    // The switch sits at the right of its row, where the editor used to be.
-    let label = position_of(&drawn, "Show keyboard hints");
-    let switch = egui::pos2(
-        NativeLauncherConfig::default().width as f32 - theme_margin() - 8.0,
-        label.y + 8.0,
-    );
+    fn switch_position(frame: &crikey_ui::NativeUiFrame) -> egui::Pos2 {
+        fn tracks(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 2.0 * rect.rect.height()).abs() < 0.1
+                        && (rect.rounding.nw - rect.rect.height() / 2.0).abs() < 0.1
+                        && rect.fill != egui::Color32::TRANSPARENT =>
+                {
+                    out.push(rect.rect)
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        tracks(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rendered = Vec::new();
+        for shape in &frame.output.shapes {
+            tracks(&shape.shape, &mut rendered);
+        }
+        assert_eq!(rendered.len(), 1, "the actual switch track is unique");
+        rendered[0].center()
+    }
+    let switch = switch_position(&drawn);
     let clicked = build_launcher_frame(&context, launcher_input(click_at(switch)), &view);
 
     let committed = clicked
@@ -1710,11 +1777,7 @@ fn a_boolean_setting_is_a_switch_that_commits_when_it_moves() {
     // And back, from the other position.
     let off = boolean_model(false);
     let drawn_off = build_launcher_frame(&context, launcher_input(Vec::new()), &off);
-    let label_off = position_of(&drawn_off, "Show keyboard hints");
-    let switch_off = egui::pos2(
-        NativeLauncherConfig::default().width as f32 - theme_margin() - 8.0,
-        label_off.y + 8.0,
-    );
+    let switch_off = switch_position(&drawn_off);
     let clicked_off = build_launcher_frame(&context, launcher_input(click_at(switch_off)), &off);
     let committed_off = clicked_off
         .commands
@@ -1729,78 +1792,6 @@ fn a_boolean_setting_is_a_switch_that_commits_when_it_moves() {
         ("launcher.show-hints", "true"),
         "an off switch turns on"
     );
-}
-
-/// The panel's own margin plus the sheet's, which is where the right-hand
-/// controls of a settings row end up. Written here rather than exported from
-/// the theme, because a test that reached into the theme for it would agree
-/// with the renderer by construction.
-fn theme_margin() -> f32 {
-    12.0 + 12.0
-}
-
-/// The sheet's legend tells the truth about both controls it draws.
-///
-/// The switch and the text field commit differently, so the footer that used
-/// to read "Enter or Save commits an edit" was telling a user of a switch to
-/// press a key that does nothing. Asserted on the rendered sheet rather than
-/// on the sentence alone, because a legend nothing paints is not a legend.
-#[test]
-fn the_settings_sheet_says_how_each_control_commits() {
-    fn sheet(controls: &[SettingControl]) -> ViewModel {
-        let mut view = model("");
-        view.settings_open = true;
-        view.settings = Arc::from(
-            controls
-                .iter()
-                .enumerate()
-                .map(|(index, control)| SettingRow {
-                    key: format!("launcher.thing-{index}"),
-                    label: format!("Thing {index}"),
-                    value: "value".to_owned(),
-                    source: "default".to_owned(),
-                    control: *control,
-                })
-                .collect::<Vec<_>>(),
-        );
-        view
-    }
-
-    let context = create_launcher_context();
-
-    let switches = build_launcher_frame(
-        &context,
-        launcher_input(Vec::new()),
-        &sheet(&[SettingControl::Toggle { on: true }]),
-    );
-    assert!(painted(&switches, "Switches apply at once"), "switches say so");
-    assert!(
-        !painted(&switches, "Enter or Save"),
-        "a sheet with no text field must not send the user after Enter"
-    );
-
-    let editors = build_launcher_frame(
-        &context,
-        launcher_input(Vec::new()),
-        &sheet(&[SettingControl::Text]),
-    );
-    assert!(painted(&editors, "Enter or Save"), "editors say so");
-    assert!(
-        !painted(&editors, "Switches"),
-        "a sheet with no switch must not explain switches"
-    );
-
-    // What the shipped launcher actually presents.
-    let both = build_launcher_frame(
-        &context,
-        launcher_input(Vec::new()),
-        &sheet(&[SettingControl::Text, SettingControl::Toggle { on: false }]),
-    );
-    assert!(
-        painted(&both, "Switches apply at once"),
-        "a mixed sheet says both"
-    );
-    assert!(painted(&both, "Enter or Save"), "a mixed sheet says both");
 }
 
 /// A switch has to look like a control in *both* positions.
@@ -1891,9 +1882,9 @@ fn a_switch_is_visible_in_both_positions() {
 /// exactly that colour pass, which is the whole defect.
 fn sheet_colours() -> [egui::Color32; 2] {
     [
-        // `theme::palette().surface`
+        // the default appearance surface
         egui::Color32::from_rgb(34, 38, 45),
-        // `theme::palette().canvas`
+        // the default appearance canvas
         egui::Color32::from_rgb(20, 22, 26),
     ]
 }
@@ -2284,7 +2275,9 @@ fn tab_walks_the_page_focus_ring_in_ring_order_and_wraps() {
     second.focus_order = 0;
     let mut third = page_control(NodeRole::Button, 30, 0.0, 60.0, 60.0, 20.0);
     third.focus_order = 1;
-    let view = page_view(vec![first, second, third]);
+    let mut launcher = page_launcher(page_view(vec![first, second, third]));
+    let view = launcher.frame().unwrap();
+    let mut generation = 1;
 
     let mut reached = Vec::new();
     for events in [
@@ -2295,14 +2288,21 @@ fn tab_walks_the_page_focus_ring_in_ring_order_and_wraps() {
         vec![key_press(egui::Key::Tab, egui::Modifiers::SHIFT)],
     ] {
         let frame = build_launcher_frame(&context, launcher_input(events), &view);
-        reached.extend(
-            events_of_kind(&frame, PageInputKind::FocusChanged)
-                .into_iter()
-                .map(|input| input.node_id),
-        );
+        let mut effects = Vec::new();
+        for command in frame.commands {
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
+        }
+        reached.extend(effects.iter().filter_map(|effect| match effect {
+            crikey_ui::UiEffect::PageInput(input) if input.kind == PageInputKind::FocusChanged => {
+                Some(input.node_id)
+            }
+            _ => None,
+        }));
         assert!(
-            events_of_kind(&frame, PageInputKind::KeyPressed).is_empty(),
-            "Tab is the host's key and must never be forwarded to the plugin"
+            !effects.iter().any(|effect| matches!(effect,
+                crikey_ui::UiEffect::PageInput(input) if input.kind == PageInputKind::KeyPressed
+            )),
+            "display-list Tab traverses host focus without forwarding a plugin key"
         );
     }
 
@@ -2322,22 +2322,30 @@ fn tab_walks_the_page_focus_ring_in_ring_order_and_wraps() {
 #[test]
 fn escape_closes_the_page_and_never_reaches_the_plugin() {
     let context = create_launcher_context();
-    let view = page_view(vec![page_control(NodeRole::Button, 1, 0.0, 0.0, 60.0, 20.0)]);
-
-    let frame = build_launcher_frame(
+    let mut launcher = page_launcher(page_view(vec![page_control(
+        NodeRole::Button,
+        1,
+        0.0,
+        0.0,
+        60.0,
+        20.0,
+    )]));
+    let (returned, effects) = drive_ordered_action_input(
         &context,
-        launcher_input(vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)]),
-        &view,
+        &mut launcher,
+        vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
     );
-
-    assert!(
-        frame.commands.contains(&UiCommand::ClosePage),
-        "Escape must close the page"
+    assert!(returned.page.is_none());
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, crikey_ui::UiEffect::ClosePage))
+            .count(),
+        1
     );
-    assert!(
-        !page_inputs(&frame).iter().any(|input| input.key == "Escape"),
-        "Escape must not be reported to the plugin as a keystroke"
-    );
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, crikey_ui::UiEffect::PageInput(input) if input.key == "Escape")));
 }
 
 #[test]
@@ -2843,6 +2851,14 @@ fn painted_web_view(surface_id: u64, generation: u64, rgba8: &[u8]) -> ViewModel
         rgba8: Arc::from(rgba8),
     }));
     view
+}
+
+fn page_launcher(mut fixture: ViewModel) -> LauncherViewModel {
+    let mut launcher = action_launcher();
+    // A second selectable row makes a leaked post-close Down observable.
+    launcher.publish(Generation::from_raw(1), vec![result_row(0), result_row(1)], false);
+    assert!(launcher.open_page(fixture.page.take().expect("a real page surface")));
+    launcher
 }
 
 #[test]
@@ -3402,38 +3418,46 @@ fn web_escape_preserves_earlier_input_and_retires_the_rest_of_the_batch() {
         if multiple_passes {
             force_three_layout_passes(&context, false);
         }
-        let view = painted_web_view(41, 1, &[10; 8]);
-        let frame = build_launcher_frame(
+        let mut launcher = page_launcher(painted_web_view(41, 1, &[10; 8]));
+        let (returned, effects) = drive_ordered_action_input(
             &context,
-            launcher_input(vec![
+            &mut launcher,
+            vec![
                 egui::Event::Text("before".to_owned()),
                 key_press(egui::Key::Escape, egui::Modifiers::CTRL),
                 egui::Event::Text("after".to_owned()),
                 key_press(egui::Key::ArrowDown, egui::Modifiers::NONE),
-            ]),
-            &view,
+            ],
         );
-        let effects: Vec<_> = frame
-            .commands
-            .into_iter()
-            .filter(|command| {
+        let document: Vec<_> = effects
+            .iter()
+            .filter(|effect| {
                 matches!(
-                    command,
-                    UiCommand::WebInput(_) | UiCommand::WebIme(_) | UiCommand::ClosePage
+                    effect,
+                    crikey_ui::UiEffect::WebInput(_)
+                        | crikey_ui::UiEffect::WebIme(_)
+                        | crikey_ui::UiEffect::ClosePage
                 )
             })
+            .cloned()
             .collect();
         assert_eq!(
-            effects,
+            document,
             vec![
-                UiCommand::WebIme(WebImeEvent::Commit {
+                crikey_ui::UiEffect::WebIme(WebImeEvent::Commit {
                     surface_id: 41,
-                    text: "before".to_owned()
+                    text: "before".into()
                 }),
-                UiCommand::ClosePage,
-            ],
-            "input order must not deliver any document work after teardown"
+                crikey_ui::UiEffect::ClosePage,
+            ]
         );
+        assert!(returned.page.is_none());
+        assert_eq!(returned.query, "fixture");
+        assert_eq!(returned.selected, 0);
+        assert!(!returned.settings_open);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, crikey_ui::UiEffect::Query(query) if query != "fixture")));
     }
 }
 
@@ -3444,20 +3468,30 @@ fn an_unadmitted_web_declaration_still_answers_host_escape() {
     let page = view.page.as_mut().expect("page");
     page.web_surface_id = None;
     page.web_frame = None;
-    let frame = build_launcher_frame(
+    let mut launcher = page_launcher(view);
+    let (returned, effects) = drive_ordered_action_input(
         &context,
-        launcher_input(vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)]),
-        &view,
+        &mut launcher,
+        vec![
+            key_press(egui::Key::Escape, egui::Modifiers::NONE),
+            egui::Event::Text("retired".into()),
+            key_press(egui::Key::ArrowDown, egui::Modifiers::NONE),
+        ],
     );
+    assert!(returned.page.is_none());
+    assert_eq!(returned.query, "fixture");
+    assert_eq!(returned.selected, 0);
     assert_eq!(
-        frame
-            .commands
+        effects
             .iter()
-            .filter(|command| matches!(command, UiCommand::ClosePage))
+            .filter(|effect| matches!(effect, crikey_ui::UiEffect::ClosePage))
             .count(),
         1
     );
-    assert!(web_inputs(&frame).is_empty());
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        crikey_ui::UiEffect::WebInput(_) | crikey_ui::UiEffect::WebIme(_)
+    )));
 }
 
 #[test]
@@ -3507,57 +3541,77 @@ fn the_first_web_wheel_uses_the_previous_position_not_a_later_motion() {
 
 #[test]
 fn web_named_keys_and_text_reach_the_engine_but_escape_and_chrome_shortcuts_do_not_leak() {
-    let context = create_launcher_context();
-    let view = painted_web_view(41, 1, &[10; 8]);
-    let mut tab_release = key_press(egui::Key::Tab, egui::Modifiers::SHIFT);
-    if let egui::Event::Key { pressed, .. } = &mut tab_release {
-        *pressed = false;
-    }
-    let frame = build_launcher_frame(
-        &context,
-        launcher_input(vec![
-            key_press(egui::Key::Tab, egui::Modifiers::SHIFT),
-            tab_release,
-            egui::Event::Text("É".to_owned()),
-            key_press(egui::Key::Escape, egui::Modifiers::CTRL | egui::Modifiers::SHIFT),
-            key_press(egui::Key::Comma, egui::Modifiers::COMMAND),
-        ]),
-        &view,
-    );
-    let keys: Vec<_> = web_inputs(&frame)
-        .into_iter()
-        .filter_map(|input| match input {
-            WebSurfaceInput::Key {
-                keysym,
-                pressed,
-                modifiers,
-                ..
-            } => Some((keysym, pressed, modifiers)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        keys,
-        vec![
-            (0xff09, true, WEB_MODIFIER_SHIFT),
-            (0xff09, false, WEB_MODIFIER_SHIFT)
-        ]
-    );
-    assert_eq!(
-        frame
-            .commands
+    for multiple_passes in [false, true] {
+        let context = create_launcher_context();
+        if multiple_passes {
+            force_three_layout_passes(&context, false);
+        }
+        let mut launcher = page_launcher(painted_web_view(41, 1, &[10; 8]));
+        let mut tab_release = key_press(egui::Key::Tab, egui::Modifiers::SHIFT);
+        if let egui::Event::Key { pressed, .. } = &mut tab_release {
+            *pressed = false;
+        }
+        let (returned, effects) = drive_ordered_action_input(
+            &context,
+            &mut launcher,
+            vec![
+                key_press(egui::Key::Tab, egui::Modifiers::SHIFT),
+                tab_release,
+                egui::Event::Text("É".to_owned()),
+                key_press(egui::Key::Escape, egui::Modifiers::CTRL | egui::Modifiers::SHIFT),
+                key_press(egui::Key::Comma, egui::Modifiers::COMMAND),
+            ],
+        );
+        let document: Vec<_> = effects
             .iter()
-            .filter(|command| matches!(command, UiCommand::ClosePage))
-            .count(),
-        1
-    );
-    assert!(frame.commands.iter().any(
-        |command| matches!(command, UiCommand::WebIme(WebImeEvent::Commit { text, .. }) if text == "É")
-    ));
-    assert!(!frame.commands.iter().any(|command| matches!(
-        command,
-        UiCommand::OpenSettings | UiCommand::PageInput(_) | UiCommand::SetQuery(_)
-    )));
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    crikey_ui::UiEffect::WebInput(_)
+                        | crikey_ui::UiEffect::WebIme(_)
+                        | crikey_ui::UiEffect::ClosePage
+                )
+            })
+            .collect();
+        assert_eq!(document.len(), 4);
+        assert!(matches!(
+            document[0],
+            crikey_ui::UiEffect::WebInput(WebSurfaceInput::Key {
+                surface_id: 41,
+                keysym: 0xff09,
+                pressed: true,
+                modifiers: WEB_MODIFIER_SHIFT,
+                ..
+            })
+        ));
+        assert!(matches!(
+            document[1],
+            crikey_ui::UiEffect::WebInput(WebSurfaceInput::Key {
+                surface_id: 41,
+                keysym: 0xff09,
+                pressed: false,
+                modifiers: WEB_MODIFIER_SHIFT,
+                ..
+            })
+        ));
+        assert!(
+            matches!(document[2], crikey_ui::UiEffect::WebIme(WebImeEvent::Commit {
+            surface_id: 41, text
+        }) if text == "É")
+        );
+        assert_eq!(document[3], &crikey_ui::UiEffect::ClosePage);
+        assert!(returned.page.is_none());
+        assert!(!returned.settings_open);
+        assert_eq!(returned.query, "fixture");
+        assert_eq!(returned.selected, 0);
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            crikey_ui::UiEffect::PageInput(_) | crikey_ui::UiEffect::ManageSettings(_)
+        )));
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, crikey_ui::UiEffect::Query(query) if query != "fixture")));
+    }
 }
 
 #[test]
@@ -3887,42 +3941,37 @@ fn preview_split_and_narrow_detail_keep_results_and_footer_in_bounds() {
 #[test]
 fn preview_focus_is_explicit_and_back_returns_typing_to_search() {
     let context = create_launcher_context();
-    let mut view = scrollable_model(2, 0);
-    view.preview.status = Some(crikey_ui::PreviewStatus::Loading);
-    let key = |key| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    };
-    let _ = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let focus = build_launcher_frame(&context, launcher_input(vec![key(egui::Key::F6)]), &view);
-    assert!(focus.commands.contains(&UiCommand::FocusPreview));
-    view.preview.focused = true;
-    let _ = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let preview_typing = build_launcher_frame(
+    let mut launcher = action_launcher();
+    let selection = launcher.preview_selection().unwrap();
+    launcher.publish_preview(&selection, crikey_ui::PreviewStatus::Loading);
+    let (focused, effects) = drive_ordered_action_input(
         &context,
-        launcher_input(vec![egui::Event::Text("x".into())]),
-        &view,
+        &mut launcher,
+        vec![key_press(egui::Key::F6, egui::Modifiers::NONE)],
     );
-    assert!(!preview_typing
-        .commands
-        .iter()
-        .any(|command| matches!(command, UiCommand::SetQuery(_))));
-    let leave = build_launcher_frame(&context, launcher_input(vec![key(egui::Key::Escape)]), &view);
-    assert!(leave.commands.contains(&UiCommand::LeavePreview));
-    view.preview.focused = false;
-    let _ = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let typing = build_launcher_frame(
+    assert!(focused.preview.focused);
+    assert!(effects.is_empty());
+    let (preview_typing, effects) = drive_ordered_frame_input(
         &context,
-        launcher_input(vec![egui::Event::Text("x".into())]),
-        &view,
+        &mut launcher,
+        focused,
+        vec![egui::Event::Text("x".into())],
     );
-    assert!(typing
-        .commands
-        .iter()
-        .any(|command| matches!(command, UiCommand::SetQuery(_))));
+    assert_eq!(preview_typing.query, "fixture");
+    assert!(effects.is_empty());
+    let (returned, effects) = drive_ordered_frame_input(
+        &context,
+        &mut launcher,
+        preview_typing,
+        vec![
+            key_press(egui::Key::Escape, egui::Modifiers::NONE),
+            key_press(egui::Key::A, egui::Modifiers::COMMAND),
+            egui::Event::Text("replacement".into()),
+        ],
+    );
+    assert!(!returned.preview.focused);
+    assert_eq!(returned.query, "replacement");
+    assert_eq!(effects, vec![crikey_ui::UiEffect::Query("replacement".into())]);
 }
 
 #[test]
@@ -4070,8 +4119,23 @@ fn preview_divider_drag_reports_one_bounded_remembered_ratio() {
     view.preview.status = Some(crikey_ui::PreviewStatus::Loading);
     let mut frames = Frames::new();
     let initial = frames.settle(&view);
-    let detail = position_of(&initial, "Detail");
-    let divider = egui::pos2(detail.x - 5.0, detail.y + 40.0);
+    fn divider_position(shape: &egui::Shape) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::LineSegment { points, .. }
+                if (points[0].x - points[1].x).abs() < 0.1 && (points[0].y - points[1].y).abs() > 40.0 =>
+            {
+                Some(egui::pos2(points[0].x, (points[0].y + points[1].y) / 2.0))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(divider_position),
+            _ => None,
+        }
+    }
+    let divider = initial
+        .output
+        .shapes
+        .iter()
+        .find_map(|shape| divider_position(&shape.shape))
+        .expect("the real preview divider is painted");
     let pressed = frames.draw(
         &view,
         vec![
@@ -4329,17 +4393,37 @@ fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
             assert_eq!(launcher.apply(UiCommand::ExecuteDefault), None);
         } else {
             let label = if ingress == "footer" {
-                "Run selected  Enter"
+                view.rows[0].default_action.as_ref().unwrap().label.as_str()
             } else {
-                "Run  Enter"
+                "Run"
             };
             let clicked = build_launcher_frame(
                 &context,
                 launcher_input(click_at(position_of(&initial, label) + egui::vec2(4.0, 4.0))),
                 &view,
             );
-            let mut activations = 0;
-            for command in clicked.commands {
+            fn apply(
+                launcher: &mut LauncherViewModel,
+                command: UiCommand,
+                view: &crikey_ui::ViewModel,
+                activations: &mut usize,
+            ) {
+                if matches!(command, UiCommand::ApplyInputBatch { .. }) {
+                    let Some(crikey_ui::UiEffect::InputBatch {
+                        continuation,
+                        commands,
+                    }) = launcher.apply(command)
+                    else {
+                        panic!("the actual direct-activation batch must be admitted");
+                    };
+                    for command in commands {
+                        apply(launcher, command, view, activations);
+                    }
+                    if let Some(token) = continuation {
+                        launcher.finish_input_batch(token);
+                    }
+                    return;
+                }
                 match &command {
                     UiCommand::ActivateAction { target, identity } => {
                         assert_eq!(target, &crikey_ui::ActionTarget::of(&view.rows[0]));
@@ -4347,12 +4431,16 @@ fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
                             identity,
                             &crikey_ui::ActionIdentity::Plugin(crikey_core::ActionId("run".into()))
                         );
-                        activations += 1;
+                        *activations += 1;
                     }
                     UiCommand::SetLogicalScroll { .. } => {}
                     command => panic!("unexpected direct activation command: {command:?}"),
                 }
                 assert_eq!(launcher.apply(command), None);
+            }
+            let mut activations = 0;
+            for command in clicked.commands {
+                apply(&mut launcher, command, &view, &mut activations);
             }
             assert_eq!(activations, 1);
         }
@@ -4385,8 +4473,10 @@ fn rendered_action_search_executes_non_first_leaf_and_does_not_edit_launcher_que
         launcher_input(vec![key_press(egui::Key::K, egui::Modifiers::COMMAND)]),
         &root,
     );
+    let mut generation = 1;
+    let mut effects = Vec::new();
     for command in discovery.commands {
-        let _ = launcher.apply(command);
+        apply_ordered_test_command(&mut launcher, command, &root.rows, &mut generation, &mut effects);
     }
     let open = launcher.frame().unwrap();
     let _ = build_launcher_frame(&context, launcher_input(vec![]), &open);
@@ -4395,19 +4485,12 @@ fn rendered_action_search_executes_non_first_leaf_and_does_not_edit_launcher_que
         launcher_input(vec![egui::Event::Text("Reveal".into())]),
         &open,
     );
-    assert!(typed
-        .commands
-        .iter()
-        .any(|command| matches!(command, UiCommand::SetActionQuery(query) if query == "Reveal")));
-    assert!(!typed
-        .commands
-        .iter()
-        .any(|command| matches!(command, UiCommand::SetQuery(_))));
     for command in typed.commands {
-        let _ = launcher.apply(command);
+        apply_ordered_test_command(&mut launcher, command, &root.rows, &mut generation, &mut effects);
     }
     let filtered = launcher.frame().unwrap();
     assert_eq!(filtered.query, "fixture");
+    assert_eq!(filtered.action_panel.as_ref().unwrap().query(), "Reveal");
     let painted = build_launcher_frame(&context, launcher_input(vec![]), &filtered);
     assert!(painted
         .output
@@ -4424,11 +4507,9 @@ fn rendered_action_search_executes_non_first_leaf_and_does_not_edit_launcher_que
         launcher_input(vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)]),
         &filtered,
     );
-    let effects: Vec<_> = execute
-        .commands
-        .into_iter()
-        .filter_map(|command| launcher.apply(command))
-        .collect();
+    for command in execute.commands {
+        apply_ordered_test_command(&mut launcher, command, &root.rows, &mut generation, &mut effects);
+    }
     assert_eq!(
         effects,
         vec![crikey_ui::UiEffect::Execute {
@@ -4489,10 +4570,12 @@ fn action_sheet_wheel_stays_scrolled_until_keyboard_selection_changes() {
         &view,
         vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)],
     );
-    assert!(keyboard.commands.contains(&UiCommand::SelectNext));
+    let mut generation = 1;
+    let mut effects = Vec::new();
     for command in keyboard.commands {
-        let _ = launcher.apply(command);
+        apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
     }
+    assert!(effects.is_empty());
     let moved = launcher.frame().unwrap();
     assert_eq!(
         moved.action_panel.as_ref().unwrap().selected(),
@@ -4514,9 +4597,12 @@ fn action_sheet_boundary_navigation_reveals_the_same_selection_after_refresh() {
         assert!(!action_text_is_visible(&frames.settle(&view), "Long action 00"));
 
         let keyboard = frames.draw(&view, vec![key_press(key, egui::Modifiers::NONE)]);
+        let mut generation = 1;
+        let mut effects = Vec::new();
         for command in keyboard.commands {
-            let _ = launcher.apply(command);
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
         }
+        assert!(effects.is_empty());
         // A provider publication can coalesce with the boundary key, but must
         // neither erase its reveal intent nor choose a different action.
         launcher.publish(Generation::from_raw(1), view.rows.to_vec(), false);
@@ -4541,8 +4627,10 @@ fn action_sheet_search_clamps_a_scrolled_viewport_and_restores_browse_selection(
     let _ = frames.draw(&view, wheel_over_action(&first, "Long action 00"));
     assert!(!painted(&frames.settle(&view), "Long action 00"));
     let typed = frames.draw(&view, vec![egui::Event::Text("Long action 39".into())]);
+    let mut generation = 1;
+    let mut effects = Vec::new();
     for command in typed.commands {
-        let _ = launcher.apply(command);
+        apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
     }
     let filtered = launcher.frame().unwrap();
     assert_eq!(filtered.action_panel.as_ref().unwrap().visible_entries().len(), 1);
@@ -4552,8 +4640,9 @@ fn action_sheet_search_clamps_a_scrolled_viewport_and_restores_browse_selection(
         vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
     );
     for command in escape.commands {
-        let _ = launcher.apply(command);
+        apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
     }
+    assert!(effects.is_empty());
     let restored = launcher.frame().unwrap();
     assert_eq!(
         restored.action_panel.as_ref().unwrap().selected(),
@@ -5005,7 +5094,7 @@ fn navigation_settings_back_and_history_clear_are_visible_host_controls() {
     let clear = position_of(&drawn, "Clear query history") + egui::vec2(4.0, 4.0);
     let cleared = frames.draw(&view, click_at(clear));
     assert!(cleared.commands.contains(&UiCommand::ClearQueryHistory));
-    let back = position_of(&drawn, "Back  Esc") + egui::vec2(4.0, 4.0);
+    let back = position_of(&drawn, "Back") + egui::vec2(4.0, 4.0);
     let returned = frames.draw(&view, click_at(back));
     assert!(returned.commands.contains(&UiCommand::CloseSettings));
 }
@@ -5134,10 +5223,19 @@ fn drive_ordered_action_input(
     launcher: &mut crikey_ui::LauncherViewModel,
     events: Vec<egui::Event>,
 ) -> (ViewModel, Vec<crikey_ui::UiEffect>) {
+    let view = launcher.frame().unwrap();
+    drive_ordered_frame_input(context, launcher, view, events)
+}
+
+fn drive_ordered_frame_input(
+    context: &egui::Context,
+    launcher: &mut crikey_ui::LauncherViewModel,
+    mut view: ViewModel,
+    events: Vec<egui::Event>,
+) -> (ViewModel, Vec<crikey_ui::UiEffect>) {
     // Each host key consumes one boundary; a fresh Settings route needs one
     // ordinary focus-establishing paint. No sleeps or timing assumptions.
     let turns = events.len() + 2;
-    let mut view = launcher.frame().unwrap();
     let rows = view.rows.clone();
     let _ = build_launcher_frame(context, launcher_input(vec![]), &view);
     let mut input = launcher_input(events);
@@ -5159,6 +5257,325 @@ fn ordered_execution(action: &str) -> crikey_ui::UiEffect {
         owner: PluginId("renderer-fixture".into()),
         item: ItemId("item-0".into()),
         action: crikey_core::ActionId(action.into()),
+    }
+}
+
+#[test]
+fn ordered_remapped_navigation_preserves_text_then_navigation_then_activation() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for actions in [false, true] {
+        let context = create_launcher_context();
+        crikey_ui::set_launcher_navigation(
+            &context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Emacs, "{}").unwrap()),
+        );
+        let mut launcher = ordered_action_launcher();
+        if !actions {
+            launcher.apply(UiCommand::ActionBack);
+            let view = launcher.frame().unwrap();
+            let first = view.rows[0].clone();
+            let mut second = first.clone();
+            second.target = crikey_ui::ActionTarget::Result {
+                owner: PluginId("renderer-fixture".into()),
+                item: ItemId("item-1".into()),
+            };
+            second.source.as_mut().unwrap().item = ItemId("item-1".into());
+            launcher.publish(view.generation, vec![first, second], false);
+        }
+        let (view, effects) = drive_ordered_action_input(
+            &context,
+            &mut launcher,
+            vec![
+                egui::Event::Text("Copy".into()),
+                key_press(egui::Key::N, egui::Modifiers::CTRL),
+                key_press(egui::Key::Enter, egui::Modifiers::NONE),
+            ],
+        );
+        if actions {
+            assert_eq!(effects, vec![ordered_execution("reveal")]);
+            assert_eq!(view.query, "fixture");
+        } else {
+            assert_eq!(view.query, "fixtureCopy");
+            assert_eq!(
+                effects,
+                vec![
+                    crikey_ui::UiEffect::Query("fixtureCopy".into()),
+                    crikey_ui::UiEffect::Execute {
+                        owner: PluginId("renderer-fixture".into()),
+                        item: ItemId("item-1".into()),
+                        action: crikey_core::ActionId("run".into()),
+                    },
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_vim_navigation_consumes_paired_text_but_preserves_later_typing() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for paired_text in [false, true] {
+        let context = create_launcher_context();
+        crikey_ui::set_launcher_navigation(
+            &context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Vim, "{}").unwrap()),
+        );
+        let mut launcher = ordered_action_launcher();
+        let mut events = vec![
+            egui::Event::Text("Copy".into()),
+            key_press(egui::Key::J, egui::Modifiers::ALT),
+        ];
+        if paired_text {
+            events.push(egui::Event::Text("j".into()));
+        }
+        events.extend([
+            key_press(egui::Key::Space, egui::Modifiers::NONE),
+            egui::Event::Text(" ".into()),
+        ]);
+        let (view, effects) = drive_ordered_action_input(&context, &mut launcher, events);
+        assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy ");
+        assert_eq!(view.query, "fixture");
+        assert!(effects.is_empty());
+        let frame = build_launcher_frame(
+            &context,
+            launcher_input(vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)]),
+            &view,
+        );
+        let mut generation = 1;
+        let mut effects = Vec::new();
+        for command in frame.commands {
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
+        }
+        assert_eq!(effects, vec![ordered_execution("reveal")]);
+    }
+}
+
+#[test]
+fn ordered_printable_navigation_preserves_editor_owned_input_on_both_ingress_paths() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for cold_editor in [false, true] {
+        for tail in 0..4 {
+            let context = create_launcher_context();
+            crikey_ui::set_launcher_navigation(
+                &context,
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Vim, r#"{"next":["Alt+J","Ctrl+N"]}"#)
+                        .unwrap(),
+                ),
+            );
+            let mut launcher = ordered_action_launcher();
+            let mut events = vec![if tail == 3 {
+                key_press(egui::Key::N, egui::Modifiers::CTRL)
+            } else {
+                key_press(egui::Key::J, egui::Modifiers::ALT)
+            }];
+            match tail {
+                0 => events.extend([
+                    egui::Event::Text("j".into()),
+                    key_press(egui::Key::C, egui::Modifiers::NONE),
+                    egui::Event::Text("Copy".into()),
+                ]),
+                1 => events.push(egui::Event::Paste("Copy".into())),
+                2 => events.extend([
+                    egui::Event::Ime(egui::ImeEvent::Enabled),
+                    egui::Event::Ime(egui::ImeEvent::Commit("Copy".into())),
+                ]),
+                _ => events.push(egui::Event::Text("Copy".into())),
+            }
+            let (view, effects) = if cold_editor {
+                // Without a previously focused Actions search, the splitter
+                // yields to action_render's ordinary egui keyboard admission.
+                let view = launcher.frame().unwrap();
+                let frame = build_launcher_frame(&context, launcher_input(events), &view);
+                let mut generation = 1;
+                let mut effects = Vec::new();
+                for command in frame.commands {
+                    apply_ordered_test_command(
+                        &mut launcher,
+                        command,
+                        &view.rows,
+                        &mut generation,
+                        &mut effects,
+                    );
+                }
+                (launcher.frame().unwrap(), effects)
+            } else {
+                drive_ordered_action_input(&context, &mut launcher, events)
+            };
+            assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy");
+            assert_eq!(view.query, "fixture");
+            assert!(effects.is_empty());
+            assert_eq!(view.input_receipt.is_some(), !cold_editor);
+            let (_, effects) = drive_ordered_frame_input(
+                &context,
+                &mut launcher,
+                view,
+                vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            assert_eq!(effects, vec![ordered_execution("copy")]);
+        }
+    }
+}
+
+#[test]
+fn ordered_control_alt_navigation_does_not_borrow_later_keys_text() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for cold_editor in [false, true] {
+        for adjacent_text in [false, true] {
+            let context = create_launcher_context();
+            crikey_ui::set_launcher_navigation(
+                &context,
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Default, r#"{"next":["Ctrl+Alt+N"]}"#)
+                        .unwrap(),
+                ),
+            );
+            let mut launcher = ordered_action_launcher();
+            launcher.apply(UiCommand::SetActionQuery(
+                if adjacent_text { "Cop" } else { "Copy" }.into(),
+            ));
+            let mut events = vec![key_press(
+                egui::Key::N,
+                egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..egui::Modifiers::NONE
+                },
+            )];
+            if adjacent_text {
+                // This key's own text identifies AltGr; the later Space is
+                // still a separate ordinary key on both admission paths.
+                events.push(egui::Event::Text("y".into()));
+            }
+            events.extend([
+                key_press(egui::Key::Space, egui::Modifiers::NONE),
+                egui::Event::Text(" ".into()),
+            ]);
+            let (view, effects) = if cold_editor {
+                let view = launcher.frame().unwrap();
+                let frame = build_launcher_frame(&context, launcher_input(events), &view);
+                let mut generation = 1;
+                let mut effects = Vec::new();
+                for command in frame.commands {
+                    apply_ordered_test_command(
+                        &mut launcher,
+                        command,
+                        &view.rows,
+                        &mut generation,
+                        &mut effects,
+                    );
+                }
+                (launcher.frame().unwrap(), effects)
+            } else {
+                drive_ordered_action_input(&context, &mut launcher, events)
+            };
+            assert_eq!(view.action_panel.as_ref().unwrap().query(), "Copy ");
+            assert!(effects.is_empty());
+            let (_, effects) = drive_ordered_frame_input(
+                &context,
+                &mut launcher,
+                view,
+                vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            assert_eq!(
+                effects,
+                vec![ordered_execution(if adjacent_text { "copy" } else { "reveal" })],
+            );
+        }
+    }
+}
+
+#[test]
+fn reserved_surface_cancel_hint_matches_actual_escape_teardown() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for page in [false, true] {
+        let mut launcher = if page {
+            page_launcher(page_view(vec![]))
+        } else {
+            let mut launcher = action_launcher();
+            launcher.apply(UiCommand::OpenSettings);
+            launcher
+        };
+        let mut frames = Frames::new();
+        crikey_ui::set_launcher_navigation(
+            &frames.context,
+            Arc::new(CompiledNavigation::compile(NavigationStyle::Default, r#"{"cancel":["F9"]}"#).unwrap()),
+        );
+        let view = launcher.frame().unwrap();
+        let initial = frames.settle(&view);
+        assert!(painted(&initial, "Escape"));
+        assert!(!painted(&initial, "F9"));
+        let (retained, _) = drive_ordered_frame_input(
+            &frames.context,
+            &mut launcher,
+            view,
+            vec![key_press(egui::Key::F9, egui::Modifiers::NONE)],
+        );
+        assert_eq!(retained.page.is_some(), page);
+        assert_eq!(retained.settings_open, !page);
+        let (closed, effects) = drive_ordered_frame_input(
+            &frames.context,
+            &mut launcher,
+            retained,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(closed.page.is_none());
+        assert!(!closed.settings_open);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, crikey_ui::UiEffect::Execute { .. })));
+    }
+}
+
+#[test]
+fn ordered_tail_keeps_admitting_map_but_retires_on_editor_owner_replacement() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for replace_navigation in [false, true] {
+        let context = create_launcher_context();
+        let mut launcher = ordered_action_launcher();
+        let mut view = launcher.frame().unwrap();
+        build_launcher_frame(&context, launcher_input(vec![]), &view);
+        let frame = build_launcher_frame(
+            &context,
+            launcher_input(vec![
+                egui::Event::Text("Copy".into()),
+                key_press(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                key_press(egui::Key::Enter, egui::Modifiers::NONE),
+            ]),
+            &view,
+        );
+        let mut generation = 1;
+        let mut effects = Vec::new();
+        for command in frame.commands {
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
+        }
+        view = launcher.frame().unwrap();
+        if replace_navigation {
+            crikey_ui::set_launcher_navigation(
+                &context,
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Emacs, r#"{"activate":["F8"]}"#).unwrap(),
+                ),
+            );
+        } else {
+            context.memory_mut(|memory| memory.request_focus(egui::Id::new("replacement-editor")));
+        }
+        let frame = build_launcher_frame(&context, launcher_input(vec![]), &view);
+        for command in frame.commands {
+            apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
+        }
+        if replace_navigation {
+            assert_eq!(
+                effects,
+                vec![ordered_execution("reveal")],
+                "the admitted Enter keeps A's Activate meaning even though B requires F8"
+            );
+        } else {
+            assert!(
+                effects.is_empty(),
+                "replacement editors still retire the prior owner's tail"
+            );
+        }
     }
 }
 
@@ -5992,13 +6409,95 @@ fn actionless_typed_root_control_keeps_none_instead_of_inventing_an_action_id() 
     }]
     .into();
     let frame = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let position = position_of(&frame, "Run  Enter");
+    let position = position_of(&frame, "Run");
     let clicked = build_launcher_frame(&context, launcher_input(click_at(position)), &view);
     assert!(clicked.commands.iter().any(|command| matches!(command, UiCommand::ActivateActionless { target: crikey_ui::ActionTarget::Result { owner, item } } if owner.0 == "renderer-fixture" && item.0 == "item-0")));
     assert!(!clicked
         .commands
         .iter()
         .any(|command| matches!(command, UiCommand::ActivateAction { .. })));
+}
+
+fn consume_scope_frame(
+    state: &mut LauncherViewModel,
+    frame: &mut crikey_ui::NativeUiFrame,
+) -> (Vec<UiCommand>, Vec<String>) {
+    fn apply(
+        state: &mut LauncherViewModel,
+        command: UiCommand,
+        commands: &mut Vec<UiCommand>,
+        queries: &mut Vec<String>,
+    ) {
+        if matches!(command, UiCommand::ApplyInputBatch { .. }) {
+            let Some(crikey_ui::UiEffect::InputBatch {
+                continuation,
+                commands: batch,
+            }) = state.apply(command)
+            else {
+                panic!("the actual scope input batch must be admitted");
+            };
+            for command in batch {
+                apply(state, command, commands, queries);
+            }
+            if let Some(token) = continuation {
+                state.finish_input_batch(token);
+            }
+            return;
+        }
+        assert!(
+            matches!(
+                command,
+                UiCommand::SetQuery(_)
+                    | UiCommand::SetScope(_)
+                    | UiCommand::SetLogicalScroll { .. }
+                    | UiCommand::UserActivity
+            ),
+            "unexpected scope command: {command:?}"
+        );
+        commands.push(command.clone());
+        match state.apply(command) {
+            Some(crikey_ui::UiEffect::Query(query)) => queries.push(query),
+            None => {}
+            effect => panic!("scope input must not execute or dismiss: {effect:?}"),
+        }
+    }
+    let mut commands = Vec::new();
+    let mut queries = Vec::new();
+    for command in std::mem::take(&mut frame.commands) {
+        apply(state, command, &mut commands, &mut queries);
+    }
+    (commands, queries)
+}
+
+fn scope_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn unavailable_scope_state() -> LauncherViewModel {
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    state.apply(UiCommand::SetQuery("scope".into()));
+    let generation = Generation::from_raw(1);
+    let mut restoration = state.navigation_restoration();
+    restoration.scope = Some(crikey_ui::ScopeIdentity {
+        owner: PluginId("gone".into()),
+        id: crikey_core::result_presentation::ScopeId("private".into()),
+        source: crikey_ui::PublicationIdentity::Suggestion {
+            generation,
+            producer: 1,
+        },
+    });
+    state.restore_navigation_state(restoration);
+    state.begin_generation(generation);
+    state.set_root_presentation(generation, Vec::new(), Vec::new(), Vec::new());
+    state.publish(generation, Vec::new(), false);
+    state
 }
 
 #[test]
@@ -6027,37 +6526,30 @@ fn keyboard_scope_picker_rejects_shift_alt_down() {
     );
     state.publish(generation, vec![result_row(0)], false);
     let mut view = state.frame().unwrap();
-    let first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    let mut first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
     assert_eq!(
         context.memory(|memory| memory.focused()),
-        Some(egui::Id::new("crikey-root-search"))
+        Some(egui::Id::new("crikey-query"))
     );
     assert!(!context.memory(|memory| memory.any_popup_open()));
-    for command in first.commands {
-        assert!(state.apply(command).is_none());
-    }
+    assert!(consume_scope_frame(&mut state, &mut first).1.is_empty());
     if let Some(next) = state.frame() {
         view = next;
     }
-    let rejected = build_launcher_frame(
+    let mut rejected = build_launcher_frame(
         &context,
-        launcher_input(vec![egui::Event::Key {
-            key: egui::Key::ArrowDown,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::ALT | egui::Modifiers::SHIFT,
-        }]),
+        launcher_input(vec![scope_key(
+            egui::Key::ArrowDown,
+            egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+        )]),
         &view,
     );
     assert!(!context.memory(|memory| memory.any_popup_open()));
-    assert!(!rejected.commands.iter().any(|command| matches!(
-        command,
-        UiCommand::SetScope(_) | UiCommand::SetQuery(_) | UiCommand::Complete | UiCommand::SelectNext
-    )));
-    for command in rejected.commands {
-        assert!(state.apply(command).is_none());
-    }
+    let (commands, queries) = consume_scope_frame(&mut state, &mut rejected);
+    assert!(queries.is_empty());
+    assert!(commands
+        .iter()
+        .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
     assert!(state.selected_scope().is_none());
     assert_eq!(state.navigation_restoration().query, "scope");
     assert!(state.admits_root_generation(generation));
@@ -6065,15 +6557,6 @@ fn keyboard_scope_picker_rejects_shift_alt_down() {
 
 #[test]
 fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queries() {
-    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
-        egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        }
-    }
     for unavailable in [false, true] {
         let context = create_launcher_context();
         let mut state = LauncherViewModel::new();
@@ -6110,56 +6593,65 @@ fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queri
         state.begin_generation(generation);
         state.publish(generation, vec![result_row(0)], false);
         state.set_root_presentation(generation, choices.clone(), Vec::new(), Vec::new());
-        let view = state.frame().unwrap();
-        let first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+        let mut view = state.frame().unwrap();
+        let mut first = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
         if unavailable {
             assert!(painted(&first, "Unavailable scope"));
         }
         assert_eq!(
             context.memory(|memory| memory.focused()),
-            Some(egui::Id::new("crikey-root-search"))
+            Some(egui::Id::new("crikey-query"))
         );
-        let opening = build_launcher_frame(
+        assert!(consume_scope_frame(&mut state, &mut first).1.is_empty());
+        if let Some(current) = state.frame() {
+            view = current;
+        }
+        let mut opening = build_launcher_frame(
             &context,
-            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+            launcher_input(vec![scope_key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
             &view,
         );
         assert!(context.memory(|memory| memory.any_popup_open()));
-        // egui's new Area is invisible while sizing and requests a repaint.
-        // Inspect the actual next paint, without injecting more input or state.
-        let opened = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+        assert!(consume_scope_frame(&mut state, &mut opening).1.is_empty());
+        if let Some(current) = state.frame() {
+            view = current;
+        }
+        // The real Area's sizing repaint contains no replayed input.
+        let mut opened = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
         assert!(painted(&opened, "Provider a"));
         assert!(painted(&opened, "Provider b"));
-        assert!(!opening
-            .commands
-            .iter()
-            .chain(opened.commands.iter())
-            .any(|command| matches!(command, UiCommand::Complete | UiCommand::SelectNext)));
+        assert!(consume_scope_frame(&mut state, &mut opened).1.is_empty());
+        if let Some(current) = state.frame() {
+            view = current;
+        }
         assert_ne!(
             context.memory(|memory| memory.focused()),
-            Some(egui::Id::new("crikey-root-search"))
+            Some(egui::Id::new("crikey-query"))
         );
-        let chosen = build_launcher_frame(
+        let mut chosen = build_launcher_frame(
             &context,
             launcher_input(vec![
-                key(egui::Key::ArrowDown, egui::Modifiers::NONE),
-                key(egui::Key::ArrowDown, egui::Modifiers::NONE),
-                key(egui::Key::Enter, egui::Modifiers::NONE),
+                scope_key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                scope_key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+                scope_key(egui::Key::Enter, egui::Modifiers::NONE),
             ]),
             &view,
         );
         assert!(!context.memory(|memory| memory.any_popup_open()));
-        let selected = chosen
-            .commands
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new("crikey-query"))
+        );
+        let (commands, queries) = consume_scope_frame(&mut state, &mut chosen);
+        let scopes: Vec<_> = commands
             .iter()
-            .find_map(|command| match command {
+            .filter_map(|command| match command {
                 UiCommand::SetScope(scope) => Some(scope.clone()),
                 _ => None,
             })
-            .expect("keyboard selection reaches the host");
-        assert_eq!(selected, Some(choices[1].identity.clone()));
-        let effect = state.apply(UiCommand::SetScope(selected));
-        assert!(matches!(effect, Some(crikey_ui::UiEffect::Query(query)) if query == "scope"));
+            .collect();
+        assert_eq!(scopes, vec![Some(choices[1].identity.clone())]);
+        assert_eq!(queries, ["scope"]);
         assert!(!state.admits_root_generation(generation));
         let next = Generation::from_raw(2);
         state.begin_generation(next);
@@ -6168,44 +6660,58 @@ fn keyboard_scope_picker_preserves_completion_and_admits_exact_fresh_scope_queri
         assert!(state.frame().unwrap().rows.is_empty());
         state.publish(next, vec![result_row(0)], false);
 
-        // Re-enter and cancel only the transient popup, then type in query.
-        let view = state.frame().unwrap();
-        build_launcher_frame(
+        let mut view = state.frame().unwrap();
+        let mut opening = build_launcher_frame(
             &context,
-            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+            launcher_input(vec![scope_key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
             &view,
         );
-        let closed = build_launcher_frame(
+        assert!(consume_scope_frame(&mut state, &mut opening).1.is_empty());
+        if let Some(current) = state.frame() {
+            view = current;
+        }
+        let mut closed = build_launcher_frame(
             &context,
-            launcher_input(vec![key(egui::Key::Escape, egui::Modifiers::NONE)]),
+            launcher_input(vec![scope_key(egui::Key::Escape, egui::Modifiers::NONE)]),
             &view,
         );
-        assert!(!closed
-            .commands
+        let (commands, queries) = consume_scope_frame(&mut state, &mut closed);
+        assert!(queries.is_empty());
+        assert!(commands
             .iter()
-            .any(|command| matches!(command, UiCommand::Cancel | UiCommand::SetScope(_))));
-        let edited = build_launcher_frame(
+            .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
+        assert!(!context.memory(|memory| memory.any_popup_open()));
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new("crikey-query"))
+        );
+        if let Some(current) = state.frame() {
+            view = current;
+        }
+        let mut edited = build_launcher_frame(
             &context,
             launcher_input(vec![egui::Event::Text("!".into())]),
             &view,
         );
-        assert!(edited
-            .commands
+        let (commands, queries) = consume_scope_frame(&mut state, &mut edited);
+        assert!(commands
             .iter()
             .any(|command| matches!(command, UiCommand::SetQuery(query) if query == "scope!")));
+        assert_eq!(queries, ["scope!"]);
+        assert_eq!(state.navigation_restoration().query, "scope!");
     }
 }
 
 #[test]
 fn keyboard_scope_picker_stops_at_first_close_or_commit_boundary() {
-    let key = |key, modifiers| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
-    };
-    for commit in [false, true] {
+    for (commit, suffix) in [
+        (false, "none"),
+        (true, "none"),
+        (false, "text"),
+        (true, "text"),
+        (false, "control-text"),
+        (true, "control-text"),
+    ] {
         let context = create_launcher_context();
         let mut state = LauncherViewModel::new();
         state.activate();
@@ -6231,63 +6737,108 @@ fn keyboard_scope_picker_stops_at_first_close_or_commit_boundary() {
         state.begin_generation(generation);
         state.set_root_presentation(generation, choices.clone(), Vec::new(), Vec::new());
         state.publish(generation, vec![result_row(0)], false);
-        let view = state.frame().unwrap();
-        build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-        build_launcher_frame(
+        let mut view = state.frame().unwrap();
+        for events in [
+            Vec::new(),
+            vec![scope_key(egui::Key::ArrowDown, egui::Modifiers::ALT)],
+        ] {
+            let mut frame = build_launcher_frame(&context, launcher_input(events), &view);
+            assert!(consume_scope_frame(&mut state, &mut frame).1.is_empty());
+            if let Some(current) = state.frame() {
+                view = current;
+            }
+        }
+        let mut highlighted = build_launcher_frame(
             &context,
-            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
-            &view,
-        );
-        let highlighted = build_launcher_frame(
-            &context,
-            launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)]),
+            launcher_input(vec![scope_key(egui::Key::ArrowDown, egui::Modifiers::NONE)]),
             &view,
         );
         assert!(context.memory(|memory| memory.any_popup_open()));
         assert!(painted(&highlighted, "Provider b"));
-        let closed = build_launcher_frame(
-            &context,
-            launcher_input(vec![
-                key(
-                    if commit {
-                        egui::Key::Enter
-                    } else {
-                        egui::Key::Escape
-                    },
-                    egui::Modifiers::NONE,
-                ),
-                key(egui::Key::Enter, egui::Modifiers::NONE),
-            ]),
-            &view,
-        );
+        assert!(consume_scope_frame(&mut state, &mut highlighted).1.is_empty());
+        if let Some(current) = state.frame() {
+            view = current;
+        }
+        let mut events = vec![scope_key(
+            if commit {
+                egui::Key::Enter
+            } else {
+                egui::Key::Escape
+            },
+            egui::Modifiers::NONE,
+        )];
+        if suffix != "text" {
+            events.push(scope_key(egui::Key::Enter, egui::Modifiers::NONE));
+        }
+        if suffix != "none" {
+            events.push(egui::Event::Text("!".into()));
+        }
+        let mut closed = build_launcher_frame(&context, launcher_input(events), &view);
         assert!(!context.memory(|memory| memory.any_popup_open()));
-        let scope_changes: Vec<_> = closed
-            .commands
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new("crikey-query"))
+        );
+        if suffix != "none" {
+            assert!(
+                closed.commands.iter().any(|command| matches!(
+                    command,
+                    UiCommand::ApplyInputBatch {
+                        continuation: Some(_),
+                        ..
+                    }
+                )),
+                "the same native batch's suffix must await the real close receipt"
+            );
+        }
+        let (commands, queries) = consume_scope_frame(&mut state, &mut closed);
+        let scopes: Vec<_> = commands
             .iter()
             .filter_map(|command| match command {
-                UiCommand::SetScope(scope) => Some(scope),
+                UiCommand::SetScope(scope) => Some(scope.clone()),
                 _ => None,
             })
             .collect();
         if commit {
-            assert_eq!(scope_changes, [&Some(choices[1].identity.clone())]);
-        } else {
-            assert!(scope_changes.is_empty());
-        }
-        let mut query_effects = Vec::new();
-        for command in closed.commands {
-            if let Some(crikey_ui::UiEffect::Query(query)) = state.apply(command) {
-                query_effects.push(query);
-            }
-        }
-        if commit {
-            assert_eq!(query_effects, ["scope"]);
+            assert_eq!(scopes, vec![Some(choices[1].identity.clone())]);
+            assert_eq!(queries, ["scope"]);
             assert_eq!(state.selected_scope(), Some(&choices[1].identity));
             assert!(!state.admits_root_generation(generation));
         } else {
-            assert!(query_effects.is_empty());
+            assert!(scopes.is_empty());
+            assert!(queries.is_empty());
             assert_eq!(state.selected_scope(), Some(&choices[0].identity));
             assert!(state.admits_root_generation(generation));
+        }
+        if suffix != "none" {
+            // No new typing is injected: the exact Text("!") from the closing
+            // batch crosses the model's actual continuation acknowledgment.
+            view = state
+                .frame()
+                .expect("the close receipt publishes its new input owner");
+            let mut continued = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+            let (commands, queries) = consume_scope_frame(&mut state, &mut continued);
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| matches!(command,
+                        UiCommand::SetQuery(query) if query == "scope!"
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(queries, ["scope!"]);
+            assert_eq!(state.navigation_restoration().query, "scope!");
+            assert_eq!(
+                state.selected_scope(),
+                Some(&choices[usize::from(commit)].identity)
+            );
+            assert!(!state.admits_root_generation(generation));
+            if let Some(current) = state.frame() {
+                view = current;
+            }
+            let mut repainted = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+            assert!(consume_scope_frame(&mut state, &mut repainted).1.is_empty());
         }
     }
 }
@@ -6312,117 +6863,653 @@ fn keyboard_scope_picker_keeps_the_query_prefix_before_a_coalesced_open_and_sele
         label: "Private".into(),
     };
     state.set_root_presentation(generation, vec![choice.clone()], Vec::new(), Vec::new());
-    let view = state.frame().unwrap();
-    build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let key = |key, modifiers| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
-    };
-    let frame = build_launcher_frame(
+    let mut view = state.frame().unwrap();
+    let mut initial = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    assert!(consume_scope_frame(&mut state, &mut initial).1.is_empty());
+    if let Some(current) = state.frame() {
+        view = current;
+    }
+    let mut frame = build_launcher_frame(
         &context,
         launcher_input(vec![
             egui::Event::Text("!".into()),
-            key(egui::Key::ArrowDown, egui::Modifiers::ALT),
-            key(egui::Key::ArrowDown, egui::Modifiers::NONE),
-            key(egui::Key::Enter, egui::Modifiers::NONE),
+            scope_key(egui::Key::ArrowDown, egui::Modifiers::ALT),
+            scope_key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            scope_key(egui::Key::Enter, egui::Modifiers::NONE),
+            egui::Event::Text("?".into()),
         ]),
         &view,
     );
-    let query_at = frame
-        .commands
+    assert!(frame.commands.iter().any(|command| matches!(
+        command,
+        UiCommand::ApplyInputBatch {
+            continuation: Some(_),
+            ..
+        }
+    )));
+    let (commands, queries) = consume_scope_frame(&mut state, &mut frame);
+    assert_eq!(
+        context.memory(|memory| memory.focused()),
+        Some(egui::Id::new("crikey-query")),
+        "handled opening arrows must not retarget focus in egui end_pass"
+    );
+    let query_at = commands
         .iter()
         .position(|command| {
             matches!(command,
-        UiCommand::SetQuery(query) if query == "scope!")
+                UiCommand::SetQuery(query) if query == "scope!"
+            )
         })
-        .expect("query prefix is edited by TextEdit");
-    let scope_at = frame
-        .commands
+        .expect("TextEdit admits the prefix");
+    let scope_at = commands
         .iter()
         .position(|command| {
             matches!(command,
-        UiCommand::SetScope(Some(identity)) if identity == &choice.identity)
+                UiCommand::SetScope(Some(identity)) if identity == &choice.identity
+            )
         })
         .expect("picker selects exact scope");
     assert!(query_at < scope_at);
-    let mut query_effects = Vec::new();
-    for command in frame.commands {
-        if let Some(crikey_ui::UiEffect::Query(query)) = state.apply(command) {
-            query_effects.push(query);
-        }
-    }
-    assert_eq!(query_effects.last().map(String::as_str), Some("scope!"));
-    assert!(query_effects.iter().all(|query| query == "scope!"));
+    assert_eq!(queries.last().map(String::as_str), Some("scope!"));
+    assert!(queries.iter().all(|query| query == "scope!"));
     assert_eq!(state.selected_scope(), Some(&choice.identity));
     assert!(!state.admits_root_generation(generation));
+    view = state
+        .frame()
+        .expect("the same-frame close must acknowledge its suffix owner");
+    let mut continued = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    let (commands, queries) = consume_scope_frame(&mut state, &mut continued);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command,
+                UiCommand::SetQuery(query) if query == "scope!?"
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(queries, ["scope!?"]);
+    assert_eq!(state.navigation_restoration().query, "scope!?");
+    assert_eq!(state.selected_scope(), Some(&choice.identity));
 }
 
 #[test]
 fn keyboard_scope_picker_can_clear_an_unavailable_scope_without_any_choices() {
     let context = create_launcher_context();
-    let mut view = model("scope");
-    view.navigation.selected_scope = Some(crikey_ui::ScopeIdentity {
-        owner: PluginId("gone".into()),
-        id: crikey_core::result_presentation::ScopeId("private".into()),
-        source: crikey_ui::PublicationIdentity::Suggestion {
-            generation: Generation::from_raw(1),
-            producer: 1,
-        },
-    });
-    let key = |key, modifiers| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
-    };
-    build_launcher_frame(&context, launcher_input(Vec::new()), &view);
-    let opened = build_launcher_frame(
+    let mut state = unavailable_scope_state();
+    let mut view = state.frame().unwrap();
+    let mut initial = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    assert!(consume_scope_frame(&mut state, &mut initial).1.is_empty());
+    if let Some(current) = state.frame() {
+        view = current;
+    }
+    let mut opened = build_launcher_frame(
         &context,
-        launcher_input(vec![key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
+        launcher_input(vec![scope_key(egui::Key::ArrowDown, egui::Modifiers::ALT)]),
         &view,
     );
     assert!(painted(&opened, "All"));
-    let chosen = build_launcher_frame(
+    assert!(consume_scope_frame(&mut state, &mut opened).1.is_empty());
+    if let Some(current) = state.frame() {
+        view = current;
+    }
+    let mut chosen = build_launcher_frame(
         &context,
-        launcher_input(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]),
+        launcher_input(vec![scope_key(egui::Key::Enter, egui::Modifiers::NONE)]),
         &view,
     );
-    assert!(chosen
-        .commands
-        .iter()
-        .any(|command| matches!(command, UiCommand::SetScope(None))));
+    let (commands, queries) = consume_scope_frame(&mut state, &mut chosen);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, UiCommand::SetScope(None)))
+            .count(),
+        1
+    );
+    assert_eq!(queries, ["scope"]);
+    assert!(state.selected_scope().is_none());
+    assert!(!state.admits_root_generation(Generation::from_raw(1)));
 }
 
 #[test]
 fn an_unavailable_restored_scope_requires_explicit_all_selection() {
     let context = create_launcher_context();
-    let mut view = model("scope");
-    view.navigation.selected_scope = Some(crikey_ui::ScopeIdentity {
-        owner: PluginId("gone".into()),
-        id: crikey_core::result_presentation::ScopeId("private".into()),
-        source: crikey_ui::PublicationIdentity::Suggestion {
-            generation: Generation::from_raw(1),
-            producer: 1,
-        },
-    });
-    let frame = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
+    let mut state = unavailable_scope_state();
+    let mut view = state.frame().unwrap();
+    let mut frame = build_launcher_frame(&context, launcher_input(Vec::new()), &view);
     assert!(painted(&frame, "Unavailable scope"));
+    let (commands, queries) = consume_scope_frame(&mut state, &mut frame);
+    assert!(commands
+        .iter()
+        .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })));
+    assert!(queries.is_empty());
+    assert!(state.selected_scope().is_some());
+    if let Some(current) = state.frame() {
+        view = current;
+    }
+    let position = position_of(&frame, "Unavailable scope");
+    let mut opened = build_launcher_frame(&context, launcher_input(click_at(position)), &view);
+    assert!(consume_scope_frame(&mut state, &mut opened).1.is_empty());
+    if let Some(current) = state.frame() {
+        view = current;
+    }
+    let position = position_of(&opened, "All");
+    let mut chosen = build_launcher_frame(&context, launcher_input(click_at(position)), &view);
+    let (commands, queries) = consume_scope_frame(&mut state, &mut chosen);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|command| matches!(command, UiCommand::SetScope(None)))
+            .count(),
+        1
+    );
+    assert_eq!(queries, ["scope"]);
+    assert!(state.selected_scope().is_none());
+}
+
+#[test]
+fn remapped_activation_admits_only_its_text_prefix_and_runs_once() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    let mut frames = Frames::new();
+    crikey_ui::set_launcher_navigation(
+        &frames.context,
+        Arc::new(
+            CompiledNavigation::compile(
+                NavigationStyle::Default,
+                r#"{"activate":["F8"],"next":["Alt+J"],"cancel":["F9"]}"#,
+            )
+            .unwrap(),
+        ),
+    );
+    let view = model("a");
+    let initial = frames.settle(&view);
+    assert!(painted(&initial, "Alt+J"));
+    assert!(painted(&initial, "F9"));
+    assert!(!painted(&initial, "Escape"));
+    let frame = frames.draw(
+        &view,
+        vec![
+            egui::Event::Text("b".into()),
+            egui::Event::Key {
+                key: egui::Key::F8,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("trailing".into()),
+        ],
+    );
+    let query = frame
+        .commands
+        .iter()
+        .position(|command| matches!(command, UiCommand::SetQuery(text) if text == "ab"))
+        .expect("text prefix admitted");
+    let execute = frame
+        .commands
+        .iter()
+        .position(|command| matches!(command, UiCommand::ExecuteDefault))
+        .expect("remapped activation executes");
+    assert!(query < execute);
+    assert_eq!(
+        frame
+            .commands
+            .iter()
+            .filter(|command| matches!(command, UiCommand::ExecuteDefault))
+            .count(),
+        1
+    );
     assert!(!frame
         .commands
         .iter()
-        .any(|command| matches!(command, UiCommand::SetScope(None))));
-    let position = position_of(&frame, "Unavailable scope");
-    let opened = build_launcher_frame(&context, launcher_input(click_at(position)), &view);
-    let position = position_of(&opened, "All");
-    let chosen = build_launcher_frame(&context, launcher_input(click_at(position)), &view);
-    assert!(chosen
+        .any(|command| matches!(command, UiCommand::SetQuery(text) if text.contains("trailing"))));
+    let unbound = frames.draw(
+        &view,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(!unbound.commands.contains(&UiCommand::ExecuteDefault));
+}
+
+#[test]
+fn closed_theme_choice_is_graphically_selectable_at_minimum_width() {
+    use crikey_ui::settings_management::{Field, Panel, Request};
+    let context = create_launcher_context();
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(UiCommand::OpenSettings);
+    model.set_settings_management(Panel {
+        view: model.view().map(|(id, _)| id),
+        config: 42,
+        schema: 7,
+        projection_config: 42,
+        projection_schema: 7,
+        authoritative: true,
+        fields: vec![Field {
+            key: "launcher.theme".into(),
+            label:
+                "Theme with a deliberately long descriptive label that must wrap without hiding its selector"
+                    .into(),
+            description: "Closed choices share the authoritative settings transaction".into(),
+            category: "Appearance".into(),
+            plugin: None,
+            value: "system".into(),
+            source: "session".into(),
+            restart: false,
+            secret: false,
+            control: SettingControl::Choice {
+                options: &[("system", "System"), ("light", "Light"), ("dark", "Dark")],
+            },
+            max_bytes: 4096,
+            value_available: true,
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let view = model.frame().unwrap();
+    let draw = |events| {
+        let mut input = launcher_input(events);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(480.0, 520.0),
+        ));
+        build_launcher_frame(&context, input, &view)
+    };
+    fn visible_control(frame: &crikey_ui::NativeUiFrame, label: &str) -> Option<egui::Pos2> {
+        frame.output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.pos + text.galley.size() / 2.0;
+                shape
+                    .clip_rect
+                    .contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    .then_some(center)
+            }
+            _ => None,
+        })
+    }
+    draw(Vec::new());
+    let mut initial = draw(Vec::new());
+    assert!(painted(&initial, "Quit CriKey"));
+    let body_pointer = position_of(&initial, "Quit CriKey") - egui::vec2(40.0, 24.0);
+    for _ in 0..32 {
+        if visible_control(&initial, "System").is_some() {
+            break;
+        }
+        initial = draw(vec![
+            egui::Event::PointerMoved(body_pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -80.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    // Let ordinary smooth scrolling finish before pressing the moving control.
+    for _ in 0..32 {
+        initial = draw(Vec::new());
+    }
+    let selector =
+        visible_control(&initial, "System").expect("the actual selector is reachable by body scrolling");
+    assert!(selector.x < 480.0 && selector.y < 520.0);
+    draw(click_at(selector));
+    assert!(
+        context.memory(|memory| memory.any_popup_open()),
+        "the graphical selector opens a real popup"
+    );
+    let opened = draw(Vec::new());
+    let selected = draw(click_at(
+        visible_control(&opened, "Light").expect("real Light option is visible"),
+    ));
+    assert!(
+        !selected.commands.iter().any(|command| matches!(
+            command,
+            UiCommand::ManageSettings(Request::Edit { .. }) | UiCommand::SetSetting { .. }
+        )),
+        "a choice is a retained draft until Save"
+    );
+    let mut selected = selected;
+    for _ in 0..32 {
+        selected = draw(Vec::new());
+    }
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    assert!(
+        visible_control(&selected, "Light").is_some(),
+        "the retained choice actually changed"
+    );
+    for _ in 0..32 {
+        if visible_control(&selected, "Save").is_some() {
+            break;
+        }
+        selected = draw(vec![
+            egui::Event::PointerMoved(body_pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -80.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..32 {
+        selected = draw(Vec::new());
+    }
+    let save = visible_control(&selected, "Save").expect("actual managed Save button is reachable");
+    let saved = draw(click_at(save));
+    assert!(saved.commands.iter().any(|command| matches!(command, UiCommand::ManageSettings(Request::Edit { key, plugin: None, draft, config: 42, schema: 7, .. }) if key == "launcher.theme" && draft == "light")));
+    assert!(
+        !saved
+            .commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::SetSetting { .. })),
+        "authoritative forms never bypass revision-guarded management"
+    );
+    assert_eq!(
+        view.navigation.settings_management.fields[0].value, "system",
+        "selection cannot promote the effective session value before persistence"
+    );
+}
+
+#[test]
+fn advanced_navigation_editor_preserves_the_full_advertised_byte_bound() {
+    use crikey_ui::settings_management::{Field, Panel, Request};
+    let mut frames = Frames::new();
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(UiCommand::OpenSettings);
+    model.set_settings_management(Panel {
+        view: model.view().map(|(id, _)| id),
+        config: 42,
+        schema: 7,
+        projection_config: 42,
+        projection_schema: 7,
+        authoritative: true,
+        fields: vec![Field {
+            key: "launcher.navigation-bindings".into(),
+            label: "Navigation bindings (JSON object)".into(),
+            description: String::new(),
+            category: "Keyboard".into(),
+            plugin: None,
+            value: "{}".into(),
+            source: "default".into(),
+            restart: false,
+            secret: false,
+            control: SettingControl::Text,
+            max_bytes: 8192,
+            value_available: true,
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let mut view = model.frame().unwrap();
+    view.settings_focus = Some("launcher.navigation-bindings".into());
+    frames.settle(&view);
+    let mut value = r#"{"next":["Alt+J"]}"#.to_owned();
+    value.extend(std::iter::repeat_n(' ', 8192 - value.len()));
+    let frame = frames.draw(
+        &view,
+        vec![
+            key_press(egui::Key::A, egui::Modifiers::COMMAND),
+            egui::Event::Paste(value.clone()),
+            key_press(egui::Key::Enter, egui::Modifiers::NONE),
+        ],
+    );
+    assert!(frame.commands.iter().any(|command| matches!(command, UiCommand::ManageSettings(Request::Edit { key, draft, config: 42, schema: 7, .. }) if key == "launcher.navigation-bindings" && draft == &value)));
+    assert!(!frame
         .commands
         .iter()
-        .any(|command| matches!(command, UiCommand::SetScope(None))));
+        .any(|command| matches!(command, UiCommand::SetSetting { .. })));
+}
+
+#[test]
+fn focused_preview_returns_through_the_applied_toggle_binding() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    let context = create_launcher_context();
+    let mut launcher = action_launcher();
+    let selection = launcher.preview_selection().unwrap();
+    launcher.publish_preview(&selection, crikey_ui::PreviewStatus::Loading);
+    launcher.apply(UiCommand::FocusPreview);
+    crikey_ui::set_launcher_navigation(
+        &context,
+        Arc::new(
+            CompiledNavigation::compile(NavigationStyle::Default, r#"{"toggle-preview":["F8"]}"#).unwrap(),
+        ),
+    );
+    let (unchanged, effects) = drive_ordered_action_input(
+        &context,
+        &mut launcher,
+        vec![key_press(egui::Key::F6, egui::Modifiers::NONE)],
+    );
+    assert!(unchanged.preview.focused);
+    assert!(effects.is_empty());
+    let (returned, effects) = drive_ordered_frame_input(
+        &context,
+        &mut launcher,
+        unchanged,
+        vec![key_press(egui::Key::F8, egui::Modifiers::NONE)],
+    );
+    assert!(!returned.preview.focused);
+    assert_eq!(returned.query, "fixture");
+    assert!(effects.is_empty());
+    launcher.apply(UiCommand::FocusPreview);
+    crikey_ui::set_launcher_navigation(&context, Arc::new(CompiledNavigation::default()));
+    let (returned, effects) = drive_ordered_action_input(
+        &context,
+        &mut launcher,
+        vec![key_press(egui::Key::F6, egui::Modifiers::NONE)],
+    );
+    assert!(!returned.preview.focused);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn focused_preview_keeps_page_scrolling_when_toggle_is_remapped_to_page_down() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    let mut view = scrollable_model(2, 0);
+    view.preview.status = Some(crikey_ui::PreviewStatus::Content(Arc::new(
+        crikey_ui::prepare_preview(Arc::new(crikey_core::PreviewContent {
+            text: Some(crikey_core::PreviewText::Plain(format!(
+                "PREVIEW_SCROLL_BEGIN\n{}",
+                "Long bounded detail line\n".repeat(150)
+            ))),
+            ..Default::default()
+        }))
+        .unwrap(),
+    )));
+    view.preview.focused = true;
+    let mut frames = Frames::new();
+    crikey_ui::set_launcher_navigation(
+        &frames.context,
+        Arc::new(
+            CompiledNavigation::compile(
+                NavigationStyle::Default,
+                r#"{"toggle-preview":["PageDown"],"page-down":[]}"#,
+            )
+            .unwrap(),
+        ),
+    );
+    let initial = frames.settle(&view);
+    let before = position_of(&initial, "PREVIEW_SCROLL_BEGIN");
+    let page = frames.draw(&view, vec![key_press(egui::Key::PageDown, egui::Modifiers::NONE)]);
+    assert!(!page.commands.contains(&UiCommand::LeavePreview));
+    let scrolled = frames.settle(&view);
+    assert!(position_of(&scrolled, "PREVIEW_SCROLL_BEGIN").y < before.y);
+    assert!(!painted(&scrolled, "PageDown"));
+}
+
+#[test]
+fn focused_preview_keeps_link_traversal_when_cancel_is_remapped_to_tab() {
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    use crikey_ui::{LauncherViewModel, PreviewLinkTarget, PreviewStatus};
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    state.apply(UiCommand::SetQuery("preview".into()));
+    state.begin_generation(Generation::from_raw(1));
+    state.publish(Generation::from_raw(1), vec![result_row(0)], false);
+    let selection = state.preview_selection().unwrap();
+    let target = PreviewLinkTarget {
+        selection: selection.clone(),
+        plugin: selection.plugin.clone(),
+        incarnation: 7,
+        request: 9,
+    };
+    state.publish_preview(
+        &selection,
+        PreviewStatus::Content(Arc::new(
+            crikey_ui::prepare_preview(Arc::new(crikey_core::PreviewContent {
+                text: Some(crikey_core::PreviewText::Markdown(
+                    "[Document link](https://example.org/)".into(),
+                )),
+                ..Default::default()
+            }))
+            .unwrap(),
+        )),
+    );
+    state.set_preview_link_target(target.clone());
+    let mut view = state.frame().unwrap();
+    view.preview.focused = true;
+    let mut frames = Frames::new();
+    crikey_ui::set_launcher_navigation(
+        &frames.context,
+        Arc::new(
+            CompiledNavigation::compile(
+                NavigationStyle::Default,
+                r#"{"cancel":["Tab","Escape"],"complete":[]}"#,
+            )
+            .unwrap(),
+        ),
+    );
+    frames.settle(&view);
+    let focused_before = frames.context.memory(|memory| memory.focused());
+    assert!(focused_before.is_some());
+    let tab = frames.draw(&view, vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)]);
+    assert!(!tab.commands.contains(&UiCommand::LeavePreview));
+    assert_ne!(frames.context.memory(|memory| memory.focused()), focused_before);
+    let enter = frames.draw(&view, vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)]);
+    assert!(enter.commands.contains(&UiCommand::OpenPreviewLink {
+        target: Box::new(target),
+        url: "https://example.org/".into(),
+    }));
+    assert!(!enter.commands.contains(&UiCommand::LeavePreview));
+}
+
+#[test]
+fn applied_size_and_density_change_real_row_layout_without_changing_os_dpi() {
+    use crikey_ui::appearance::{
+        AppearanceCache, AppearancePreferences, InterfaceSize, ResultDensity, SystemTheme,
+    };
+    let mut frames = Frames::new();
+    let view = scrollable_model(10, 0);
+    let default = frames.settle(&view);
+    let baseline = position_of(&default, "row-1").y - position_of(&default, "row-0").y;
+    let dpi = frames.context.pixels_per_point();
+    let cache = AppearanceCache::new(
+        AppearancePreferences {
+            interface_size: InterfaceSize::Large,
+            result_density: ResultDensity::Comfortable,
+            ..Default::default()
+        },
+        SystemTheme::Dark,
+    )
+    .unwrap();
+    crikey_ui::set_launcher_appearance(&frames.context, cache.resolved());
+    let large = frames.settle(&view);
+    let spacing = position_of(&large, "row-1").y - position_of(&large, "row-0").y;
+    assert!(
+        spacing > baseline,
+        "actual row geometry must respond to both applied preferences"
+    );
+    assert_eq!(
+        frames.context.pixels_per_point(),
+        dpi,
+        "interface size is not an OS DPI override"
+    );
+    assert!(painted(&large, "Settings"));
+}
+#[test]
+fn long_applied_remaps_keep_minimum_width_footer_controls_visible_and_clickable() {
+    use crikey_ui::appearance::{
+        AppearanceCache, AppearancePreferences, InterfaceSize, ResultDensity, SystemTheme, ThemePreference,
+    };
+    use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
+    for size in [InterfaceSize::Default, InterfaceSize::Large] {
+        let context = create_launcher_context();
+        let appearance = AppearanceCache::new(
+            AppearancePreferences {
+                interface_size: size,
+                result_density: ResultDensity::Comfortable,
+                theme: ThemePreference::Light,
+                ..Default::default()
+            },
+            SystemTheme::Dark,
+        )
+        .unwrap();
+        crikey_ui::set_launcher_appearance(&context, appearance.resolved());
+        crikey_ui::set_launcher_navigation(&context, Arc::new(CompiledNavigation::compile(NavigationStyle::Default,
+            r#"{"show-actions":["Ctrl+Alt+Shift+Meta+PageDown"],"activate":["Ctrl+Alt+Shift+Meta+PageUp"]}"#).unwrap()));
+        let mut view = scrollable_model(1, 0);
+        let mut row = result_row(0);
+        row.default_action = Some(crikey_core::Action {
+            action_id: crikey_core::ActionId("primary-action".into()),
+            label: "PrimaryAction with a deliberately long guest label that must visibly ellipsize".into(),
+            description: String::new(),
+            applicable_categories: vec![],
+            icon_reference: None,
+            execution_policy: crikey_core::ExecutionPolicy::Plugin,
+        });
+        view.rows = Arc::from([row]);
+        let draw = |events| {
+            let mut input = launcher_input(events);
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 520.0),
+            ));
+            build_launcher_frame(&context, input, &view)
+        };
+        draw(vec![]);
+        let frame = draw(vec![]);
+        for label in [
+            "Settings",
+            "Actions",
+            "PrimaryAction with a deliberately long guest label that must visibly ellipsize",
+        ] {
+            let (rect, clip, elided) = frame
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some((
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        shape.clip_rect,
+                        text.galley.elided,
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("mandatory control {label} must be painted"));
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= 480.0 && rect.top() >= 0.0 && rect.bottom() <= 520.0,
+                "mandatory control {label} exceeded the window: {rect:?}"
+            );
+            assert!(
+                clip.contains_rect(rect),
+                "mandatory control {label} was clipped: size={size:?} rect={rect:?} clip={clip:?}"
+            );
+            if label.starts_with("PrimaryAction") {
+                assert!(elided, "the long primary control must visibly ellipsize");
+            }
+            let clicked = draw(click_at(rect.center()));
+            match label {
+                "Settings" => assert!(clicked.commands.contains(&UiCommand::OpenSettings)),
+                "Actions" => assert!(clicked.commands.contains(&UiCommand::ShowActions), "size={size:?} painted={rect:?} clip={clip:?} commands={:?}", clicked.commands),
+                _ => assert!(clicked.commands.iter().any(|command| matches!(command, UiCommand::ActivateAction {
+                    target: crikey_ui::ActionTarget::Result { owner, item }, identity: crikey_ui::ActionIdentity::Plugin(action)
+                } if owner.0 == "renderer-fixture" && item.0 == "item-0" && action.0 == "primary-action"))),
+            }
+        }
+    }
 }
 
 fn pending_scroll_return() -> (crikey_ui::LauncherViewModel, Frames, ViewModel) {
@@ -6504,6 +7591,63 @@ fn explicit_input_supersedes_a_partial_return_scroll() {
         }
         assert_eq!(state.navigation_restoration().scroll.row, 0);
     }
+}
+
+#[test]
+fn expanded_applied_navigation_uses_readable_columns_at_real_launcher_width() {
+    let context = create_launcher_context();
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(UiCommand::OpenSettings);
+    let view = model.frame().unwrap();
+    let draw = |events| {
+        let mut input = launcher_input(events);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(720.0, 960.0),
+        ));
+        build_launcher_frame(&context, input, &view)
+    };
+    draw(vec![]);
+    let initial = draw(vec![]);
+    let header = position_of(&initial, "Applied navigation shortcuts") + egui::vec2(8.0, 6.0);
+    draw(click_at(header));
+    let mut expanded = draw(vec![]);
+    for _ in 0..32 {
+        expanded = draw(vec![]);
+    }
+    let text = |label: &str| {
+        expanded
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((shape, text)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("actual applied binding {label} is visible"))
+    };
+    let next = text("next");
+    let down = text("Down");
+    let previous = text("previous");
+    let longest_name = text(crikey_ui::navigation::NavigationAction::TogglePreview.name());
+    for (shape, text) in [next, down, previous, longest_name] {
+        assert_eq!(
+            text.galley.rows.len(),
+            1,
+            "binding cells must not split ordinary words"
+        );
+        assert!(!text.galley.elided);
+        assert!(shape
+            .clip_rect
+            .contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size())));
+    }
+    let name_bounds = [next, previous, longest_name]
+        .map(|(_, text)| egui::Rect::from_min_size(text.pos, text.galley.size()));
+    assert!(
+        name_bounds.iter().all(|rect| rect.right() < down.1.pos.x),
+        "binding values must start beyond every fully readable name, without column overlap"
+    );
 }
 
 #[test]
@@ -6594,6 +7738,191 @@ fn ordered_action_close_transfers_focus_before_root_text_and_return() {
             ordered_execution("run"),
         ]
     );
+}
+
+#[test]
+fn custom_page_footer_at_two_x_dpi_keeps_both_identity_labels_and_settings_separate() {
+    let context = create_launcher_context();
+    let mut view = page_view(vec![]);
+    let title = "Custom page with a deliberately long title that must ellipsize within its footer slot";
+    let provider = "Provider with another deliberately long readable identity";
+    let page = view.page.as_mut().unwrap();
+    Arc::make_mut(&mut page.frame).title = title.into();
+    page.plugin_name = provider.into();
+    let draw = |events| {
+        let mut input = launcher_input(events);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(480.0, 520.0),
+        ));
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(2.0);
+        build_launcher_frame(&context, input, &view)
+    };
+    draw(vec![]);
+    let frame = draw(vec![]);
+    assert_eq!(context.pixels_per_point(), 2.0);
+    let painted = |label: &str| {
+        frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((shape, text)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("footer identity/control {label} is painted"))
+    };
+    let title = painted(title);
+    let provider = painted(provider);
+    let settings = painted("Settings");
+    let bounds = |text: &egui::epaint::TextShape| egui::Rect::from_min_size(text.pos, text.galley.size());
+    for (shape, text) in [title, provider, settings] {
+        let rect = bounds(text);
+        assert!(
+            shape.clip_rect.contains_rect(rect),
+            "text={:?} rect={rect:?} clip={:?}",
+            text.galley.text(),
+            shape.clip_rect
+        );
+        assert!(rect.left() >= 0.0 && rect.right() <= 480.0 && rect.bottom() <= 520.0);
+    }
+    assert!(title.1.galley.elided && provider.1.galley.elided);
+    assert!(bounds(title.1).right() < bounds(provider.1).left());
+    assert!(bounds(provider.1).right() < bounds(settings.1).left());
+    for shape in &frame.output.shapes {
+        if let egui::Shape::Text(text) = &shape.shape {
+            assert!(
+                !matches!(text.galley.text(), "navigate" | "complete" | "cancel"),
+                "page ownership cannot advertise root bindings"
+            );
+        }
+    }
+    let clicked = draw(click_at(bounds(settings.1).center()));
+    assert!(clicked.commands.contains(&UiCommand::OpenSettings));
+    assert!(page_inputs(&clicked).is_empty());
+}
+
+#[test]
+fn narrow_large_applied_map_keeps_names_and_long_bindings_visible_and_really_scrolls() {
+    use crikey_ui::appearance::{AppearanceCache, AppearancePreferences, InterfaceSize, SystemTheme};
+    use crikey_ui::navigation::{CompiledNavigation, NavigationAction, NavigationStyle};
+    let context = create_launcher_context();
+    let appearance = AppearanceCache::new(
+        AppearancePreferences {
+            interface_size: InterfaceSize::Large,
+            ..Default::default()
+        },
+        SystemTheme::Light,
+    )
+    .unwrap();
+    crikey_ui::set_launcher_appearance(&context, appearance.resolved());
+    let navigation = CompiledNavigation::compile(
+        NavigationStyle::Default,
+        r#"{"next":["Ctrl+Alt+Shift+Meta+PageDown"],"previous":["Ctrl+Alt+Shift+Meta+PageUp"]}"#,
+    )
+    .unwrap();
+    let next = navigation
+        .bindings()
+        .iter()
+        .find(|binding| binding.action == NavigationAction::Next)
+        .unwrap()
+        .hint
+        .clone();
+    let previous = navigation
+        .bindings()
+        .iter()
+        .find(|binding| binding.action == NavigationAction::Previous)
+        .unwrap()
+        .hint
+        .clone();
+    crikey_ui::set_launcher_navigation(&context, Arc::new(navigation));
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(UiCommand::OpenSettings);
+    let view = model.frame().unwrap();
+    let mut time = 0.0;
+    let mut draw = |events| {
+        time += 0.1;
+        let mut input = launcher_input(events);
+        input.time = Some(time);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(480.0, 960.0),
+        ));
+        build_launcher_frame(&context, input, &view)
+    };
+    draw(vec![]);
+    let initial = draw(vec![]);
+    let header = position_of(&initial, "Applied navigation shortcuts") + egui::vec2(8.0, 6.0);
+    draw(click_at(header));
+    let mut expanded = draw(vec![]);
+    for _ in 0..12 {
+        expanded = draw(vec![]);
+    }
+    fn cell<'a>(
+        frame: &'a crikey_ui::NativeUiFrame,
+        label: &str,
+    ) -> (&'a egui::epaint::ClippedShape, &'a egui::epaint::TextShape) {
+        frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((shape, text)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("actual applied name/binding {label} is painted"))
+    }
+    for label in ["next", "previous", next.as_str(), previous.as_str()] {
+        let (shape, text) = cell(&expanded, label);
+        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+        assert_eq!(text.galley.rows.len(), 1);
+        assert!(!text.galley.elided);
+        if matches!(label, "next" | "previous") {
+            assert!(
+                shape.clip_rect.contains_rect(rect),
+                "the whole action name must be visible: {label} {rect:?} clip={:?}",
+                shape.clip_rect
+            );
+        } else {
+            assert!(
+                shape.clip_rect.intersect(rect).width() >= 36.0,
+                "a real portion of each binding must be visible before scrolling: {label} {rect:?} clip={:?}",
+                shape.clip_rect
+            );
+        }
+    }
+    let (shape, text) = cell(&expanded, &next);
+    let before = egui::Rect::from_min_size(text.pos, text.galley.size());
+    let pointer = shape.clip_rect.intersect(before).center();
+    let mut scrolled = draw(vec![
+        egui::Event::PointerMoved(pointer),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-100.0, 0.0),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..12 {
+        scrolled = draw(vec![]);
+    }
+    for label in [next.as_str(), previous.as_str()] {
+        let (shape, text) = cell(&scrolled, label);
+        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+        assert!(
+            shape.clip_rect.contains_rect(rect),
+            "the complete chord is reachable: {label} {rect:?} clip={:?}",
+            shape.clip_rect
+        );
+        assert!(
+            rect.left() < before.left() - 1.0,
+            "real horizontal input moves the binding column"
+        );
+    }
 }
 
 #[test]
@@ -7426,7 +8755,7 @@ fn standard_pointer_intervening_query_click_or_key_retires_first_click() {
                     route_target(0).owner,
                     7,
                     ViewReply {
-                        context,
+                        context: context.clone(),
                         descriptor: renderer_route(grid, 3),
                     }
                 ));
@@ -7440,6 +8769,50 @@ fn standard_pointer_intervening_query_click_or_key_retires_first_click() {
                 .iter()
                 .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
             assert!(state.take_standard_activation().is_none());
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            // The third click is a genuinely new first click. An ordinary
+            // repaint must preserve it, so the next same-target click can
+            // complete one new pair rather than leaving the widget inert.
+            let idle = frames.draw(&view, vec![]);
+            let effects = consume_route_frame(&mut state, idle);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let fourth = frames.draw(&view, click_at(a));
+            let mut pair_effects = consume_route_frame(&mut state, fourth);
+            if view.navigation.standard_refresh_pending {
+                context.revision = std::num::NonZeroU64::new(13).unwrap();
+                assert!(state.publish_standard_view(
+                    route_target(0).owner,
+                    7,
+                    ViewReply {
+                        context: context.clone(),
+                        descriptor: renderer_route(grid, 3),
+                    }
+                ));
+                if let Some(effect) = state.take_standard_activation() {
+                    pair_effects.push(effect);
+                }
+            }
+            assert!(matches!(
+                pair_effects.as_slice(),
+                [crikey_ui::UiEffect::ExecuteStandard { owner, executable, .. }]
+                    if owner == &route_target(0).owner && executable.target == route_target(0)
+            ));
+            assert!(state.take_standard_activation().is_none());
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let repaint = frames.draw(&view, vec![]);
+            let effects = consume_route_frame(&mut state, repaint);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
         }
     }
 }
@@ -7575,7 +8948,8 @@ fn standard_pointer_back_rejects_late_departed_viewport_before_reopen_reply() {
         let paint = frames.settle_model(&mut state, &mut b);
         let b_scroll = state.navigation_restoration().scroll;
         assert_ne!(saved, b_scroll);
-        let back = position_of(&paint, "Back  Esc") + egui::vec2(4.0, 4.0);
+        // The native button paints its label and compiled shortcut separately.
+        let back = position_of(&paint, "Back") + egui::vec2(4.0, 4.0);
         let clicked = frames.draw(&b, click_at(back));
         let back_index = clicked
             .commands

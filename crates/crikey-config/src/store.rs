@@ -82,6 +82,14 @@ pub const KEY_ROUNDED_CORNERS: &str = "launcher.rounded-corners";
 /// Remembered preview divider proportion; CLI validation enforces finite 0.3..=0.7.
 pub const KEY_PREVIEW_SPLIT: &str = "launcher.preview-split";
 
+/// Live launcher appearance and semantic navigation preferences.
+pub const KEY_THEME: &str = "launcher.theme";
+pub const KEY_INTERFACE_SIZE: &str = "launcher.interface-size";
+pub const KEY_RESULT_DENSITY: &str = "launcher.result-density";
+pub const KEY_THEME_OVERRIDES: &str = "launcher.theme-overrides";
+pub const KEY_NAVIGATION_STYLE: &str = "launcher.navigation-style";
+pub const KEY_NAVIGATION_BINDINGS: &str = "launcher.navigation-bindings";
+
 /// The values the host itself supplies, forming [`ConfigLayer::BuiltInDefaults`].
 ///
 /// Only keys whose default this crate genuinely owns. A key defaulted by another
@@ -96,6 +104,12 @@ pub const BUILT_IN_DEFAULTS: &[(&str, &str)] = &[
     (KEY_PREVIEW_SPLIT, "0.55"),
     // The settings/UI declaration validates the four supported home modes.
     ("launcher.command-home", "compact"),
+    (KEY_THEME, "system"),
+    (KEY_INTERFACE_SIZE, "default"),
+    (KEY_RESULT_DENSITY, "default"),
+    (KEY_THEME_OVERRIDES, "{}"),
+    (KEY_NAVIGATION_STYLE, "default"),
+    (KEY_NAVIGATION_BINDINGS, "{}"),
 ];
 /// Keys under this prefix are operator-pinned: a user may supply a source
 /// declaration, but cannot redirect one an administrator has specified.
@@ -1159,14 +1173,23 @@ impl ConfigStore {
     /// drafts immediately, whereas that method publishes only after success.
     pub fn save(&mut self) -> Result<(), ConfigError> {
         let _lock = crate::persistence::writer_lock(&self.config_path)?;
-        self.save_locked()
+        self.save_locked(&[])
     }
 
-    fn save_locked(&mut self) -> Result<(), ConfigError> {
+    fn save_locked(&mut self, validated_sources: &[crate::ConfigRevision]) -> Result<(), ConfigError> {
+        for revision in validated_sources {
+            revision.check()?;
+        }
         self.revision.check()?;
         self.persist_privacy_locked()?;
         // Freshly load retained layers while holding the writer lock.
         let mut validation = self.reload()?;
+        let privacy_path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        // Only this transaction's later private-marker writes may advance the
+        // privacy source; an external change before the fresh load is a conflict.
+        if self.revision.sources.get(&privacy_path) != validation.revision.sources.get(&privacy_path) {
+            return Err(ConfigError::Conflict);
+        }
         // nest rewrites the whole raw global document. Retire only permissions
         // whose current cell is an alias before that rewrite can make it look
         // canonical again; preserve permissions on genuinely canonical cells.
@@ -1282,6 +1305,39 @@ impl ConfigStore {
         // A non-cooperating editor is not protected by our lock. Recheck after
         // validation, immediately before replacement; never overwrite a change
         // observed while preparing the candidate.
+        // Preserve the published store's original sources, except the privacy
+        // source legitimately advanced by our own pre-value revocations above.
+        for (path, expected) in &self.revision.sources {
+            if path == &privacy_path {
+                continue;
+            }
+            if crate::persistence::SourceState::read(path)? != *expected {
+                return Err(ConfigError::Conflict);
+            }
+            // An original-only profile must remain fenced through staging,
+            // not merely pass this earlier check. Never overwrite fresh input.
+            if let Some(actual) = validation.revision.sources.get(path) {
+                if actual != expected {
+                    return Err(ConfigError::Conflict);
+                }
+            } else {
+                validation.revision.sources.insert(path.clone(), expected.clone());
+            }
+        }
+        for revision in validated_sources {
+            revision.check()?;
+            // Keep semantic projection inputs in the atomic writer's final
+            // post-staging check without replacing a disagreeing fresh source.
+            for (path, expected) in &revision.sources {
+                if let Some(actual) = validation.revision.sources.get(path) {
+                    if actual != expected {
+                        return Err(ConfigError::Conflict);
+                    }
+                } else {
+                    validation.revision.sources.insert(path.clone(), expected.clone());
+                }
+            }
+        }
         validation.revision.check()?;
         crate::persistence::atomic_write(&self.config_path, text.as_bytes(), &validation.revision)?;
         let witness_source = if public_writes.is_empty() {
@@ -1322,7 +1378,7 @@ impl ConfigStore {
             &format!("plugins.{}.enabled", plugin.0),
             if enabled { "true" } else { "false" },
         );
-        fresh.save_locked()?;
+        fresh.save_locked(&[])?;
         *self = fresh;
         Ok(())
     }
@@ -1366,6 +1422,28 @@ impl ConfigStore {
         current.set_user_global(key, value);
         let mut retained = self.reload_without_session_overrides()?;
         retained.set_user_global(key, value);
+        if key == KEY_PROFILE {
+            // Changing the selector must validate the new profile's values,
+            // not the profile layer retained from the old snapshot.
+            for candidate in [&mut current, &mut retained] {
+                candidate.layers[ConfigLayer::Profile.index()].clear();
+                if let Some(profile) = candidate.get(KEY_PROFILE).map(str::to_owned) {
+                    let directory = candidate.directories.config_dir().join(PROFILE_DIRECTORY);
+                    if !valid_profile_name(&profile) {
+                        return Err(ConfigError::Profile {
+                            path: directory,
+                            name: profile,
+                            reason: "must be one safe path component",
+                        });
+                    }
+                    candidate.read_file_into(
+                        ConfigLayer::Profile,
+                        &directory.join(format!("{profile}.toml")),
+                        "",
+                    )?;
+                }
+            }
+        }
         Ok((current, retained))
     }
 
@@ -1405,6 +1483,21 @@ impl ConfigStore {
         self.revision.clone()
     }
 
+    /// Sources read by a projection but absent from its original store.
+    /// Existing sources remain protected by the original revision.
+    pub fn additional_source_revision(&self, original: &Self) -> crate::ConfigRevision {
+        crate::ConfigRevision {
+            sources: self
+                .revision
+                .sources
+                .iter()
+                .filter(|(path, _)| !original.revision.sources.contains_key(*path))
+                .map(|(path, state)| (path.clone(), state.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     /// Validates and persists one edit without changing this published store on
     /// failure. Blocking filesystem/lock operations must run off the UI thread.
     pub fn commit_user_global(
@@ -1412,6 +1505,18 @@ impl ConfigStore {
         key: &str,
         value: &str,
         expected: &crate::ConfigRevision,
+    ) -> Result<(), ConfigError> {
+        self.commit_user_global_checked(key, value, expected, &[])
+    }
+
+    /// Retains source snapshots read by semantic validation through the same
+    /// writer lock and the final atomic replacement check.
+    pub fn commit_user_global_checked(
+        &mut self,
+        key: &str,
+        value: &str,
+        expected: &crate::ConfigRevision,
+        validated_sources: &[crate::ConfigRevision],
     ) -> Result<(), ConfigError> {
         if &self.revision != expected {
             return Err(ConfigError::Conflict);
@@ -1434,7 +1539,8 @@ impl ConfigStore {
         }
         let mut candidate = self.clone();
         candidate.set_user_global(key, value);
-        candidate.save()?;
+        let _lock = crate::persistence::writer_lock(&candidate.config_path)?;
+        candidate.save_locked(validated_sources)?;
         *self = candidate;
         Ok(())
     }
@@ -1866,6 +1972,149 @@ mod tests {
             "failed target confirmation cannot publish a public witness"
         );
         assert_ne!(restored.display_value(key), restored.get(key));
+    }
+
+    #[test]
+    fn checked_sources_and_private_revocation_share_one_original_source_fence() {
+        use crikey_platform::DirectoryEnvironment;
+        for change in ["none", "metadata", "extra", "late-nest", "post-stage-original"] {
+            let root = tempfile::tempdir().unwrap();
+            let environment = [
+                "HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "CRIKEY_CONFIG_DIR",
+                "CRIKEY_DATA_DIR",
+                "CRIKEY_CACHE_DIR",
+                "CRIKEY_STATE_DIR",
+            ]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |env, key| {
+                env.set(key, root.path().as_os_str())
+            });
+            let directories =
+                StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+            let profile = root.path().join("profiles/incoming.toml");
+            std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+            std::fs::write(&profile, "[launcher]\nshow-hints = true\n").unwrap();
+            let old_profile = root.path().join("profiles/old.toml");
+            let overrides = if change == "post-stage-original" {
+                std::fs::write(&old_profile, "[launcher]\nshow-hints = false\n").unwrap();
+                vec![(KEY_PROFILE.to_owned(), "old".to_owned())]
+            } else {
+                Vec::new()
+            };
+            std::fs::write(
+                root.path().join(USER_CONFIG_FILE),
+                if change == "post-stage-original" {
+                    "[launcher]\nprofile = \"incoming\"\n[plugins.modern.example.settings]\nvalue = \"old-private\"\n"
+                } else {
+                    "[plugins.modern.example.settings]\nvalue = \"old-private\"\n"
+                },
+            )
+            .unwrap();
+            let mut store = ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap();
+            let mut owner = crate::DiscoveredSchema {
+                plugin: PluginId("modern.example".into()),
+                package: root.path().join("package"),
+                section: toml::from_str("[[field]]\nname = \"value\"\ntype = \"string\"\nsecret = true\n")
+                    .unwrap(),
+            };
+            assert!(store.register_discovered_schema(&owner).is_empty());
+            store.persist_privacy().unwrap();
+            owner.section.fields[0].secret = false;
+            assert!(store.register_discovered_schema(&owner).is_empty());
+            let key = "plugins.modern.example.settings.value";
+            store
+                .commit_user_global(key, "canonical-public", &store.revision())
+                .unwrap();
+            assert_eq!(store.display_value(key), Some("canonical-public"));
+            let alias = if change == "late-nest" {
+                // Both tables are valid TOML; their flattened prefix conflict
+                // is refused only after private revocation, before value write.
+                "\"plugins.modern.example\" = \"prefix-conflict\"\n[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
+            } else if change == "post-stage-original" {
+                "[launcher]\nprofile = \"incoming\"\n[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
+            } else {
+                "[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
+            };
+            std::fs::write(store.config_path(), alias).unwrap();
+            let mut store = store.reload().unwrap();
+            assert!(store.is_secret(key));
+            if change == "post-stage-original" {
+                assert_eq!(store.get(KEY_SHOW_HINTS), Some("false"));
+                store.clear_session_override(KEY_PROFILE);
+                let fresh = store.reload().unwrap();
+                assert_eq!(fresh.get(KEY_SHOW_HINTS), Some("true"));
+                assert!(store.revision.sources.contains_key(&old_profile));
+                assert!(!fresh.revision.sources.contains_key(&old_profile));
+            }
+            let (projection, _) = store
+                .project_user_global_candidates(KEY_PROFILE, "incoming")
+                .unwrap();
+            let extra = projection.additional_source_revision(&store);
+            assert!(extra.sources.contains_key(&profile));
+            let expected = store.revision();
+            let before = std::fs::read(store.config_path()).unwrap();
+            let privacy_path = root.path().join(crate::privacy::FILE_NAME);
+            match change {
+                "metadata" => {
+                    let mut bytes = std::fs::read(&privacy_path).unwrap();
+                    bytes.push(b'\n');
+                    std::fs::write(&privacy_path, bytes).unwrap();
+                }
+                "extra" => std::fs::write(&profile, "[launcher]\nshow-hints = false\n").unwrap(),
+                _ => {}
+            }
+            let staging_hook = if change == "post-stage-original" {
+                let old_profile = old_profile.clone();
+                Some(crate::persistence::test_hooks::after_staging(
+                    store.config_path(),
+                    move || {
+                        // This is after every early source check and the durable
+                        // alias-witness revocation, but before final replacement.
+                        std::fs::write(old_profile, "[launcher]\nshow-hints = true\n").unwrap();
+                    },
+                ))
+            } else {
+                None
+            };
+            let result = store.commit_user_global_checked(KEY_SHOW_HINTS, "false", &expected, &[extra]);
+            if let Some(hook) = &staging_hook {
+                assert!(
+                    hook.fired(),
+                    "the real value writer must reach its post-staging boundary"
+                );
+            }
+            match change {
+                "none" => {
+                    result.unwrap();
+                    assert_eq!(store.get(KEY_SHOW_HINTS), Some("false"));
+                    assert!(store.is_secret(key));
+                    assert_ne!(store.display_value(key), Some("canonical-public"));
+                }
+                "late-nest" => {
+                    assert!(matches!(result, Err(ConfigError::KeyConflict { .. })));
+                    assert_eq!(std::fs::read(store.config_path()).unwrap(), before);
+                }
+                _ => {
+                    assert!(matches!(result, Err(ConfigError::Conflict)));
+                    assert_eq!(std::fs::read(store.config_path()).unwrap(), before);
+                }
+            }
+            let durable = crate::privacy::Privacy::decode(&std::fs::read(&privacy_path).unwrap()).unwrap();
+            assert!(durable.was_private(key));
+            if matches!(change, "none" | "late-nest" | "post-stage-original") {
+                assert!(
+                    durable.is_private(
+                        key,
+                        "canonical-public",
+                        Some(crate::privacy::PublicSource::UserGlobal)
+                    ),
+                    "a later refusal cannot roll back a durably revoked alias permission"
+                );
+            }
+        }
     }
 
     #[test]

@@ -529,15 +529,15 @@ impl WorkerLink {
         ) {
             self.enqueue_bytes_unfenced(encoded, deadline)
         } else {
-            self.enqueue_bytes_with_deadline(encoded, deadline)
+            self.enqueue_bytes_inner(encoded, deadline)
         }
     }
 
     fn enqueue_bytes(&self, encoded: Vec<u8>) -> io::Result<Receiver<Result<(), String>>> {
-        self.enqueue_bytes_with_deadline(encoded, None)
+        self.enqueue_bytes_inner(encoded, None)
     }
 
-    fn enqueue_bytes_with_deadline(
+    fn enqueue_bytes_inner(
         &self,
         mut encoded: Vec<u8>,
         deadline: Option<Instant>,
@@ -545,6 +545,8 @@ impl WorkerLink {
         let admission = self.callback_admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut result = None;
         let mut send = || {
+            // The absolute deadline is checked at the actual insertion, after
+            // serialization and while the runtime admission fence is held.
             let queued = self.enqueue_bytes_unfenced(std::mem::take(&mut encoded), deadline);
             let ok = queued.is_ok();
             result = Some(queued);
@@ -631,6 +633,18 @@ impl WorkerLink {
     fn close_stdin(&self) {
         let mut guard = self.stdin.lock().unwrap_or_else(|error| error.into_inner());
         drop(guard.take());
+    }
+
+    fn poll_stdin_writer(&self) -> io::Result<bool> {
+        let mut owner = self
+            .stdin_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = poll_owned_thread(&mut owner);
+        if result.is_err() {
+            self.cleanup_failed.store(true, Ordering::Release);
+        }
+        result
     }
 
     /// Joins the writer after the child has been stopped, without allowing a
@@ -1199,8 +1213,7 @@ pub struct ModernWorker {
     job: Option<crikey_native_host::ContainedChildJob>,
     incarnation: u64,
     reaped: Option<ExitStatus>,
-    // Preview admission cannot be released while its exact child still exists.
-    preview_call: bool,
+    frames_closed: bool,
     hard_stopped: bool,
     preview_supported: bool,
     commands_supported: bool,
@@ -1356,7 +1369,7 @@ impl ModernWorker {
             job: None,
             incarnation,
             reaped: None,
-            preview_call: false,
+            frames_closed: false,
             hard_stopped: false,
             preview_supported: false,
             commands_supported: false,
@@ -1662,16 +1675,13 @@ impl ModernWorker {
         identity: &Value,
         cancelled: &AtomicBool,
     ) -> Result<Value, HostError> {
-        self.preview_call = true;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.preview_inner(item, identity, cancelled)
-        }));
-        self.preview_call = false;
-        match result {
+        })) {
             Ok(result) => result,
             Err(panic) => {
-                // The caller must transfer this exact owner into checked
-                // retirement even when unwinding interrupts the callback.
+                // Retain unknown callback responsibility for the caller's
+                // nonblocking full-tree/pipe settlement path.
                 self.alive = false;
                 self.link.close_stdin();
                 std::panic::resume_unwind(panic)
@@ -1838,24 +1848,104 @@ impl ModernWorker {
         }
     }
 
-    /// Observes existing checked cleanup without waiting or reaping the leader.
-    /// Only whole-tree settlement and all canonical pipe-thread joins permit
-    /// release. The owner runs `shutdown_checked` away from its supervisor.
+    /// Advances checked tree/pipe settlement without sleeping or joining an
+    /// unfinished thread. A live producer is Pending, never settlement proof.
     pub fn poll_preview_settled(&mut self) -> io::Result<bool> {
-        if self.cleanup_failed || self.link.cleanup_failed.load(Ordering::Acquire) {
-            return Err(io::Error::other("preview physical settlement failed"));
+        let result = self.poll_preview_settled_inner();
+        if result.is_err() {
+            self.cleanup_failed = true;
         }
-        let writer = self
-            .link
-            .stdin_thread
-            .try_lock()
-            .map_err(|_| io::Error::other("preview writer ownership unavailable"))?;
-        Ok(self.child.is_none()
+        result
+    }
+
+    fn poll_preview_settled_inner(&mut self) -> io::Result<bool> {
+        if self.cleanup_failed || self.link.cleanup_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("modern preview teardown failed"));
+        }
+        // An explicitly retained live producer is missing proof, not a license
+        // to kill it or release its permit. Idle exit observation keeps WNOWAIT.
+        if self.alive && self.poll_alive() {
+            return Ok(false);
+        }
+        self.link.close_stdin();
+        self.close_frame_delivery();
+        if let Some(child) = self.child.as_mut() {
+            let exited = child_exited(child)?;
+            #[cfg(unix)]
+            let may_reap = match kill_process_group(self.process_id) {
+                Ok(()) => true,
+                Err(error)
+                    if cfg!(target_vendor = "apple")
+                        && exited
+                        && error.raw_os_error() == Some(libc::EPERM) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            #[cfg(windows)]
+            let may_reap = self
+                .job
+                .as_ref()
+                .ok_or_else(|| io::Error::other("preview job ownership unavailable"))?
+                .poll_terminate()
+                .map_err(io::Error::other)?;
+            #[cfg(not(any(unix, windows)))]
+            let may_reap = false;
+            if may_reap && exited {
+                self.reaped = Some(child.wait()?);
+                self.child = None;
+            }
+        }
+        if self.child.is_none() && self.reaped.is_none() {
+            return Err(io::Error::other("preview child ownership lost before settlement"));
+        }
+        if self.reaped.is_some() && !self.tree_settled {
+            #[cfg(unix)]
+            {
+                self.tree_settled = process_group_absent(self.process_id)?;
+            }
+            #[cfg(windows)]
+            {
+                self.tree_settled = self
+                    .job
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("preview job ownership unavailable"))?
+                    .poll_terminate()
+                    .map_err(io::Error::other)?;
+            }
+            if self.tree_settled {
+                self.background.reap();
+            }
+        }
+        let writer = self.link.poll_stdin_writer()?;
+        let stdout = poll_owned_thread(&mut self.stdout_thread)?;
+        let stderr = poll_owned_thread(&mut self.stderr_thread)?;
+        Ok(writer && stdout && stderr && self.physically_settled())
+    }
+
+    fn close_frame_delivery(&mut self) {
+        if !self.frames_closed {
+            let (_, empty) = mpsc::sync_channel(1);
+            drop(std::mem::replace(&mut self.frames, empty));
+            self.frames_closed = true;
+        }
+    }
+
+    fn physically_settled(&self) -> bool {
+        self.child.is_none()
             && self.reaped.is_some()
             && self.tree_settled
             && self.stdout_thread.is_none()
             && self.stderr_thread.is_none()
-            && writer.is_none())
+            && self
+                .link
+                .stdin_thread
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+            && !self.cleanup_failed
+            && !self.link.cleanup_failed.load(Ordering::Acquire)
     }
 
     /// Delivers the latest complete configuration state to the plugin (spec 21.4).
@@ -2500,8 +2590,7 @@ impl ModernWorker {
     pub fn shutdown_checked(&mut self) -> Result<WorkerExit, HostError> {
         let exit = self.stop_child();
         // Release a reader blocked delivering its final frame, after child exit.
-        let (_, empty) = mpsc::sync_channel(1);
-        drop(std::mem::replace(&mut self.frames, empty));
+        self.close_frame_delivery();
         if let Some(reader) = self.stdout_thread.as_ref() {
             let deadline = Instant::now() + REAP_GRACE;
             while !reader.is_finished() && Instant::now() < deadline {
@@ -2518,11 +2607,7 @@ impl ModernWorker {
                 self.cleanup_failed = true;
             }
         }
-        if self.reaped.is_none()
-            || !self.tree_settled
-            || self.cleanup_failed
-            || self.link.cleanup_failed.load(Ordering::Acquire)
-        {
+        if !self.physically_settled() {
             return Err(HostError::TeardownFailed);
         }
         Ok(exit)
@@ -2709,12 +2794,6 @@ impl ModernWorker {
     /// finish so a crash diagnostic is complete.
     fn fail_and_reap(&mut self) {
         self.alive = false;
-        if self.preview_call {
-            // Callback admission is closed now; the supervisor transfers this
-            // exact owner and permit to off-supervisor checked cleanup.
-            self.link.close_stdin();
-            return;
-        }
         let _ = self.reap();
         self.drain_stderr();
     }
@@ -2786,10 +2865,7 @@ impl ModernWorker {
             #[cfg(unix)]
             let may_reap = match kill_process_group(self.process_id) {
                 Ok(()) => true,
-                // XNU killpg1 filters SZOMB members before counting permitted
-                // targets, so a held, exited leader alone yields EPERM. Reap
-                // only that observed leader, then require actual group absence
-                // below; EPERM itself never proves that descendants are gone.
+                // XNU filters held zombie leaders; EPERM is not tree proof.
                 Err(error) => {
                     cfg!(target_vendor = "apple") && exited && error.raw_os_error() == Some(libc::EPERM)
                 }
@@ -2948,6 +3024,22 @@ fn log_byte_len(frame: &Map<String, Value>) -> usize {
 // ---------------------------------------------------------------------------
 // Process teardown
 // ---------------------------------------------------------------------------
+
+/// Join only an already-finished canonical thread; never detach on failure.
+fn poll_owned_thread(owner: &mut Option<JoinHandle<()>>) -> io::Result<bool> {
+    let Some(handle) = owner.as_ref() else {
+        return Ok(true);
+    };
+    if !handle.is_finished() {
+        return Ok(false);
+    }
+    owner
+        .take()
+        .expect("finished thread retained")
+        .join()
+        .map_err(|_| io::Error::other("modern pipe thread panicked"))?;
+    Ok(true)
+}
 
 /// Signals the whole owned group while its leader PID is still unreaped.
 #[cfg(unix)]
@@ -3120,6 +3212,10 @@ mod tests {
             callback_admission: Mutex::new(None),
             cleanup_failed: AtomicBool::new(false),
         };
+        assert!(
+            !link.poll_stdin_writer().unwrap(),
+            "a live writer is not physical settlement"
+        );
         link.finish_stdin_writer();
         {
             let owner = link.stdin_thread.lock().unwrap();
@@ -3129,6 +3225,35 @@ mod tests {
         release.send(()).unwrap();
         link.finish_stdin_writer();
         assert!(link.stdin_thread.lock().unwrap().is_none());
+        assert!(link.poll_stdin_writer().unwrap());
+        assert!(
+            link.cleanup_failed.load(Ordering::Acquire),
+            "joining later cannot erase the original checked failure"
+        );
+    }
+
+    #[test]
+    fn panicked_pipe_thread_cannot_supply_a_clean_writer_proof() {
+        let handle = thread::spawn(|| panic!("controlled pipe writer failure"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "controlled writer did not terminate");
+            thread::yield_now();
+        }
+        let link = WorkerLink {
+            next_id: AtomicU64::new(0),
+            stdin: Mutex::new(None),
+            stdin_thread: Mutex::new(Some(handle)),
+            sensitive: AtomicBool::new(false),
+            callback_admission: Mutex::new(None),
+            cleanup_failed: AtomicBool::new(false),
+        };
+        assert!(link.poll_stdin_writer().is_err());
+        assert!(link.stdin_thread.lock().unwrap().is_none());
+        assert!(
+            link.cleanup_failed.load(Ordering::Acquire),
+            "a joined panic remains a failed physical cleanup"
+        );
     }
 
     #[test]
@@ -3229,7 +3354,7 @@ mod tests {
                 reaped: None,
                 hard_stopped: false,
                 preview_supported: false,
-                preview_call: false,
+                frames_closed: false,
                 commands_supported: false,
                 typed_supported: true,
                 presentation_supported: false,
