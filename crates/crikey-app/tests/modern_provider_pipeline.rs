@@ -1813,7 +1813,11 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 })
             });
             model.publish(generation, outcome.rows.to_vec(), false);
-            assert_eq!(model.preview_selection(), Some(selection.clone()));
+            let admitted_selection = model.preview_selection().unwrap();
+            assert_eq!(admitted_selection.view, selection.view);
+            assert_eq!(admitted_selection.target, selection.target);
+            assert_eq!(admitted_selection.generation, selection.generation);
+            let selection = admitted_selection;
             let link_target = wait_for(|| {
                 service.synchronize(&mut model, &search);
                 let frame = model.frame()?;
@@ -1875,7 +1879,10 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
             ) && frame.preview.link_target == link_target));
             model.publish(generation, outcome.rows.to_vec(), false);
             service.synchronize(&mut model, &search);
-            assert_eq!(model.preview_selection(), Some(selection));
+            let admitted_selection = model.preview_selection().unwrap();
+            assert_eq!(admitted_selection.view, selection.view);
+            assert_eq!(admitted_selection.target, selection.target);
+            assert_eq!(admitted_selection.generation, selection.generation);
             let metadata = model.frame().unwrap();
             assert!(
                 matches!(&metadata.preview.status, Some(crikey_ui::PreviewStatus::Content(content))

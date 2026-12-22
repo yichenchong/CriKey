@@ -37,6 +37,7 @@ struct AcceptedCatalog {
     generation: Generation,
     epoch: u64,
     source: Option<DeclaredCommandSource>,
+    presentation: Option<ProjectedRootPublication>,
 }
 #[derive(Debug)]
 struct ReadyCommands {
@@ -126,7 +127,368 @@ impl<'a> CommandCompositionContext<'a> {
     }
 }
 
+pub fn root_publication_identity(source: &crate::RootSource) -> crikey_ui::PublicationIdentity {
+    match source {
+        crate::RootSource::Catalog(source) => crikey_ui::PublicationIdentity::Catalog {
+            instance: source.instance,
+            generation: source.generation,
+            producer: source.producer,
+            publication: source.publication,
+        },
+        crate::RootSource::Suggestion { generation, producer } => {
+            crikey_ui::PublicationIdentity::Suggestion {
+                generation: *generation,
+                producer: *producer,
+            }
+        }
+    }
+}
+fn root_source_from_identity(identity: &crikey_ui::PublicationIdentity) -> crate::RootSource {
+    match identity {
+        crikey_ui::PublicationIdentity::Catalog {
+            instance,
+            generation,
+            producer,
+            publication,
+        } => crate::RootSource::Catalog(crate::DeclaredCommandSource {
+            instance: *instance,
+            generation: *generation,
+            producer: *producer,
+            publication: *publication,
+        }),
+        crikey_ui::PublicationIdentity::Suggestion { generation, producer } => {
+            crate::RootSource::Suggestion {
+                generation: *generation,
+                producer: *producer,
+            }
+        }
+    }
+}
+pub fn root_scope_from_identity(identity: &crikey_ui::ScopeIdentity) -> crate::RootScope {
+    crate::RootScope {
+        owner: identity.owner.clone(),
+        id: identity.id.clone(),
+        source: root_source_from_identity(&identity.source),
+    }
+}
+
+/// Compact presentation captured from one admitted publication. Only referenced
+/// sections and per-item scope IDs survive; schemas and unused declarations
+/// remain in the provider, not in every retained navigation row.
+#[derive(Debug)]
+pub(crate) struct ProjectedRootPublication {
+    pub(crate) owner: PluginId,
+    empty: crikey_ui::ResultPublication,
+    rows: BTreeMap<ItemId, crikey_ui::ResultPublication>,
+}
+impl ProjectedRootPublication {
+    pub(crate) fn new(snapshot: crate::RootPresentationSnapshot) -> Self {
+        let empty = crikey_ui::ResultPublication {
+            identity: root_publication_identity(&snapshot.source),
+            section: None,
+            scopes: Arc::default(),
+        };
+        let mut sections = BTreeMap::new();
+        let rows = snapshot
+            .presentation
+            .items
+            .iter()
+            .map(|item| {
+                let section = item.section.as_ref().and_then(|id| {
+                    if let Some(section) = sections.get(id) {
+                        return Some(Arc::clone(section));
+                    }
+                    let section = snapshot
+                        .presentation
+                        .sections
+                        .iter()
+                        .find(|section| &section.id == id)?;
+                    let section = Arc::new(section.clone());
+                    sections.insert(id.clone(), Arc::clone(&section));
+                    Some(section)
+                });
+                (
+                    item.target.item.clone(),
+                    crikey_ui::ResultPublication {
+                        identity: empty.identity.clone(),
+                        section,
+                        scopes: if item.scopes.is_empty() {
+                            Arc::clone(&empty.scopes)
+                        } else {
+                            item.scopes.clone().into()
+                        },
+                    },
+                )
+            })
+            .collect();
+        Self {
+            owner: snapshot.owner,
+            empty,
+            rows,
+        }
+    }
+
+    pub(crate) fn identity(&self) -> crikey_ui::PublicationIdentity {
+        self.empty.identity.clone()
+    }
+
+    pub(crate) fn row(&self, item: &ItemId) -> crikey_ui::ResultPublication {
+        self.rows.get(item).unwrap_or(&self.empty).clone()
+    }
+}
+
 impl SearchService {
+    pub fn root_inline_binding(
+        &self,
+        input: &crikey_ui::InlineArguments,
+    ) -> Option<crate::RootExecutableBinding> {
+        let binding = if let Some((reference, revision)) = &input.command {
+            self.check_command_revision(*revision).ok()?;
+            let command = self.command_registry.resolve(reference)?;
+            let item = declared_catalog_item(&self.catalog, &command.declaration)?;
+            if item.plugin_id != input.executable.target.owner
+                || item.stable_id != input.executable.target.item
+            {
+                return None;
+            }
+            let source = self
+                .command_sources
+                .accepted
+                .get(&reference.provider_id)?
+                .source
+                .as_ref()?;
+            self.plugin_actions
+                .as_ref()?
+                .root_binding(&input.executable, Some(source))?
+        } else {
+            let source = root_source_from_identity(&input.source);
+            let canonical = match &source {
+                crate::RootSource::Catalog(source) => Some(source),
+                _ => None,
+            };
+            self.plugin_actions
+                .as_ref()?
+                .root_binding(&input.executable, canonical)?
+        };
+        (binding.executable == input.executable
+            && root_publication_identity(&binding.source) == input.source
+            && binding.fingerprint == input.fingerprint)
+            .then_some(binding)
+    }
+    pub(crate) fn catalog_row_publication(
+        &self,
+        owner: &PluginId,
+        item: &ItemId,
+    ) -> Option<crikey_ui::ResultPublication> {
+        Some(
+            self.command_sources
+                .accepted
+                .get(owner)?
+                .presentation
+                .as_ref()?
+                .row(item),
+        )
+    }
+    pub fn root_presentations(&self) -> Vec<crate::RootPresentationSnapshot> {
+        self.plugin_actions
+            .as_ref()
+            .map_or_else(Vec::new, |router| router.root_presentations())
+    }
+    pub fn root_scope_choices(&self) -> Vec<crikey_ui::ScopeChoice> {
+        self.root_presentations()
+            .into_iter()
+            .flat_map(|snapshot| {
+                let source = root_publication_identity(&snapshot.source);
+                snapshot
+                    .presentation
+                    .scopes
+                    .iter()
+                    .map(|scope| crikey_ui::ScopeChoice {
+                        identity: crikey_ui::ScopeIdentity {
+                            owner: snapshot.owner.clone(),
+                            id: scope.id.clone(),
+                            source: source.clone(),
+                        },
+                        label: format!("{} — {}", snapshot.owner.0, scope.label),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+    pub fn resolve_root_scope(&self, identity: &crikey_ui::ScopeIdentity) -> Option<crate::RootScope> {
+        let scope = root_scope_from_identity(identity);
+        self.plugin_actions
+            .as_ref()?
+            .root_scope_current(&scope)
+            .then_some(scope)
+    }
+    fn root_row_membership<'a>(
+        &'a self,
+        row: &'a ResultRow,
+    ) -> Option<(&'a PluginId, &'a crikey_ui::ResultPublication)> {
+        let source = row.source.as_ref()?;
+        let publication = match &source.kind {
+            ResultSourceKind::Publication(publication) => publication,
+            ResultSourceKind::DeclaredCatalog { epoch } => {
+                let accepted = self.command_sources.accepted.get(&source.owner)?;
+                if accepted.epoch != *epoch {
+                    return None;
+                }
+                accepted.presentation.as_ref()?.rows.get(&source.item)?
+            }
+            ResultSourceKind::Ordinary => return None,
+        };
+        Some((&source.owner, publication))
+    }
+
+    pub fn project_root_rows(
+        &self,
+        mut rows: Vec<ResultRow>,
+        scope: Option<&crikey_ui::ScopeIdentity>,
+        limit: Option<usize>,
+    ) -> (Vec<ResultRow>, Vec<crikey_ui::SectionHeader>) {
+        if let Some(scope) = scope {
+            let current = self.resolve_root_scope(scope).is_some();
+            rows.retain(|row| {
+                self.root_row_membership(row).is_some_and(|(owner, publication)| {
+                    let producer_matches = match &scope.source {
+                        crikey_ui::PublicationIdentity::Suggestion { producer, .. } => {
+                            match &publication.identity {
+                                crikey_ui::PublicationIdentity::Suggestion {
+                                    producer: current, ..
+                                }
+                                | crikey_ui::PublicationIdentity::Catalog {
+                                    producer: current, ..
+                                } => current == producer,
+                            }
+                        }
+                        crikey_ui::PublicationIdentity::Catalog { .. } => true,
+                    };
+                    current
+                        && producer_matches
+                        && *owner == scope.owner
+                        && publication.scopes.contains(&scope.id)
+                })
+            });
+        }
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        type SectionKey = (PluginId, crikey_core::result_presentation::SectionId, String);
+        let mut groups: Vec<(Option<SectionKey>, bool, Vec<ResultRow>)> = Vec::new();
+        for row in rows {
+            let group = self.root_row_membership(&row).and_then(|(owner, publication)| {
+                let section = publication.section.as_ref()?;
+                Some((owner, &section.id, &section.label))
+            });
+            // Saved command sequences (home and fallbacks) are authoritative.
+            // Only contiguous commands share a header; ordinary results retain
+            // their global section grouping without crossing into that sequence.
+            let ordered = matches!(row.target, ActionTarget::Command(_));
+            let matches =
+                |key: &Option<SectionKey>| key.as_ref().map(|(owner, id, label)| (owner, id, label)) == group;
+            let existing = if ordered {
+                groups
+                    .last()
+                    .filter(|(key, was_ordered, _)| *was_ordered && matches(key))
+                    .map(|_| groups.len() - 1)
+            } else {
+                groups
+                    .iter()
+                    .position(|(key, ordered, _)| !*ordered && matches(key))
+            };
+            if let Some(index) = existing {
+                groups[index].2.push(row);
+            } else {
+                let group = group.map(|(owner, id, label)| (owner.clone(), id.clone(), label.clone()));
+                groups.push((group, ordered, vec![row]));
+            }
+        }
+        let mut rows = Vec::new();
+        let mut headers = Vec::new();
+        for (group, _, members) in groups {
+            if let Some((owner, id, label)) = group {
+                headers.push(crikey_ui::SectionHeader {
+                    row: rows.len(),
+                    owner,
+                    id,
+                    label,
+                });
+            }
+            rows.extend(members);
+        }
+        (rows, headers)
+    }
+    pub fn root_command_binding(
+        &self,
+        reference: &CommandRef,
+        revision: u64,
+    ) -> Result<Option<crate::RootExecutableBinding>, CommandInvokeError> {
+        self.check_command_revision(revision)?;
+        let command = self
+            .command_registry
+            .resolve(reference)
+            .ok_or(CommandInvokeError::Unavailable)?;
+        let ExecutableTarget::Item { action_id, .. } = &command.declaration.executable_target else {
+            return Ok(None);
+        };
+        let item = declared_catalog_item(&self.catalog, &command.declaration)
+            .ok_or(CommandInvokeError::Unavailable)?;
+        let source = self
+            .command_sources
+            .accepted
+            .get(&reference.provider_id)
+            .and_then(|catalog| catalog.source.as_ref())
+            .ok_or(CommandInvokeError::Unavailable)?;
+        let key = crikey_core::structured_arguments::ExecutableKey {
+            target: crikey_core::structured_arguments::OwnedItem {
+                owner: item.plugin_id.clone(),
+                item: item.stable_id.clone(),
+            },
+            action: action_id
+                .clone()
+                .or_else(|| item.actions.first().map(|action| action.action_id.clone())),
+        };
+        Ok(self
+            .plugin_actions
+            .as_ref()
+            .and_then(|router| router.root_binding(&key, Some(source))))
+    }
+    pub fn root_result_binding(
+        &self,
+        owner: &PluginId,
+        item: &ItemId,
+        action: Option<&crikey_core::ActionId>,
+        source: Option<&ResultSource>,
+    ) -> Option<crate::RootExecutableBinding> {
+        let key = crikey_core::structured_arguments::ExecutableKey {
+            target: crikey_core::structured_arguments::OwnedItem {
+                owner: owner.clone(),
+                item: item.clone(),
+            },
+            action: action.cloned(),
+        };
+        let canonical = match source.map(|source| &source.kind) {
+            Some(ResultSourceKind::DeclaredCatalog { epoch }) => {
+                Some(self.declared_catalog_source(owner, *epoch)?)
+            }
+            _ => None,
+        };
+        self.plugin_actions.as_ref()?.root_binding(&key, canonical)
+    }
+    pub fn submit_root_typed(
+        &self,
+        binding: &crate::RootExecutableBinding,
+        values: crikey_core::structured_arguments::ArgumentValues,
+    ) -> crikey_core::Result<crate::TypedActionReceipt> {
+        if self.command_admission_paused {
+            return Err(crikey_core::CoreError::Invalid(
+                "typed admission unavailable".into(),
+            ));
+        }
+        self.plugin_actions
+            .as_ref()
+            .ok_or_else(|| crikey_core::CoreError::Invalid("typed admission unavailable".into()))?
+            .submit_typed(binding, values)
+    }
     pub fn command_snapshot(&self) -> Arc<CommandRegistrySnapshot> {
         self.command_registry.snapshot()
     }
@@ -153,6 +515,10 @@ impl SearchService {
             .ok_or(RegistryError::RevisionExhausted)?;
         self.command_registry.revoke_owner(owner)?;
         self.command_sources.epoch = epoch;
+        let presentation = self.root_presentations().into_iter().find(|snapshot| {
+            snapshot.owner == *owner && matches!(&snapshot.source,
+                crate::RootSource::Catalog(source) if source.instance == instance && source.generation == generation)
+        }).map(ProjectedRootPublication::new);
         self.command_sources.accepted.insert(
             owner.clone(),
             AcceptedCatalog {
@@ -160,6 +526,7 @@ impl SearchService {
                 generation,
                 epoch,
                 source: None,
+                presentation,
             },
         );
         self.reconcile_command_owner(owner)
@@ -372,6 +739,12 @@ impl SearchService {
             .command_registry
             .resolve(reference)
             .ok_or(CommandInvokeError::Unavailable)?;
+        if self
+            .root_command_binding(reference, expected_registry_revision)?
+            .is_some()
+        {
+            return Err(CommandInvokeError::MissingArgument);
+        }
         match command.declaration.argument_policy {
             ArgumentPolicy::Required if argument.is_none_or(str::is_empty) => {
                 return Err(CommandInvokeError::MissingArgument)
@@ -580,6 +953,11 @@ impl SearchService {
                         continue;
                     };
                     if command.declaration.argument_policy == ArgumentPolicy::Forbidden
+                        || self
+                            .root_command_binding(reference, registry.revision)
+                            .ok()
+                            .flatten()
+                            .is_some()
                         || !search.eligible()
                         || !seen.insert(reference.clone())
                     {
@@ -720,6 +1098,12 @@ impl SearchService {
         let policy = declaration.map_or(ArgumentPolicy::Forbidden, |declaration| {
             declaration.argument_policy
         });
+        let typed = self
+            .root_command_binding(reference, registry.revision)
+            .ok()
+            .flatten()
+            .is_some();
+        let policy = if typed { ArgumentPolicy::Forbidden } else { policy };
         ResultRow {
             deferred_preview: item
                 .filter(|item| item.metadata.get("crikey.preview").map(String::as_str) == Some("deferred"))
@@ -795,7 +1179,11 @@ impl SearchService {
                 ArgumentPolicy::Optional => Some("optional argument".into()),
                 ArgumentPolicy::Required => Some("argument required".into()),
             },
-            status: (!available).then(|| "Unavailable".into()),
+            status: if typed && preferences.preferences.fallbacks.contains(reference) {
+                Some("Saved literal fallback unavailable for typed arguments".into())
+            } else {
+                (!available).then(|| "Unavailable".into())
+            },
             default_action: None,
             alternate_actions: item.map_or_else(Vec::new, |item| item.actions.clone()),
         }

@@ -224,7 +224,7 @@ impl fmt::Debug for NativeUiFrame {
 ///
 /// Not [`Eq`], because [`UiCommand`] is not: a page's pointer event carries
 /// float coordinates.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum NativeLauncherEvent {
     /// A platform activation request has reached the native event loop.
     ///
@@ -236,6 +236,10 @@ pub enum NativeLauncherEvent {
     /// `session` scopes effects such as hiding after a successful action. A
     /// late command from an older activation must never hide a newer one.
     Command { session: u64, command: UiCommand },
+    TypedInput {
+        session: u64,
+        submission: crate::TypedInputSubmission,
+    },
     /// A provider driver has an answer waiting for the UI thread to merge.
     ///
     /// Carries nothing: the answer itself lives in the driver the host will
@@ -293,7 +297,15 @@ pub fn release_launcher_textures(context: &egui::Context) -> Vec<egui::TextureId
 /// Ordered input and widget effects come from the first egui pass. Extra
 /// layout passes may refine the reported page size, but never replay input.
 pub fn build_launcher_frame(context: &egui::Context, input: RawInput, model: &ViewModel) -> NativeUiFrame {
-    build_launcher_frame_with_transparency(context, input, model, false, false)
+    build_launcher_frame_with_transparency(
+        context,
+        input,
+        model,
+        false,
+        false,
+        &mut crate::typed_input::TypedEditor::default(),
+        &mut Vec::new(),
+    )
 }
 
 #[derive(Clone)]
@@ -301,6 +313,7 @@ struct DeferredActionInput {
     token: u64,
     source: Arc<crate::ActionInputCheckpoint>,
     focus_ready: bool,
+    typed_focus: Option<egui::Id>,
     events: Vec<egui::Event>,
 }
 
@@ -354,21 +367,25 @@ fn prepare_action_input(
         });
         let valid = focused
             && editor_owned
+            && (owner.typed.is_none()
+                || (owner.typed != pending.source.typed && !pending.focus_ready)
+                || context.memory(|memory| memory.focused() == pending.typed_focus))
             && receipt.is_none_or(|receipt| receipt.accepted)
-            && owner.matches(
-                model.view,
-                model.generation,
-                &model.query,
-                model.rows.get(model.selected),
-                model.action_panel.as_ref(),
-                (model.preview.focused, model.preview.detail),
-            );
+            && owner.matches(crate::CurrentInputState {
+                view: model.view,
+                generation: model.generation,
+                query: &model.query,
+                row: model.rows.get(model.selected),
+                panel: model.action_panel.as_ref(),
+                preview_focus: (model.preview.focused, model.preview.detail),
+                typed: model.navigation.inline_arguments.as_ref(),
+            });
         if valid {
             pending.events.append(&mut input.events);
-            if receipt.is_none()
-                || (model.settings_open && owner.view != pending.source.view && !pending.focus_ready)
-            {
-                // Establish a fresh Settings surface's ordinary editor focus
+            let new_editor = model.settings_open && owner.view != pending.source.view
+                || owner.typed.is_some() && owner.typed != pending.source.typed;
+            if receipt.is_none() || (new_editor && !pending.focus_ready) {
+                // Establish the replacement surface's ordinary editor focus
                 // once before delivering the retained stream.
                 let establish_focus = receipt.is_some();
                 pending.focus_ready |= establish_focus;
@@ -383,7 +400,11 @@ fn prepare_action_input(
             }
             if model.action_panel.is_some() {
                 context.memory_mut(|memory| memory.request_focus(editor));
-            } else if !model.settings_open && model.page.is_none() && !model.preview.focused {
+            } else if !model.settings_open
+                && model.navigation.inline_arguments.is_none()
+                && model.page.is_none()
+                && !model.preview.focused
+            {
                 context.memory_mut(|memory| memory.request_focus(egui::Id::new("crikey-root-search")));
             }
             input.events = pending.events;
@@ -395,7 +416,11 @@ fn prepare_action_input(
             if resumed {
                 if model.action_panel.is_some() {
                     context.memory_mut(|memory| memory.request_focus(editor));
-                } else if !model.settings_open && model.page.is_none() && !model.preview.focused {
+                } else if !model.settings_open
+                    && model.navigation.inline_arguments.is_none()
+                    && model.page.is_none()
+                    && !model.preview.focused
+                {
                     context.memory_mut(|memory| memory.request_focus(egui::Id::new("crikey-root-search")));
                 }
             }
@@ -472,6 +497,11 @@ fn prepare_action_input(
                     token,
                     source: Arc::new(crate::ActionInputCheckpoint::of(model)),
                     focus_ready: false,
+                    typed_focus: model
+                        .navigation
+                        .inline_arguments
+                        .as_ref()
+                        .and_then(|_| context.memory(|memory| memory.focused())),
                     events,
                 }),
             );
@@ -486,6 +516,8 @@ fn build_launcher_frame_with_transparency(
     model: &ViewModel,
     transparent: bool,
     native_web_input: bool,
+    editor: &mut crate::typed_input::TypedEditor,
+    typed_submissions: &mut Vec<crate::TypedInputSubmission>,
 ) -> NativeUiFrame {
     if !native_web_input
         && model.page.as_ref().is_some_and(|page| {
@@ -507,9 +539,21 @@ fn build_launcher_frame_with_transparency(
     let mut commands = Vec::new();
     let mut pass_commands = Vec::new();
     let mut first_pass = true;
+    editor.capture_input_focus(context);
     let output = context.run(input, |context| {
         pass_commands.clear();
-        draw_launcher(context, model, &mut pass_commands, transparent, native_web_input);
+        draw_launcher(
+            context,
+            model,
+            &mut pass_commands,
+            transparent,
+            TypedInputPass {
+                editor,
+                submissions: typed_submissions,
+                admit_input: first_pass,
+            },
+            native_web_input,
+        );
         if first_pass {
             // egui 0.29 drains RawInput events into the first pass only.
             // Preserve that pass's ordered effects, including equal events and
@@ -536,6 +580,19 @@ fn build_launcher_frame_with_transparency(
         }
     });
     if waiting_for_input {
+        if model.navigation.inline_arguments.is_some() {
+            let focused = context.memory(|memory| memory.focused());
+            context.data_mut(|data| {
+                if let Some(Some(mut pending)) =
+                    data.remove_temp::<Option<DeferredActionInput>>(action_input_queue())
+                {
+                    if pending.focus_ready {
+                        pending.typed_focus = focused;
+                    }
+                    data.insert_temp(action_input_queue(), Some(pending));
+                }
+            });
+        }
         commands.clear();
     } else {
         let host_boundary = action_boundary.is_some();
@@ -1629,6 +1686,18 @@ where
         let Some(frame) = self.take_frame(session, acknowledge_wake) else {
             return false;
         };
+        if let Some(graphics) = self.graphics.as_mut() {
+            retire_replaced_inline_input(
+                self.frame
+                    .as_ref()
+                    .and_then(|frame| frame.navigation.inline_arguments.as_ref()),
+                frame.navigation.inline_arguments.as_ref(),
+                graphics.egui_state.egui_input_mut(),
+            );
+            graphics
+                .typed_editor
+                .retire_unless(frame.navigation.inline_arguments.as_ref());
+        }
         self.frame = Some(frame);
         let surface_id = self.web_surface_id();
         if self.ime.set_surface(surface_id) {
@@ -1677,10 +1746,34 @@ where
         self.consecutive_surface_retries = 0;
     }
 
+    fn flush_inline_input(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.navigation.inline_arguments.is_some())
+            && self
+                .graphics
+                .as_mut()
+                .is_some_and(|graphics| !graphics.egui_state.egui_input_mut().events.is_empty())
+        {
+            self.redraw(event_loop);
+        }
+    }
+
     fn dispatch_command(&mut self, event_loop: &ActiveEventLoop, command: UiCommand) {
         let Some(session) = self.active_session else {
             return;
         };
+        if matches!(
+            &command,
+            UiCommand::Dismiss
+                | UiCommand::Cancel
+                | UiCommand::Back
+                | UiCommand::OpenSettings
+                | UiCommand::SetScope(_)
+        ) {
+            self.flush_inline_input(event_loop);
+        }
         (self.on_event)(NativeLauncherEvent::Command { session, command });
         if self.accept_latest_frame(session, false) {
             self.request_redraw();
@@ -1746,6 +1839,11 @@ where
         }
         for command in draw.commands {
             self.dispatch_command(event_loop, command);
+        }
+        for submission in draw.typed_submissions {
+            if let Some(session) = self.active_session {
+                (self.on_event)(NativeLauncherEvent::TypedInput { session, submission });
+            }
         }
     }
 
@@ -2011,6 +2109,16 @@ where
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: NativeEvent) {
+        if matches!(
+            &event,
+            NativeEvent::Activate { .. }
+                | NativeEvent::Toggle { .. }
+                | NativeEvent::Hide { .. }
+                | NativeEvent::ProviderAnswer { .. }
+                | NativeEvent::ActionCompletion
+        ) {
+            self.flush_inline_input(event_loop);
+        }
         match event {
             NativeEvent::Activate {
                 session,
@@ -2120,6 +2228,9 @@ where
             // cancel recording, or dismiss before the queued global receipt.
             return;
         }
+        if matches!(&event, WindowEvent::Focused(false) | WindowEvent::CloseRequested) {
+            self.flush_inline_input(event_loop);
+        }
 
         // Touch must cross the same immediate ownership boundary as native
         // keys and mouse input. Deferring it until redraw reorders a tap before
@@ -2141,11 +2252,16 @@ where
                     is_synthetic: false,
                     ..
                 } if self.active_session.is_some() && !self.ime.composing => {
-                    if self
-                        .graphics
-                        .as_ref()
-                        .is_some_and(|graphics| has_action_input(&graphics.egui_context))
-                    {
+                    if self.graphics.as_ref().is_some_and(|graphics| {
+                        has_action_input(&graphics.egui_context)
+                            || graphics.egui_context.memory(|memory| memory.any_popup_open())
+                            || defer_scope_key(
+                                &graphics.egui_context,
+                                event.logical_key.as_ref(),
+                                self.modifiers,
+                                self.frame.as_ref(),
+                            )
+                    }) {
                         None
                     } else {
                         translate_keyboard(event, self.modifiers, self.frame.as_ref())
@@ -2168,7 +2284,7 @@ where
                     && self.modifiers.alt_key()
                     || matches!(event.logical_key.as_ref(), Key::Character(text) if text.eq_ignore_ascii_case("k"))
                         && (self.modifiers.control_key() || self.modifiers.super_key());
-                discovery || self.frame.as_ref().is_some_and(|frame| frame.action_panel.is_some() || !frame.navigation.recall.is_empty())
+                discovery || self.frame.as_ref().is_some_and(|frame| frame.action_panel.is_some() || !frame.navigation.recall.is_empty() || frame.navigation.inline_arguments.is_some())
                     && matches!(event.logical_key.as_ref(), Key::Named(
                         NamedKey::Enter | NamedKey::Escape | NamedKey::ArrowUp | NamedKey::ArrowDown
                         | NamedKey::PageUp | NamedKey::PageDown))
@@ -2369,6 +2485,7 @@ struct GraphicsState {
     renderer: Renderer,
     egui_context: egui::Context,
     egui_state: egui_winit::State,
+    typed_editor: crate::typed_input::TypedEditor,
 }
 
 /// Whether this frame shows a result list at all.
@@ -2412,6 +2529,9 @@ fn desired_window_height(model: &ViewModel, expanded_height: u32) -> u32 {
         || model.navigation.can_go_back
         || model.navigation.unavailable.is_some()
         || !model.navigation.recall.is_empty()
+        || model.navigation.inline_arguments.is_some()
+        || !model.navigation.scopes.is_empty()
+        || !model.navigation.section_headers.is_empty()
     {
         return expanded_height;
     }
@@ -2745,6 +2865,7 @@ impl GraphicsState {
         );
         let renderer = Renderer::new(&device, format, None, 1, false);
         Ok(Self {
+            typed_editor: crate::typed_input::TypedEditor::default(),
             window,
             transparent,
             shaped,
@@ -2828,6 +2949,7 @@ impl GraphicsState {
     }
 
     fn hide(&mut self) {
+        self.typed_editor.clear();
         clear_action_input(&self.egui_context);
         let _ = self.egui_state.take_egui_input(&self.window);
         self.window.set_ime_allowed(false);
@@ -2936,8 +3058,16 @@ impl GraphicsState {
         // The window's own shape follows the frame, because the preference
         // that decides it can be changed while the launcher is running.
         self.apply_window_rounding(model.rounded_corners);
-        let NativeUiFrame { output, commands } =
-            build_launcher_frame_with_transparency(&self.egui_context, input, model, self.transparent, true);
+        let mut typed_submissions = Vec::new();
+        let NativeUiFrame { output, commands } = build_launcher_frame_with_transparency(
+            &self.egui_context,
+            input,
+            model,
+            self.transparent,
+            true,
+            &mut self.typed_editor,
+            &mut typed_submissions,
+        );
         let egui::FullOutput {
             platform_output,
             textures_delta,
@@ -2972,6 +3102,7 @@ impl GraphicsState {
                 }
                 return Ok(DrawResult {
                     commands,
+                    typed_submissions,
                     presented_at: None,
                     repaint_after,
                     retry: true,
@@ -2983,6 +3114,7 @@ impl GraphicsState {
                 }
                 return Ok(DrawResult {
                     commands,
+                    typed_submissions,
                     presented_at: None,
                     repaint_after,
                     retry: true,
@@ -3037,6 +3169,7 @@ impl GraphicsState {
 
         Ok(DrawResult {
             commands,
+            typed_submissions,
             presented_at: Some(presented_at),
             repaint_after,
             retry: false,
@@ -3046,6 +3179,7 @@ impl GraphicsState {
 
 struct DrawResult {
     commands: Vec<UiCommand>,
+    typed_submissions: Vec<crate::TypedInputSubmission>,
     presented_at: Option<Instant>,
     repaint_after: Duration,
     retry: bool,
@@ -3431,6 +3565,9 @@ fn translate_logical_key(
     if model.is_some_and(|model| model.settings_open) {
         return matches!(key, Key::Named(NamedKey::Escape)).then_some(UiCommand::Cancel);
     }
+    if model.is_some_and(|model| model.navigation.inline_arguments.is_some()) {
+        return None;
+    }
     if matches!(key, Key::Named(NamedKey::Enter)) && modifiers.alt_key()
         || matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("k"))
             && (modifiers.control_key() || modifiers.super_key())
@@ -3454,6 +3591,9 @@ fn translate_logical_key(
         if model.is_some_and(|model| model.preview.focused) {
             return matches!(key, Key::Named(NamedKey::Escape)).then_some(UiCommand::LeavePreview);
         }
+    }
+    if scope_shortcut(key.clone(), modifiers, model) {
+        return None;
     }
     match key {
         Key::Named(NamedKey::ArrowDown) => Some(UiCommand::SelectNext),
@@ -3527,19 +3667,770 @@ fn canvas_fill(colors: theme::Palette, transparent: bool) -> egui::Color32 {
 /// short of where it thought it would.
 const BLOCK_GAP: f32 = theme::ITEM_SPACING_Y + theme::SPACE_3;
 
+/// Raw events belong to the editor shown when they entered the native queue.
+/// A synchronous host callback can replace it before the next egui pass.
+fn retire_replaced_inline_input(
+    previous: Option<&crate::InlineArguments>,
+    next: Option<&crate::InlineArguments>,
+    input: &mut RawInput,
+) {
+    if previous.is_some_and(|previous| {
+        next.is_none_or(|next| {
+            previous.revision != next.revision
+                || previous.view != next.view
+                || previous.generation != next.generation
+                || previous.fingerprint != next.fingerprint
+                || previous.executable != next.executable
+                || previous.source != next.source
+                || previous.command != next.command
+        })
+    }) {
+        input.events.clear();
+    }
+}
+
+/// Borrows the native editor and its move-only output for one egui pass.
+struct TypedInputPass<'a> {
+    editor: &'a mut crate::typed_input::TypedEditor,
+    submissions: &'a mut Vec<crate::TypedInputSubmission>,
+    admit_input: bool,
+}
+
+#[cfg(test)]
+mod scope_ingress_tests {
+    use super::*;
+
+    #[test]
+    fn queued_password_paste_is_retired_before_replacement_public_command_accepts_input() {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, NonSecretValue, OwnedItem,
+            StructuredValue,
+        };
+        use crikey_core::{CommandRef, Generation, ItemId, PluginId};
+        fn text_position(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, needle)),
+                _ => None,
+            }
+        }
+        let owner = PluginId("typed.shortcuts".into());
+        let schema = |private| {
+            Arc::new(ArgumentSchema {
+                fields: vec![ArgumentField {
+                    id: FieldId("value".into()),
+                    label: "Value".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: if private {
+                        FieldKind::Password {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                        }
+                    } else {
+                        FieldKind::Text {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                            default: None,
+                            multiline: false,
+                        }
+                    },
+                }],
+            })
+        };
+        let executable = |id: &str| ExecutableKey {
+            target: OwnedItem {
+                owner: owner.clone(),
+                item: ItemId(id.into()),
+            },
+            action: None,
+        };
+        let source = crate::PublicationIdentity::Catalog {
+            instance: 1,
+            generation: Generation::ZERO,
+            producer: 7,
+            publication: 1,
+        };
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.begin_generation(Generation::from_raw(1));
+        assert!(state.open_inline_arguments(
+            1,
+            executable("private"),
+            schema(true),
+            source.clone(),
+            Some((
+                CommandRef {
+                    provider_id: owner.clone(),
+                    command_id: "private".into()
+                },
+                1
+            ))
+        ));
+        let old = state.frame().unwrap();
+        let context = create_launcher_context();
+        let mut editor = crate::typed_input::TypedEditor::default();
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 540.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        build_launcher_frame_with_transparency(
+            &context,
+            input(Vec::new()),
+            &old,
+            false,
+            false,
+            &mut editor,
+            &mut Vec::new(),
+        );
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-password", 1u64, "value"))));
+        let canary = "old-password-queued-canary";
+        let mut queued = input(vec![egui::Event::Paste(canary.into())]);
+        // The host drains an actual replacement typed-command transition while
+        // raw paste is still queued, before the next renderer input pass.
+        assert!(state.open_root_input());
+        state.begin_generation(Generation::from_raw(2));
+        assert!(state.open_inline_arguments(
+            2,
+            executable("public"),
+            schema(false),
+            source,
+            Some((
+                CommandRef {
+                    provider_id: owner,
+                    command_id: "public".into()
+                },
+                1
+            ))
+        ));
+        let replacement = state.frame().unwrap();
+        retire_replaced_inline_input(
+            old.navigation.inline_arguments.as_ref(),
+            replacement.navigation.inline_arguments.as_ref(),
+            &mut queued,
+        );
+        editor.retire_unless(replacement.navigation.inline_arguments.as_ref());
+        let mut submissions = Vec::new();
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            queued,
+            &replacement,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(submissions.is_empty());
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert!(state.inline_arguments().unwrap().draft.values.is_empty());
+        // Like NativeApplication, retain the accepted frame until the model
+        // publishes another one. frame() is an edge-triggered drain, not a getter:
+        // retiring a stale paste need not mutate the replacement model.
+        let mut view = state.frame().unwrap_or(replacement);
+        // Fresh input under the new owner still reaches the public draft and Run.
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-text", 2u64, "value"))));
+        let fresh = "fresh public value";
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            input(vec![egui::Event::Text(fresh.into())]),
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert_eq!(
+            state
+                .inline_arguments()
+                .unwrap()
+                .draft
+                .values
+                .get(&FieldId("value".into())),
+            Some(&NonSecretValue::Text(fresh.into()))
+        );
+        let run = frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, "Run command"))
+            .unwrap();
+        let mut enter = input(vec![
+            egui::Event::PointerMoved(run),
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // A newly published draft is the same editor but a different frame.
+        // Its raw Run click must survive the real accepted-frame helper.
+        let current = state.frame().expect("fresh public draft publishes a frame");
+        retire_replaced_inline_input(
+            view.navigation.inline_arguments.as_ref(),
+            current.navigation.inline_arguments.as_ref(),
+            &mut enter,
+        );
+        view = current;
+        build_launcher_frame_with_transparency(
+            &context,
+            enter,
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert_eq!(submissions.len(), 1);
+        assert!(matches!(
+            submissions[0].values.0.get(&FieldId("value".into())),
+            Some(StructuredValue::NonSecret(NonSecretValue::Text(value))) if value.as_str() == fresh
+        ));
+    }
+
+    #[test]
+    fn native_scoped_password_paste_keeps_batch_start_ownership_when_mouse_opens_scope() {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, NonSecretValue, OwnedItem,
+            StructuredValue,
+        };
+        use crikey_core::{Generation, ItemId, PluginId};
+
+        fn text_position(frame: &NativeUiFrame, needle: &str, exact: bool) -> Option<egui::Pos2> {
+            fn find(shape: &egui::Shape, needle: &str, exact: bool) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text)
+                        if if exact {
+                            text.galley.text() == needle
+                        } else {
+                            text.galley.text().contains(needle)
+                        } =>
+                    {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, needle, exact)),
+                    _ => None,
+                }
+            }
+            frame
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| find(&shape.shape, needle, exact))
+        }
+        fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        let owner = PluginId("scoped.typed".into());
+        let target = OwnedItem {
+            owner: owner.clone(),
+            item: ItemId("typed".into()),
+        };
+        let row = crate::ResultRow {
+            target: crate::ActionTarget::Result {
+                owner: owner.clone(),
+                item: target.item.clone(),
+            },
+            source: Some(crate::ResultSource {
+                owner: owner.clone(),
+                item: target.item.clone(),
+                kind: crate::ResultSourceKind::Ordinary,
+            }),
+            command_state: None,
+            label: "Scoped typed result".into(),
+            description: String::new(),
+            deferred_preview: None,
+            icon_reference: None,
+            icon: None,
+            category: "command".into(),
+            plugin_name: owner.0.clone(),
+            highlights: Vec::new(),
+            argument_hint: None,
+            status: None,
+            default_action: None,
+            alternate_actions: Vec::new(),
+        };
+        let first = Generation::from_raw(1);
+        let generation = Generation::from_raw(2);
+        let scope = crate::ScopeChoice {
+            identity: crate::ScopeIdentity {
+                owner: owner.clone(),
+                id: crikey_core::result_presentation::ScopeId("local".into()),
+                source: crate::PublicationIdentity::Suggestion {
+                    generation: first,
+                    producer: 7,
+                },
+            },
+            label: "Local typed commands".into(),
+        };
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.apply(UiCommand::SetQuery("typed scoped".into()));
+        state.begin_generation(first);
+        state.set_root_presentation(first, vec![scope.clone()], Vec::new(), vec![target.clone()]);
+        state.publish(first, vec![row.clone()], false);
+        assert!(
+            matches!(state.apply(UiCommand::SetScope(Some(scope.identity.clone()))),
+            Some(crate::UiEffect::Query(query)) if query == "typed scoped")
+        );
+        state.begin_generation(generation);
+        state.set_root_presentation(generation, vec![scope.clone()], Vec::new(), vec![target.clone()]);
+        state.publish(generation, vec![row], false);
+        assert!(matches!(state.apply(UiCommand::ActivateActionless {
+            target: crate::ActionTarget::Result { owner: owner.clone(), item: target.item.clone() },
+        }), Some(crate::UiEffect::ExecuteActionless {
+            owner: admitted_owner, item, generation: admitted_generation, ..
+        }) if admitted_owner == owner && item == target.item && admitted_generation == generation));
+        let schema = Arc::new(ArgumentSchema {
+            fields: vec![
+                ArgumentField {
+                    id: FieldId("username".into()),
+                    label: "Username".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Text {
+                        min_bytes: 1,
+                        max_bytes: 32,
+                        default: Some("ready".into()),
+                        multiline: false,
+                    },
+                },
+                ArgumentField {
+                    id: FieldId("password".into()),
+                    label: "Password".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: FieldKind::Password {
+                        min_bytes: 1,
+                        max_bytes: 64,
+                    },
+                },
+            ],
+        });
+        assert!(state.open_inline_arguments(
+            1,
+            ExecutableKey { target, action: None },
+            schema.clone(),
+            crate::PublicationIdentity::Suggestion {
+                generation,
+                producer: 7
+            },
+            None,
+        ));
+        let canary = "scope-private-canary";
+        let context = create_launcher_context();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut editor = crate::typed_input::TypedEditor::default();
+        let mut view = state.frame().unwrap();
+        let mut draw = |state: &mut crate::LauncherViewModel, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 540.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut submissions = Vec::new();
+            let mut frame = build_launcher_frame_with_transparency(
+                &context,
+                input,
+                &view,
+                false,
+                false,
+                &mut editor,
+                &mut submissions,
+            );
+            assert!(text_position(&frame, canary, false).is_none());
+            assert!(text_position(&frame, "ignored-paste", false).is_none());
+            assert!(!format!("{:?}", frame.commands).contains(canary));
+            for command in frame.commands.drain(..) {
+                assert!(!matches!(command, UiCommand::Cancel | UiCommand::SetScope(_)));
+                assert!(state.apply(command).is_none());
+            }
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            (frame, submissions)
+        };
+
+        let (initial, submissions) = draw(&mut state, Vec::new());
+        assert!(submissions.is_empty());
+        draw(
+            &mut state,
+            click(text_position(&initial, "Enter password", true).unwrap()),
+        );
+        assert_eq!(
+            context.memory(|memory| memory.focused()),
+            Some(egui::Id::new(("inline-password", 1u64, "password")))
+        );
+        let mut events = vec![egui::Event::Paste(canary.into())];
+        events.extend(click(
+            text_position(&initial, "Local typed commands", true).unwrap(),
+        ));
+        let (opening, submissions) = draw(&mut state, events);
+        assert!(submissions.is_empty());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(opening.output.platform_output.ime.is_none());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        assert!(state.admits_root_generation(generation));
+        let (popup, _) = draw(&mut state, Vec::new());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(text_position(&popup, "All", true).is_some());
+        assert!(text_position(&popup, "••••••••", true).is_some());
+
+        // The inverse batch starts with the popup owning input: this paste
+        // must not append to the private value retained from the prefix above.
+        let (blocked, submissions) = draw(&mut state, vec![egui::Event::Paste("ignored-paste".into())]);
+        assert!(submissions.is_empty());
+        assert!(context.memory(|memory| memory.any_popup_open()));
+        assert!(blocked.output.platform_output.ime.is_none());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        let (closed, submissions) = draw(
+            &mut state,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(submissions.is_empty());
+        assert!(!context.memory(|memory| memory.any_popup_open()));
+        assert!(state.inline_arguments().is_some());
+        assert!(text_position(&closed, "••••••••", true).is_some());
+        assert_eq!(state.selected_scope(), Some(&scope.identity));
+        assert!(state.admits_root_generation(generation));
+
+        let (_, mut submissions) = draw(
+            &mut state,
+            click(text_position(&closed, "Run command", true).unwrap()),
+        );
+        let submission = submissions
+            .pop()
+            .expect("real Run button submits the retained private value");
+        assert!(submissions.is_empty());
+        assert!(state.accepts_typed_draft(
+            submission.revision,
+            submission.draft_revision,
+            submission.view,
+            submission.generation
+        ));
+        assert!(schema.validate_values(&submission.values).is_ok());
+        assert!(matches!(submission.values.0.get(&FieldId("password".into())),
+            Some(StructuredValue::Password(password)) if password.expose_plaintext() == canary));
+        let draft = &state.inline_arguments().unwrap().draft.values;
+        assert_eq!(
+            draft.get(&FieldId("username".into())),
+            Some(&NonSecretValue::Text("ready".into()))
+        );
+        assert_eq!(draft.len(), 1);
+    }
+
+    #[test]
+    fn native_scope_chord_preserves_plain_tab_query_completion() {
+        for available in [false, true] {
+            let mut state = crate::LauncherViewModel::new();
+            state.activate();
+            state.apply(UiCommand::SetQuery("scope".into()));
+            let generation = crikey_core::Generation::from_raw(1);
+            let identity = crate::ScopeIdentity {
+                owner: crikey_core::PluginId("scope.owner".into()),
+                id: crikey_core::result_presentation::ScopeId("private".into()),
+                source: crate::PublicationIdentity::Suggestion {
+                    generation,
+                    producer: 1,
+                },
+            };
+            let mut restoration = state.navigation_restoration();
+            restoration.scope = Some(identity.clone());
+            state.restore_navigation_state(restoration);
+            state.begin_generation(generation);
+            state.set_root_presentation(
+                generation,
+                if available {
+                    vec![crate::ScopeChoice {
+                        identity,
+                        label: "Private".into(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+                Vec::new(),
+            );
+            let frame = state.frame().unwrap();
+            assert!(translate_logical_key(
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::ALT,
+                Some(&frame)
+            )
+            .is_none());
+            let context = create_launcher_context();
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::ALT,
+                Some(&frame)
+            ));
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::ArrowDown),
+                ModifiersState::empty(),
+                Some(&frame)
+            ));
+            assert!(defer_scope_key(
+                &context,
+                Key::Named(NamedKey::Enter),
+                ModifiersState::empty(),
+                Some(&frame)
+            ));
+            assert!(matches!(
+                translate_logical_key(Key::Named(NamedKey::Tab), ModifiersState::empty(), Some(&frame)),
+                Some(UiCommand::Complete)
+            ));
+        }
+    }
+}
+
+fn scope_shortcut(key: Key<&str>, modifiers: ModifiersState, model: Option<&ViewModel>) -> bool {
+    matches!(key, Key::Named(NamedKey::ArrowDown))
+        && modifiers == ModifiersState::ALT
+        && model.is_some_and(|model| {
+            !model.settings_open
+                && model.page.is_none()
+                && model.action_panel.is_none()
+                && model.navigation.inline_arguments.is_none()
+                && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some())
+        })
+}
+
+/// Latch ingress before redraw, so arrows queued after Alt+Down cannot still
+/// become list commands while the popup's opening key waits in egui input.
+fn defer_scope_key(
+    context: &egui::Context,
+    key: Key<&str>,
+    modifiers: ModifiersState,
+    model: Option<&ViewModel>,
+) -> bool {
+    if scope_shortcut(key, modifiers, model) {
+        context.data_mut(|data| data.insert_temp(scope_picker_id(), 0usize));
+    }
+    scope_owns_keyboard(context)
+}
+
+fn scope_picker_id() -> egui::Id {
+    egui::Id::new("crikey-scope-picker")
+}
+
+fn scope_owns_keyboard(context: &egui::Context) -> bool {
+    let (cursor, id) = context.data(|data| {
+        (
+            data.get_temp::<usize>(scope_picker_id()),
+            data.get_temp::<egui::Id>(scope_picker_id()),
+        )
+    });
+    cursor.is_some() || id.is_some_and(|id| egui::ComboBox::is_open(context, id))
+}
+
+/// Alt+Down enters the real scope popup; plain Tab remains query completion.
+/// Keep its keyboard cursor separate from the selected, owner-qualified scope.
+fn scope_keyboard(context: &egui::Context, model: &ViewModel, commands: &mut Vec<UiCommand>) {
+    let visible = !model.settings_open
+        && model.page.is_none()
+        && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some());
+    let enabled = visible && model.action_panel.is_none() && model.navigation.inline_arguments.is_none();
+    let id = context.data(|data| data.get_temp::<egui::Id>(scope_picker_id()));
+    let mut cursor = context.data(|data| data.get_temp::<usize>(scope_picker_id()));
+    if !enabled {
+        // Typed fields disable query keyboard ingress, not the visible mouse
+        // picker. Its popup still owns input until the user actually closes it.
+        if !visible && id.is_some_and(|id| egui::ComboBox::is_open(context, id)) {
+            context.memory_mut(|memory| memory.close_popup());
+        }
+        cursor = None;
+    } else if id.is_some_and(|id| !egui::ComboBox::is_open(context, id)) {
+        cursor = None;
+    }
+    let composing = context.data(|data| {
+        data.get_temp::<bool>(egui::Id::new("crikey-action-ime"))
+            .unwrap_or(false)
+    }) || context.input(|input| {
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(_)))
+    });
+    let enter = enabled
+        && !composing
+        && context.input_mut(|input| {
+            let mut enter = false;
+            input.events.retain(|event| {
+                let shortcut = matches!(event,
+                    egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(egui::Modifiers::ALT));
+                enter |= shortcut;
+                !shortcut
+            });
+            enter
+        });
+    if enter {
+        cursor = Some(
+            model
+                .navigation
+                .scopes
+                .iter()
+                .position(|choice| Some(&choice.identity) == model.navigation.selected_scope.as_ref())
+                .map_or(0, |index| index + 1),
+        );
+        if let Some(id) = id {
+            context.memory_mut(|memory| {
+                memory.request_focus(id);
+                memory.open_popup(id.with("popup"));
+            });
+        }
+    }
+    if let Some(mut index) = cursor {
+        index = index.min(model.navigation.scopes.len());
+        let mut close = false;
+        context.input_mut(|input| {
+            input.events.retain(|event| {
+                if close {
+                    return true;
+                }
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.matches_exact(egui::Modifiers::NONE) {
+                    return true;
+                }
+                match key {
+                    egui::Key::ArrowDown => index = (index + 1).min(model.navigation.scopes.len()),
+                    egui::Key::ArrowUp => index = index.saturating_sub(1),
+                    egui::Key::Enter => {
+                        commands.push(UiCommand::SetScope(
+                            index
+                                .checked_sub(1)
+                                .map(|index| model.navigation.scopes[index].identity.clone()),
+                        ));
+                        close = true;
+                    }
+                    egui::Key::Escape => close = true,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if close {
+            context.memory_mut(|memory| {
+                memory.close_popup();
+                memory.request_focus(egui::Id::new("crikey-root-search"));
+            });
+            cursor = None;
+        } else {
+            cursor = Some(index);
+        }
+    }
+    context.data_mut(|data| {
+        data.remove::<usize>(scope_picker_id());
+        if let Some(index) = cursor {
+            data.insert_temp(scope_picker_id(), index);
+        }
+    });
+}
+
 fn draw_launcher(
     context: &egui::Context,
     model: &ViewModel,
     commands: &mut Vec<UiCommand>,
     transparent: bool,
+    typed: TypedInputPass<'_>,
     native_web_input: bool,
 ) {
     let colors = theme::palette();
+    // Admit the query prefix through its real TextEdit before opening the
+    // scope control. Native ingress may coalesce typing, Alt+Down and picker
+    // keys; neither side may steal the other's text.
+    let mut scope_tail = if context
+        .memory(|memory| memory.focused() == Some(egui::Id::new("crikey-root-search")))
+        && !context.memory(|memory| memory.any_popup_open())
+        && scope_shortcut(Key::Named(NamedKey::ArrowDown), ModifiersState::ALT, Some(model))
+    {
+        context.input_mut(|input| {
+            let boundary = input.events.iter().position(|event| {
+                matches!(event,
+                egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, modifiers, .. }
+                    if modifiers.matches_exact(egui::Modifiers::ALT))
+            });
+            boundary.map(|index| input.events.split_off(index))
+        })
+    } else {
+        None
+    };
+    if scope_tail.is_none() {
+        scope_keyboard(context, model, commands);
+    }
     if model.page.is_some() || model.settings_open || !shows_results(model) {
         preview_render::release_texture(context);
     }
-    preview_render::keyboard(context, model, commands);
-    action_render::keyboard(context, model, commands);
+    if model.navigation.inline_arguments.is_none() {
+        preview_render::keyboard(context, model, commands);
+        action_render::keyboard(context, model, commands);
+    }
     let recall_composing = context.data(|data| {
         data.get_temp::<bool>(egui::Id::new("crikey-action-ime"))
             .unwrap_or(false)
@@ -3566,9 +4457,9 @@ fn draw_launcher(
     // from the egui frame rather than translated out of the raw key event so
     // that the headless frame builder answers to the shortcut exactly as the
     // window does, and so the query field never also receives the comma.
-    if model.page.as_ref().is_none_or(|page| page.frame.web.is_none())
-        && context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
-    {
+    let open_settings = model.page.as_ref().is_none_or(|page| page.frame.web.is_none())
+        && context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma));
+    if open_settings && model.navigation.inline_arguments.is_none() {
         commands.push(UiCommand::OpenSettings);
     }
     // Page rasters and an engine frame belong only to the page that supplied
@@ -3600,7 +4491,92 @@ fn draw_launcher(
                 .inner_margin(Margin::same(theme::PANEL_MARGIN)),
         )
         .show(context, |ui| {
-            draw_query(ui, model, commands, colors);
+            draw_query(ui, model, commands, colors, scope_tail.is_some());
+            if let Some(events) = scope_tail.take() {
+                ui.input_mut(|input| input.events = events);
+                scope_keyboard(context, model, commands);
+            }
+            if !model.settings_open
+                && model.page.is_none()
+                && (!model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some())
+            {
+                let selected = model.navigation.selected_scope.as_ref();
+                let available = selected.and_then(|identity| {
+                    model
+                        .navigation
+                        .scopes
+                        .iter()
+                        .find(|choice| &choice.identity == identity)
+                });
+                let unavailable = selected.is_some() && available.is_none();
+                ui.horizontal(|ui| {
+                    if unavailable {
+                        ui.label("Unavailable scope");
+                        if ui.button("All").clicked() {
+                            commands.push(UiCommand::SetScope(None));
+                        }
+                    }
+                    let label = if unavailable {
+                        "Choose scope"
+                    } else {
+                        available.map_or("All", |choice| choice.label.as_str())
+                    };
+                    let id = ui.make_persistent_id(egui::Id::new("root-scope"));
+                    ui.ctx().data_mut(|data| data.insert_temp(scope_picker_id(), id));
+                    let cursor = ui.ctx().data(|data| data.get_temp::<usize>(scope_picker_id()));
+                    if cursor.is_some() {
+                        ui.memory_mut(|memory| {
+                            memory.request_focus(id);
+                            memory.open_popup(id.with("popup"));
+                        });
+                    }
+                    egui::ComboBox::from_id_salt("root-scope")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    cursor.map_or(selected.is_none(), |index| index == 0),
+                                    "All",
+                                )
+                                .clicked()
+                            {
+                                commands.push(UiCommand::SetScope(None));
+                            }
+                            for (index, choice) in model.navigation.scopes.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        cursor.map_or(selected == Some(&choice.identity), |cursor| {
+                                            cursor == index + 1
+                                        }),
+                                        &choice.label,
+                                    )
+                                    .clicked()
+                                {
+                                    commands.push(UiCommand::SetScope(Some(choice.identity.clone())));
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Alt+Down: choose scope; Up/Down: move; Enter: select; Esc: close");
+                });
+            }
+            if !model.settings_open && model.page.is_none() && model.navigation.inline_arguments.is_some() {
+                egui::ScrollArea::vertical()
+                    .id_salt("inline-input")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        if let Some(submission) = typed.editor.draw(
+                            ui,
+                            model.navigation.inline_arguments.as_ref(),
+                            commands,
+                            typed.admit_input,
+                        ) {
+                            typed.submissions.push(submission);
+                        }
+                    });
+            } else {
+                typed.editor.clear();
+            }
             if !model.settings_open
                 && (model.navigation.can_go_back || model.navigation.unavailable.is_some())
             {
@@ -3668,9 +4644,18 @@ fn draw_launcher(
             ui.add_space(theme::SPACE_3);
             draw_status(ui, model, commands, colors);
         });
+    if open_settings && model.navigation.inline_arguments.is_some() {
+        commands.push(UiCommand::OpenSettings);
+    }
 }
 
-fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand>, colors: theme::Palette) {
+fn draw_query(
+    ui: &mut egui::Ui,
+    model: &ViewModel,
+    commands: &mut Vec<UiCommand>,
+    colors: theme::Palette,
+    before_scope: bool,
+) {
     // One filled pill, no border: the field is the only thing on the canvas
     // above the list, and at [`theme::TEXT_QUERY`] the text says "type here"
     // more plainly than an outline would. The fill is a whole surface tier
@@ -3695,8 +4680,10 @@ fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand
                     .frame(false)
                     .interactive(
                         !model.settings_open
+                            && (before_scope || !scope_owns_keyboard(ui.ctx()))
                             && model.page.is_none()
                             && model.action_panel.is_none()
+                            && model.navigation.inline_arguments.is_none()
                             && !(model.navigation.can_go_back && model.navigation.unavailable.is_some()),
                     )
                     .lock_focus(true),
@@ -3713,14 +4700,19 @@ fn draw_query(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiCommand
             // event, so the user would type into a query they cannot see
             // instead of into the field the page is showing them.
             if model.page.is_some()
+                || scope_owns_keyboard(ui.ctx())
                 || model.preview.focused
                 || model.action_panel.is_some()
+                || model.navigation.inline_arguments.is_some()
                 || (model.navigation.can_go_back && model.navigation.unavailable.is_some())
             {
                 if response.has_focus() {
                     response.surrender_focus();
                 }
-            } else if !model.settings_open && !model.preview.focused {
+            } else if !model.settings_open
+                && !model.preview.focused
+                && model.navigation.inline_arguments.is_none()
+            {
                 response.request_focus();
             }
             if response.changed() {
@@ -3851,6 +4843,14 @@ fn draw_results(
             let mut first_visible = None;
             let mut restoration_rect = None;
             for (index, row) in model.rows.iter().enumerate() {
+                if let Some(header) = model
+                    .navigation
+                    .section_headers
+                    .iter()
+                    .find(|header| header.row == index)
+                {
+                    ui.add_sized([ui.available_width(), 24.0], egui::Label::new(&header.label));
+                }
                 let response = draw_result_row(ui, row, model, index == model.selected, commands, colors);
                 if first_visible.is_none()
                     && response.rect.max.y > viewport.top()
@@ -3942,6 +4942,25 @@ mod preview_render;
 /// [`draw_results`] needs to decide whether the list should follow the
 /// selection. The row itself never scrolls: only the list knows whether the
 /// user has scrolled it since.
+fn actionless_primary(row: &ResultRow, model: &ViewModel) -> bool {
+    let crate::ActionTarget::Result { owner, item } = &row.target else {
+        return false;
+    };
+    model
+        .navigation
+        .actionless_targets
+        .iter()
+        .any(|target| &target.owner == owner && &target.item == item)
+}
+
+fn root_primary_command(row: &ResultRow, model: &ViewModel) -> Option<UiCommand> {
+    row.primary_command(model.generation, &model.query).or_else(|| {
+        actionless_primary(row, model).then(|| UiCommand::ActivateActionless {
+            target: row.target.clone(),
+        })
+    })
+}
+
 fn draw_result_row(
     ui: &mut egui::Ui,
     row: &ResultRow,
@@ -4025,13 +5044,15 @@ fn draw_result_row(
                         }
                     });
                 });
-                if selected && ui.max_rect().width() > 520.0 {
+                if selected && ui.max_rect().width() > 520.0 && model.navigation.inline_arguments.is_none() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Actions").clicked() {
                             commands.push(UiCommand::ShowActions);
                         }
-                        if row.has_primary_action() && ui.button("Run  Enter").clicked() {
-                            if let Some(command) = row.primary_command(model.generation, &model.query) {
+                        if (row.has_primary_action() || actionless_primary(row, model))
+                            && ui.button("Run  Enter").clicked()
+                        {
+                            if let Some(command) = root_primary_command(row, model) {
                                 commands.push(command);
                             }
                         }
@@ -6120,7 +7141,11 @@ fn draw_status(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiComman
             if settings.clicked() {
                 commands.push(UiCommand::OpenSettings);
             }
-            if !model.settings_open && model.page.is_none() && !model.rows.is_empty() {
+            if !model.settings_open
+                && model.page.is_none()
+                && !model.rows.is_empty()
+                && model.navigation.inline_arguments.is_none()
+            {
                 let actions = ui
                     .add(
                         egui::Label::new(RichText::new("Actions  Ctrl/Cmd+K").small())
@@ -6131,7 +7156,7 @@ fn draw_status(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiComman
                     commands.push(UiCommand::ShowActions);
                 }
                 if let Some(row) = model.rows.get(model.selected) {
-                    if row.has_primary_action() {
+                    if row.has_primary_action() || actionless_primary(row, model) {
                         let label = if matches!(row.target, crate::ActionTarget::Command(_)) {
                             "Invoke Command"
                         } else {
@@ -6148,7 +7173,7 @@ fn draw_status(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiComman
                             )
                             .on_hover_text(label);
                         if primary.clicked() {
-                            if let Some(command) = row.primary_command(model.generation, &model.query) {
+                            if let Some(command) = root_primary_command(row, model) {
                                 commands.push(command);
                             }
                         }
@@ -6167,6 +7192,9 @@ fn draw_status(ui: &mut egui::Ui, model: &ViewModel, commands: &mut Vec<UiComman
                 ui.label(
                     RichText::new(if web_page {
                         "Tab navigate page   Esc close page"
+                    } else if !model.navigation.scopes.is_empty() || model.navigation.selected_scope.is_some()
+                    {
+                        "Alt+Down scope   Tab complete   Esc cancel"
                     } else {
                         "Up/Down navigate   Tab complete   Esc cancel"
                     })
@@ -6260,9 +7288,18 @@ mod transparency_tests {
             &model,
             false,
             false,
+            &mut crate::typed_input::TypedEditor::default(),
+            &mut Vec::new(),
         );
-        let transparent =
-            build_launcher_frame_with_transparency(&create_launcher_context(), input, &model, true, false);
+        let transparent = build_launcher_frame_with_transparency(
+            &create_launcher_context(),
+            input,
+            &model,
+            true,
+            false,
+            &mut crate::typed_input::TypedEditor::default(),
+            &mut Vec::new(),
+        );
         let colors = theme::palette();
 
         assert!(opaque
@@ -8211,7 +9248,15 @@ mod web_input_tests {
             events,
             ..Default::default()
         };
-        let _ = build_launcher_frame_with_transparency(&context, input(Vec::new()), &view, false, true);
+        let _ = build_launcher_frame_with_transparency(
+            &context,
+            input(Vec::new()),
+            &view,
+            false,
+            true,
+            &mut crate::typed_input::TypedEditor::default(),
+            &mut Vec::new(),
+        );
         let inside = web_page_geometry(&context).expect("measured page").rect.center();
         for events in [
             vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))],
@@ -8222,7 +9267,15 @@ mod web_input_tests {
                 egui::Event::PointerMoved(position) => Some(*position),
                 _ => None,
             });
-            let frame = build_launcher_frame_with_transparency(&context, input(events), &view, false, true);
+            let frame = build_launcher_frame_with_transparency(
+                &context,
+                input(events),
+                &view,
+                false,
+                true,
+                &mut crate::typed_input::TypedEditor::default(),
+                &mut Vec::new(),
+            );
             assert_eq!(context.input(|state| state.pointer.hover_pos()), expected);
             assert!(
                 !frame
@@ -8245,6 +9298,8 @@ mod web_input_tests {
                 &view,
                 false,
                 true,
+                &mut crate::typed_input::TypedEditor::default(),
+                &mut Vec::new(),
             );
             assert!(
                 frame.commands.is_empty(),
@@ -8417,7 +9472,15 @@ mod web_input_tests {
                 events,
                 ..Default::default()
             };
-            let _ = build_launcher_frame_with_transparency(&context, input(Vec::new()), &view, false, true);
+            let _ = build_launcher_frame_with_transparency(
+                &context,
+                input(Vec::new()),
+                &view,
+                false,
+                true,
+                &mut crate::typed_input::TypedEditor::default(),
+                &mut Vec::new(),
+            );
             let inside = web_page_geometry(&context).expect("measured page").rect.center();
             // These copies arrived while surface 41 was current, before the
             // next redraw accepted a replacement or pending declaration.
@@ -8448,7 +9511,15 @@ mod web_input_tests {
                     }
                 }),
             );
-            let frame = build_launcher_frame_with_transparency(&context, input(events), &view, false, true);
+            let frame = build_launcher_frame_with_transparency(
+                &context,
+                input(events),
+                &view,
+                false,
+                true,
+                &mut crate::typed_input::TypedEditor::default(),
+                &mut Vec::new(),
+            );
             assert!(
                 !frame
                     .commands

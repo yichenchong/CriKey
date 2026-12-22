@@ -1,11 +1,9 @@
 //! Native previews pin canonical catalog provenance while sharing provider budgets.
 use super::*;
 use crate::plugin_preview::{
-    PreviewDispatcher, PreviewIdentity, PreviewPublish, PreviewRequest, PreviewState, PreviewUpdate,
+    PendingPreviews, PreviewDispatcher, PreviewIdentity, PreviewPublish, PreviewRequest, PreviewState,
+    PreviewUpdate,
 };
-
-/// Cancellation controls shared by preview admission and its worker thread.
-type NativePreviewCalls = Arc<Mutex<Vec<(PreviewIdentity, Arc<CallControl>)>>>;
 
 struct Job {
     request: PreviewRequest,
@@ -16,11 +14,11 @@ pub(super) struct NativePreviewEndpoint {
     sender: SyncSender<Job>,
     gates: BTreeMap<PluginId, Arc<PreviewActionGate>>,
     incarnations: NativeIncarnations,
-    items: NativeItemStore,
-    catalog_items: NativeItemStore,
+    items: SharedOriginItems,
+    catalog_items: SharedOriginItems,
     static_items: Arc<Mutex<BTreeMap<(PluginId, ItemId), Item>>>,
     commands: Arc<Mutex<NativeCommandPublications>>,
-    pending: NativePreviewCalls,
+    pending: PendingPreviews<CallControl>,
     stopped: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     wake: WakeSlot,
@@ -33,7 +31,7 @@ impl std::fmt::Debug for NativePreviewEndpoint {
 impl NativePreviewEndpoint {
     pub(super) fn spawn(provider: &NativeProvider) -> Arc<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(1);
-        let pending: NativePreviewCalls = Arc::new(Mutex::new(Vec::new()));
+        let pending: PendingPreviews<CallControl> = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_supervisors = provider.page_supervisors();
         let endpoint_gates = provider.action_gates();
@@ -845,7 +843,11 @@ mod tests {
                     })
                 });
                 model.publish(generation, outcome.rows.to_vec(), false);
-                assert_eq!(model.preview_selection(), Some(selection.clone()));
+                let admitted_selection = model.preview_selection().unwrap();
+                assert_eq!(admitted_selection.view, selection.view);
+                assert_eq!(admitted_selection.target, selection.target);
+                assert_eq!(admitted_selection.generation, selection.generation);
+                let selection = admitted_selection;
                 let link_target = wait_for("rebound deferred preview", || {
                     service.synchronize(&mut model, &search);
                     model.frame().and_then(|frame| {
@@ -941,7 +943,10 @@ mod tests {
                     "old-frame links must retire before service sync"
                 );
                 service.synchronize(&mut model, &search);
-                assert_eq!(model.preview_selection(), Some(selection));
+                let admitted_selection = model.preview_selection().unwrap();
+                assert_eq!(admitted_selection.view, selection.view);
+                assert_eq!(admitted_selection.target, selection.target);
+                assert_eq!(admitted_selection.generation, selection.generation);
                 let metadata = model.frame().unwrap();
                 assert!(
                     matches!(&metadata.preview.status, Some(PreviewStatus::Content(content))

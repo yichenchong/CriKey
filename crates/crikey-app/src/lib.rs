@@ -67,6 +67,8 @@ pub use native_provider::{
 pub use plugin_action::{
     ActionEffect, ActionReceipt, ActionRequestId, ActionSubmission, DeclaredCommandSource, HostCapability,
     PluginActionCompletion, PluginActionExecutor, PluginActionReceipt, PluginActionRouter,
+    RootExecutableBinding, RootPresentationSnapshot, RootScope, RootSource, RootSourceLedger,
+    TypedActionReceipt,
 };
 pub use plugin_icons::{
     IconFetch, PluginIconResolver, PluginResourceSource, MAX_PLUGIN_ICON_BYTES, PLUGIN_ICON_DEADLINE,
@@ -74,7 +76,8 @@ pub use plugin_icons::{
 pub use plugin_page::PageUpdate;
 pub use plugin_preview::{PreviewIdentity, PreviewRequest, PreviewService, PreviewState, PreviewUpdate};
 pub use query_pipeline::{
-    OrdinarySearchProvider, OrdinarySearchSummary, PipelineConfig, PipelineError, PipelineTick, QueryPipeline,
+    OrdinarySearchProvider, OrdinarySearchSummary, PipelineConfig, PipelineError, PipelineTick,
+    ProviderQueryContext, QueryPipeline,
 };
 pub use remote_catalog::{
     fetch_source, remote_owner, CatalogFetcher, DefaultCatalogFetcher, RemoteCatalogError,
@@ -1041,6 +1044,12 @@ impl SearchService {
         self.candidate_cache = None;
     }
 
+    /// Credit only the frozen admitted item, without retaining any query affinity.
+    pub fn record_item_learning(&mut self, item: Item) {
+        self.history.record_item_selection(&item, self.now_secs);
+        self.candidate_cache = None;
+    }
+
     /// Chooses which readings the matcher credits (spec 11.1).
     ///
     /// Defaults to [`MatchPolicy::Strict`]. [`MatchPolicy::Subsequence`]
@@ -1693,7 +1702,15 @@ impl SearchService {
                     source: Some(crikey_ui::ResultSource {
                         owner: hit.item.plugin_id.clone(),
                         item: hit.item.stable_id.clone(),
-                        kind: crikey_ui::ResultSourceKind::Ordinary,
+                        kind: if hit.ephemeral {
+                            crikey_ui::ResultSourceKind::Ordinary
+                        } else {
+                            self.catalog_row_publication(&hit.item.plugin_id, &hit.item.stable_id)
+                                .map_or(
+                                    crikey_ui::ResultSourceKind::Ordinary,
+                                    crikey_ui::ResultSourceKind::Publication,
+                                )
+                        },
                     }),
                     command_state: None,
                     label: hit.item.label.clone(),
