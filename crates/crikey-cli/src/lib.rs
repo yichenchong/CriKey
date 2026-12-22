@@ -9087,6 +9087,39 @@ fn main() {
     fn absent_runtime_census_allows_exact_fallback_invocation_and_failure_still_blocks() {
         use crikey_app::{CatalogBuildResult, OrdinaryProviderState};
         use crikey_core::CommandRef;
+        fn commands_executable() -> std::path::PathBuf {
+            let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            // The workspace test runner holds its own target's Cargo lock.
+            let target = workspace.join("target/cli-sdk-commands");
+            let output = std::process::Command::new("cargo")
+                .current_dir(workspace)
+                .args([
+                    "build",
+                    "--locked",
+                    "--jobs",
+                    "1",
+                    "-p",
+                    "crikey-plugin-sdk",
+                    "--example",
+                    "commands",
+                    "--target-dir",
+                ])
+                .arg(&target)
+                .output()
+                .expect("SDK commands fixture build");
+            assert!(
+                output.status.success(),
+                "SDK commands fixture build failed:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            target
+                .join("debug/examples")
+                .join(format!("commands{}", std::env::consts::EXE_SUFFIX))
+        }
         fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -9113,20 +9146,7 @@ fn main() {
             let package = fixture.0.join("plugins/fallback");
             std::fs::create_dir_all(&package).unwrap();
             if native_only {
-                // Build the existing SDK commands example alongside this test
-                // binary before running; the test never nests a Cargo build.
-                let executable = std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("examples")
-                    .join(if cfg!(windows) { "commands.exe" } else { "commands" });
-                assert!(
-                    executable.is_file(),
-                    "build SDK --example commands in this target directory"
-                );
+                let executable = commands_executable();
                 let executable = executable
                     .to_string_lossy()
                     .replace('\\', "\\\\")
