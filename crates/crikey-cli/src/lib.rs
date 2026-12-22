@@ -5285,7 +5285,7 @@ mod tests {
                 directories,
                 Vec::new(),
                 None,
-                (Vec::new(), Vec::new()),
+                (Vec::new(), std::collections::BTreeMap::new()),
                 move || {
                     let _ = preference_wake.send(());
                 },
@@ -5440,7 +5440,7 @@ mod tests {
                 directories,
                 Vec::new(),
                 None,
-                (Vec::new(), Vec::new()),
+                (Vec::new(), std::collections::BTreeMap::new()),
                 move || {
                     let _ = preference_wake.send(());
                 },
@@ -5577,7 +5577,7 @@ mod tests {
             directories,
             Vec::new(),
             None,
-            (Vec::new(), Vec::new()),
+            (Vec::new(), std::collections::BTreeMap::new()),
             move || {
                 let _ = preference_wake.send(());
             },
