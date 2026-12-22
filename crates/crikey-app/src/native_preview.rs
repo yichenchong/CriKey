@@ -666,13 +666,13 @@ mod tests {
                 assert_eq!(model.preview_selection(), Some(selection));
                 assert!(!witnesses.join("preview-calls").exists());
                 assert_eq!(fs::read_to_string(witnesses.join("starts")).unwrap(), starts);
-                let Some(crikey_ui::UiEffect::Execute { item, action }) =
+                let Some(crikey_ui::UiEffect::Execute { owner, item, action }) =
                     model.apply(UiCommand::ExecuteDefault)
                 else {
                     panic!("preview refusal must not disable ordinary execution")
                 };
                 assert!(matches!(
-                    search.execute(&item, &action).unwrap(),
+                    search.execute_owned(&owner, &item, &action).unwrap(),
                     crate::ActionSubmission::Completed
                 ));
                 wait_for("unsupported preview ordinary action", || {
