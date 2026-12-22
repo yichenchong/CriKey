@@ -82,7 +82,8 @@ pub(super) fn keyboard(context: &egui::Context, model: &ViewModel, commands: &mu
                         egui::Key::ArrowRight => "Right",
                         other => other.name(),
                     };
-                    let chord = navigation_chord(&navigation, key_name, platform_modifiers);
+                    let navigation = native.navigation(index, &navigation);
+                    let chord = navigation_chord(navigation, key_name, platform_modifiers);
                     let owner = if collection_scope && query_focused && matches!(initial_owner, crate::navigation::NavigationOwner::Host | crate::navigation::NavigationOwner::Query) {
                         if collection { crate::navigation::NavigationOwner::Host } else { crate::navigation::NavigationOwner::Query }
                     } else { initial_owner };

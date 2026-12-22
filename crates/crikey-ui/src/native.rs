@@ -345,9 +345,10 @@ pub fn build_launcher_frame(context: &egui::Context, input: RawInput, model: &Vi
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NativeNavigationInput(Vec<(usize, NativeKeyInput)>);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct NativeKeyInput {
     pub modifiers: crikey_platform::Modifiers,
+    navigation: Option<Arc<crate::navigation::CompiledNavigation>>,
     // The adapter emitted text for this key, even if an editor now owns it.
     text: bool,
     // That original text still immediately follows the key in this stream.
@@ -420,6 +421,7 @@ impl NativeNavigationInput {
                             shift: modifiers.shift_key(),
                             meta: modifiers.super_key(),
                         },
+                        navigation: None,
                         // Raw KeyEvent.text may be suppressed by egui-winit.
                         text: paired,
                         paired_text: paired,
@@ -427,6 +429,60 @@ impl NativeNavigationInput {
                 ));
             }
         }
+    }
+
+    fn bind_navigation(
+        &mut self,
+        events: &[egui::Event],
+        start: usize,
+        navigation: &Arc<crate::navigation::CompiledNavigation>,
+    ) {
+        let mut cursor = self.0.partition_point(|entry| entry.0 < start);
+        for (index, event) in events.iter().enumerate().skip(start) {
+            let egui::Event::Key { key, modifiers, .. } = event else {
+                continue;
+            };
+            if self.0.get(cursor).is_none_or(|entry| entry.0 != index) {
+                // Raw egui callers have no native adapter receipt. Preserve
+                // their existing printable-key fallback; mere adjacency is
+                // not proof that Escape, Ctrl+K or Ctrl+N produced the text.
+                let text = matches!(events.get(index + 1), Some(egui::Event::Text(text)) if text.chars().any(|character| !character.is_control()));
+                let paired = text
+                    && !modifiers.ctrl
+                    && !modifiers.command
+                    && !modifiers.mac_cmd
+                    && (*key == egui::Key::Space || key.symbol_or_name().len() == 1);
+                self.0.insert(
+                    cursor,
+                    (
+                        index,
+                        NativeKeyInput {
+                            modifiers: action_render::egui_navigation_modifiers(*modifiers),
+                            navigation: None,
+                            text,
+                            paired_text: paired,
+                        },
+                    ),
+                );
+            }
+            self.0[cursor]
+                .1
+                .navigation
+                .get_or_insert_with(|| Arc::clone(navigation));
+            cursor += 1;
+        }
+    }
+
+    fn navigation<'a>(
+        &'a self,
+        index: usize,
+        fallback: &'a crate::navigation::CompiledNavigation,
+    ) -> &'a crate::navigation::CompiledNavigation {
+        self.0
+            .iter()
+            .find(|entry| entry.0 == index)
+            .and_then(|entry| entry.1.navigation.as_deref())
+            .unwrap_or(fallback)
     }
 
     fn modifiers(&self, index: usize, fallback: egui::Modifiers) -> crikey_platform::Modifiers {
@@ -470,7 +526,7 @@ impl NativeNavigationInput {
                 .get(cursor)
                 .filter(|entry| entry.0 == old_index)
                 .map(|_| cursor);
-            let exact = entry.map(|entry| self.0[entry].1);
+            let exact = entry.map(|entry| self.0[entry].1.clone());
             let keep = retain(event, exact);
             if let Some(previous) = previous_pair.take() {
                 if !keep {
@@ -497,7 +553,7 @@ impl NativeNavigationInput {
             self.0
                 .iter()
                 .filter(|entry| entry.0 >= start)
-                .map(|&(index, key)| (index - start, key))
+                .map(|(index, key)| (index - start, key.clone()))
                 .collect(),
         );
         self.0.retain(|entry| entry.0 < end);
@@ -545,7 +601,6 @@ struct DeferredActionInput {
     typed_focus: Option<egui::Id>,
     events: Vec<egui::Event>,
     native: NativeNavigationInput,
-    navigation: Arc<crate::navigation::CompiledNavigation>,
     focus: Option<egui::Id>,
     focus_lifetime: Option<crate::ViewId>,
 }
@@ -569,7 +624,7 @@ fn queue_action_tail(
     context: &egui::Context,
     model: &ViewModel,
     events: Vec<egui::Event>,
-    native: NativeNavigationInput,
+    mut native: NativeNavigationInput,
     settings_traversal: bool,
 ) -> u64 {
     static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
@@ -586,6 +641,7 @@ fn queue_action_tail(
         data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id())
             .expect("launcher context owns compiled navigation")
     });
+    native.bind_navigation(&events, 0, &navigation);
     let settings_owner = model
         .settings_open
         .then(|| crate::settings_management::focused_owner(context, &model.navigation.settings_management))
@@ -603,7 +659,6 @@ fn queue_action_tail(
                 typed_focus,
                 events,
                 native,
-                navigation,
                 focus,
                 focus_lifetime: model.navigation.focus_lifetime,
             }),
@@ -614,6 +669,25 @@ fn queue_action_tail(
 
 fn has_action_input(context: &egui::Context) -> bool {
     context.data(|data| data.get_temp::<u64>(action_input_queue()).is_some())
+}
+
+// Freeze the admitting map before publication, not the current recipient.
+// Popup closure, editor traversal and receipt continuations can change that
+// recipient later; the same key must still resolve under its ingress map.
+fn apply_native_navigation(
+    context: &egui::Context,
+    input: &mut RawInput,
+    navigation: &Arc<crate::navigation::CompiledNavigation>,
+) {
+    let previous =
+        context.data(|data| data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id()));
+    if let Some(previous) = previous.filter(|previous| previous != navigation) {
+        context.data_mut(|data| {
+            data.get_temp_mut_or_default::<NativeNavigationInput>(native_navigation_input_id())
+                .bind_navigation(&input.events, 0, &previous);
+        });
+    }
+    context.data_mut(|data| data.insert_temp(navigation_id(), Arc::clone(navigation)));
 }
 
 fn clear_action_input(context: &egui::Context) {
@@ -662,7 +736,6 @@ fn prepare_action_input(
                 || context.memory(|memory| memory.focused() == Some(editor))
         });
         let valid = focused
-            && pending.navigation == navigation
             && (owner.view != pending.source.view
                 || owner.typed != pending.source.typed
                 || (pending.focus == context.memory(|memory| memory.focused())
@@ -805,7 +878,8 @@ fn prepare_action_input(
                 // AltGr belongs to this key's text, not unrelated typing later
                 // in the same coalesced native batch.
                 let platform = native.modifiers(index, *modifiers);
-                if scope_opening_key(context, model, event, Some(platform), owner) {
+                let navigation = native.navigation(index, &navigation);
+                if scope_opening_key(context, model, event, Some(platform), owner, Some(navigation)) {
                     // The popup owns the rest of this ordered stream, including
                     // arrows coalesced before its first paint.
                     break;
@@ -815,7 +889,7 @@ fn prepare_action_input(
                     continue;
                 }
                 let Some(command) =
-                    deferred_navigation_key(context, *key, platform, model, &navigation, owner)
+                    deferred_navigation_key(context, *key, platform, model, navigation, owner)
                 else {
                     continue;
                 };
@@ -887,6 +961,10 @@ fn build_launcher_frame_with_transparency(
         data.remove_temp::<NativeNavigationInput>(native_navigation_input_id())
             .unwrap_or_default()
     });
+    let navigation = context
+        .data(|data| data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id()))
+        .expect("launcher context owns compiled navigation");
+    native.bind_navigation(&input.events, 0, &navigation);
     let (action_boundary, waiting_for_input, resumed_input) =
         prepare_action_input(context, &mut input, model, &mut native);
     context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
@@ -2673,12 +2751,14 @@ where
         }
         match event {
             NativeEvent::Navigation(navigation) => {
-                self.navigation = navigation;
-                if let Some(graphics) = &self.graphics {
-                    graphics
-                        .egui_context
-                        .data_mut(|data| data.insert_temp(navigation_id(), Arc::clone(&self.navigation)));
+                if let Some(graphics) = &mut self.graphics {
+                    apply_native_navigation(
+                        &graphics.egui_context,
+                        graphics.egui_state.egui_input_mut(),
+                        &navigation,
+                    );
                 }
+                self.navigation = navigation;
                 self.request_redraw();
             }
             NativeEvent::Appearance(preferences) => {
@@ -2872,6 +2952,7 @@ where
                         let native = data
                             .get_temp_mut_or_default::<NativeNavigationInput>(native_navigation_input_id());
                         native.record(events, start, self.modifiers);
+                        native.bind_navigation(events, start, &self.navigation);
                     });
                 }
                 // RedrawRequested is serviced below, not another redraw request.
@@ -3199,15 +3280,46 @@ fn next_frame_size(
     granted.unwrap_or(PhysicalSize::new(current.width, target_height))
 }
 
-/// Works out where the window's top-left corner goes on a monitor of
-/// `screen`, given the window's current `window_width` and the height it will
-/// reach once it is fully expanded, both in physical pixels.
-///
-/// Split out from [`GraphicsState::center_on_active_monitor`] because that
-/// function needs a real monitor from winit and so cannot be exercised in a
-/// unit test, while the arithmetic -- and in particular its saturating
-/// behaviour on a window larger than the screen -- is exactly the part that
-/// can be got wrong silently.
+fn applied_expanded_height(configured: u32, metrics: &theme::Metrics) -> u32 {
+    (configured as f32 * metrics.scale).ceil() as u32
+}
+
+fn physical_window_height(logical: u32, scale: f64) -> u32 {
+    ((f64::from(logical) * scale).round() as u32).max(1)
+}
+
+fn window_height_request(
+    model: &ViewModel,
+    current: PhysicalSize<u32>,
+    expanded: u32,
+    metrics: &theme::Metrics,
+    scale: f64,
+) -> PhysicalSize<u32> {
+    PhysicalSize::new(
+        current.width,
+        physical_window_height(
+            desired_window_height(model, applied_expanded_height(expanded, metrics), metrics),
+            scale,
+        ),
+    )
+}
+
+fn contained_window_position(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    origin: PhysicalPosition<i32>,
+    screen: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let clamp = |value: i32, start: i32, extent: u32, available: u32| {
+        let end = i64::from(start) + i64::from(available.saturating_sub(extent));
+        i64::from(value).clamp(i64::from(start), end) as i32
+    };
+    PhysicalPosition::new(
+        clamp(position.x, origin.x, size.width, screen.width),
+        clamp(position.y, origin.y, size.height, screen.height),
+    )
+}
+
 fn centred_origin(screen: PhysicalSize<u32>, window_width: u32, expanded_height_physical: u32) -> (u32, u32) {
     // Saturating on both axes, because a window larger than the monitor must
     // land at the edge rather than wrap around to an enormous coordinate.
@@ -3522,7 +3634,11 @@ impl GraphicsState {
             return;
         }
         let scale = self.window.scale_factor();
-        let expanded = (f64::from(self.expanded_height) * scale).round() as u32;
+        let appearance = resolved_appearance(&self.egui_context);
+        let expanded = physical_window_height(
+            applied_expanded_height(self.expanded_height, &appearance.palette.metrics),
+            scale,
+        );
         let width = self.window.outer_size().width;
         // No short-screen clamp is needed any more. The origin is already
         // derived from the expanded height, so `y + expanded` is at most
@@ -3621,21 +3737,40 @@ impl GraphicsState {
     /// still what corrects it.
     fn fit_window_height(&mut self, model: &ViewModel) -> PhysicalSize<u32> {
         let appearance = resolved_appearance(&self.egui_context);
-        let desired = desired_window_height(
-            model,
-            (self.expanded_height as f32 * appearance.palette.metrics.scale).ceil() as u32,
-            &appearance.palette.metrics,
-        );
-        let scale = self.window.scale_factor();
         let current = self.window.inner_size();
-        let target = ((f64::from(desired) * scale).round() as u32).max(1);
+        let request = window_height_request(
+            model,
+            current,
+            self.expanded_height,
+            &appearance.palette.metrics,
+            self.window.scale_factor(),
+        );
+        let target = request.height;
         if current.height == target {
             return current;
         }
 
-        let granted = self
-            .window
-            .request_inner_size(PhysicalSize::new(current.width, target));
+        // Live size changes must not push an otherwise fitting window below
+        // the monitor. Do not recenter on every row-count change.
+        if let (Some(monitor), Ok(position)) = (
+            self.window
+                .current_monitor()
+                .or_else(|| self.window.primary_monitor()),
+            self.window.outer_position(),
+        ) {
+            let outer = self.window.outer_size();
+            let outer_height = target.saturating_add(outer.height.saturating_sub(current.height));
+            let next_position = contained_window_position(
+                position,
+                PhysicalSize::new(outer.width, outer_height),
+                monitor.position(),
+                monitor.size(),
+            );
+            if next_position != position {
+                self.window.set_outer_position(next_position);
+            }
+        }
+        let granted = self.window.request_inner_size(request);
         let next = next_frame_size(current, target, granted);
         self.resize(next.width, next.height);
         next
@@ -4145,6 +4280,95 @@ mod settings_input_boundary_tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn navigation_reload_keeps_native_settings_backspace_in_the_real_editor() {
+        let context = create_launcher_context();
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.open_settings(None);
+        let view_id = state.view().unwrap().0;
+        let key = "plugins.native.sample.settings.text";
+        state.set_settings_management(crate::settings_management::Panel {
+            view: Some(view_id),
+            config: 1,
+            schema: 1,
+            projection_config: 1,
+            projection_schema: 1,
+            authoritative: true,
+            fields: Arc::from([crate::settings_management::Field {
+                key: key.into(),
+                label: "Text".into(),
+                description: String::new(),
+                category: "Plugins".into(),
+                plugin: Some(crikey_core::PluginId("native.sample".into())),
+                value: "ab".into(),
+                source: "user".into(),
+                restart: false,
+                secret: false,
+                control: crate::SettingControl::Text,
+                max_bytes: 8192,
+                value_available: true,
+            }]),
+            ..Default::default()
+        });
+        let settings = state.frame().unwrap();
+        let painted = build_launcher_frame(&context, input(Vec::new()), &settings);
+        build_launcher_frame(&context, input(click(center(&painted, "ab"))), &settings);
+        let editor = egui::Id::new(("managed-setting", Some(view_id.get()), key, false)).with("text");
+        assert_eq!(context.memory(|memory| memory.focused()), Some(editor));
+        let key_event = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        build_launcher_frame(&context, input(vec![key_event(egui::Key::End)]), &settings);
+        let mut queued = input(vec![key_event(egui::Key::Backspace), key_event(egui::Key::Enter)]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&queued.events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        let map_b = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"activate":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        apply_native_navigation(&context, &mut queued, &map_b);
+        let frame = build_launcher_frame(&context, queued, &settings);
+        fn apply(state: &mut crate::LauncherViewModel, command: UiCommand, edits: &mut Vec<String>) {
+            match state.apply(command) {
+                Some(crate::UiEffect::InputBatch {
+                    continuation,
+                    commands,
+                }) => {
+                    for command in commands {
+                        apply(state, command, edits);
+                    }
+                    if let Some(token) = continuation {
+                        state.finish_input_batch(token);
+                    }
+                }
+                Some(crate::UiEffect::ManageSettings(crate::settings_management::Request::Edit {
+                    draft,
+                    ..
+                })) => edits.push(draft),
+                None => {}
+                effect => panic!("unexpected editor effect: {effect:?}"),
+            }
+        }
+        let mut edits = Vec::new();
+        for command in frame.commands {
+            apply(&mut state, command, &mut edits);
+        }
+        assert_eq!(
+            edits,
+            ["a"],
+            "map publication must not swallow a native editor deletion"
+        );
     }
 
     #[test]
@@ -4851,6 +5075,588 @@ mod settings_input_boundary_tests {
 mod shortcut_capture_tests {
     use super::*;
 
+    fn command_launcher() -> crate::LauncherViewModel {
+        let reference = crikey_core::CommandRef {
+            provider_id: crikey_core::PluginId("native-capture".into()),
+            command_id: "execute".into(),
+        };
+        let row = ResultRow {
+            target: crate::ActionTarget::Command(reference),
+            source: None,
+            command_state: Some(crate::CommandRowState {
+                registry_revision: 4,
+                preference_revision: 7,
+                available: true,
+                unavailable_reason: None,
+                favorite: None,
+                favorite_count: 0,
+                hidden: false,
+                fallback: None,
+                fallback_count: 0,
+                aliases: Vec::new(),
+                hotkey: None,
+                argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+                argument: None,
+                ranking_reset_available: false,
+            }),
+            label: "Native command".into(),
+            description: String::new(),
+            icon_reference: None,
+            icon: None,
+            category: "application".into(),
+            plugin_name: "core".into(),
+            highlights: Vec::new(),
+            argument_hint: None,
+            status: None,
+            default_action: None,
+            alternate_actions: Vec::new(),
+            deferred_preview: None,
+        };
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        launcher.set_command_management_rows(vec![row.clone()]);
+        launcher.begin_generation(crikey_core::Generation::from_raw(1));
+        launcher.publish(crikey_core::Generation::from_raw(1), vec![row], false);
+        launcher.apply(UiCommand::ShowActions);
+        launcher
+    }
+
+    fn input(events: Vec<egui::Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1400.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn apply(launcher: &mut crate::LauncherViewModel, command: UiCommand, executions: &mut usize) {
+        match launcher.apply(command) {
+            Some(crate::UiEffect::InputBatch {
+                continuation,
+                commands,
+            }) => {
+                for command in commands {
+                    apply(launcher, command, executions);
+                }
+                if let Some(token) = continuation {
+                    launcher.finish_input_batch(token);
+                }
+            }
+            Some(crate::UiEffect::InvokeCommand { .. }) => *executions += 1,
+            Some(crate::UiEffect::Dismissed) => {}
+            None => {}
+            effect => panic!("unexpected native action effect: {effect:?}"),
+        }
+    }
+
+    #[test]
+    fn actions_pointer_record_owns_native_chord_and_escape_without_execution() {
+        for (key, modifiers, expected) in [
+            (
+                Key::Named(NamedKey::F8),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+                Some("Ctrl+Shift+F8"),
+            ),
+            (Key::Named(NamedKey::Escape), ModifiersState::empty(), None),
+        ] {
+            let context = create_launcher_context();
+            let mut launcher = command_launcher();
+            let actions = launcher.frame().unwrap();
+            context.style_mut(|style| style.animation_time = 0.0);
+            let mut painted = build_launcher_frame(&context, input(Vec::new()), &actions);
+            let record = (0..12)
+                .find_map(|_| {
+                    let record = painted.output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "Record shortcut" => {
+                            let position = text.pos + text.galley.size() * 0.5;
+                            shape.clip_rect.contains(position).then_some(position)
+                        }
+                        _ => None,
+                    });
+                    if record.is_some() {
+                        return record;
+                    }
+                    let body = painted
+                        .output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == "Search actions" => {
+                                Some(text.pos + egui::vec2(20.0, 60.0))
+                            }
+                            _ => None,
+                        })
+                        .expect("actual Actions search anchors body scrolling");
+                    painted = build_launcher_frame(
+                        &context,
+                        input(vec![
+                            egui::Event::PointerMoved(body),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -60.0),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]),
+                        &actions,
+                    );
+                    None
+                })
+                .expect("actual Actions Record control is reachable by scrolling");
+            let clicked = build_launcher_frame(
+                &context,
+                input(vec![
+                    egui::Event::PointerMoved(record),
+                    egui::Event::PointerButton {
+                        pos: record,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: record,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                &actions,
+            );
+            let mut executions = 0;
+            assert!(clicked
+                .commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::BeginShortcutCapture(_))));
+            for command in clicked.commands {
+                apply(&mut launcher, command, &mut executions);
+            }
+            let recording = launcher.frame().unwrap();
+            assert!(recording.action_panel.is_some());
+            assert_ne!(
+                context.memory(|memory| memory.focused()),
+                Some(egui::Id::new("crikey-action-search"))
+            );
+            let command = translate_keyboard(
+                key,
+                ElementState::Pressed,
+                modifiers,
+                Some(&recording),
+                egui_popup_open(&context),
+                &crate::navigation::CompiledNavigation::default(),
+                navigation_owner(&context, Some(&recording)),
+            )
+            .expect("native ingress must capture before Actions deferral");
+            apply(&mut launcher, command, &mut executions);
+            let recorded = launcher.frame().unwrap();
+            assert!(recorded.action_panel.is_some(), "capture must not leave Actions");
+            assert!(launcher.shortcut_capture().is_none());
+            assert_eq!(executions, 0);
+            if let Some(expected) = expected {
+                assert!(recorded
+                    .setting_edits
+                    .iter()
+                    .any(|edit| edit.key.starts_with("capture:") && edit.value == expected));
+            } else {
+                assert!(!recorded
+                    .setting_edits
+                    .iter()
+                    .any(|edit| edit.key.starts_with("capture:")));
+            }
+        }
+    }
+
+    #[test]
+    fn live_navigation_retires_queued_old_f8_before_fresh_f8_executes_once() {
+        let context = create_launcher_context();
+        let map_a = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"cancel":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        let map_b = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"activate":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        set_launcher_navigation(&context, Arc::clone(&map_a));
+        let mut launcher = command_launcher();
+        let actions = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &actions);
+        assert!(
+            translate_keyboard(
+                Key::Named(NamedKey::F8),
+                ElementState::Pressed,
+                ModifiersState::empty(),
+                Some(&actions),
+                egui_popup_open(&context),
+                &map_a,
+                navigation_owner(&context, Some(&actions)),
+            )
+            .is_none(),
+            "Actions defers the actual native key to the queued adapter stream"
+        );
+        let key = egui::Event::Key {
+            key: egui::Key::F8,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut queued = input(vec![key.clone()]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&queued.events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        let event = NativeEvent::Navigation(map_b);
+        let NativeEvent::Navigation(navigation) = event else {
+            unreachable!()
+        };
+        // Same application method as the live NativeEvent handler, after the
+        // worker completion and before the first paint of the pending key.
+        apply_native_navigation(&context, &mut queued, &navigation);
+        let mut executions = 0;
+        for command in build_launcher_frame(&context, queued, &actions).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        assert_eq!(executions, 0, "old Cancel cannot become new Activate");
+        let root = launcher.frame().expect("old F8 retains A's Cancel meaning");
+        assert!(root.action_panel.is_none());
+        launcher.apply(UiCommand::ShowActions);
+        let actions = launcher
+            .frame()
+            .expect("reopen Actions for genuinely fresh input");
+        build_launcher_frame(&context, input(Vec::new()), &actions);
+        let mut fresh = input(vec![key]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&fresh.events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        // Re-publication of an equal compiled map is not an input boundary.
+        apply_native_navigation(&context, &mut fresh, &navigation);
+        for command in build_launcher_frame(&context, fresh, &actions).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        assert_eq!(executions, 1, "fresh F8 uses B exactly once");
+        let latest = launcher.frame().unwrap_or(actions);
+        for command in build_launcher_frame(&context, input(Vec::new()), &latest).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        assert_eq!(executions, 1, "a repaint cannot replay activation");
+    }
+
+    #[test]
+    fn remapped_alt_host_key_retires_only_its_exact_paired_text() {
+        let context = create_launcher_context();
+        let map_a = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"next":["Alt+J"]}"#,
+            )
+            .unwrap(),
+        );
+        let map_b = Arc::new(crate::navigation::CompiledNavigation::default());
+        set_launcher_navigation(&context, map_a);
+        let mut launcher = command_launcher();
+        let actions = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &actions);
+        let mut queued = input(vec![
+            egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            },
+            egui::Event::Text("j".into()),
+            egui::Event::Text("suffix".into()),
+        ]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&queued.events, 0, ModifiersState::ALT);
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        apply_native_navigation(&context, &mut queued, &map_b);
+        let mut executions = 0;
+        let prefix = build_launcher_frame(&context, queued, &actions);
+        for command in prefix.commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let acknowledged = launcher.frame().unwrap();
+        for command in build_launcher_frame(&context, input(Vec::new()), &acknowledged).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let updated = launcher.frame().unwrap();
+        assert_eq!(updated.action_panel.as_ref().unwrap().query(), "suffix");
+        assert_eq!(executions, 0);
+    }
+
+    #[test]
+    fn navigation_reload_preserves_receipted_text_paste_ime_and_pointer_tail() {
+        let context = create_launcher_context();
+        let mut launcher = command_launcher();
+        let actions = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &actions);
+        let pointer = egui::pos2(5.0, 5.0);
+        let events = vec![
+            egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            // A real ArrowDown ingress has no Text. The independently typed x
+            // arrives with its own Key, so provenance cannot pair it to Down.
+            egui::Event::Key {
+                key: egui::Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("x".into()),
+            egui::Event::Paste("y".into()),
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Commit("z".into())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            egui::Event::PointerMoved(pointer),
+        ];
+        let mut native = NativeNavigationInput::default();
+        native.record(&events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        let prefix = build_launcher_frame(&context, input(events), &actions);
+        assert!(
+            has_action_input(&context),
+            "the actual semantic key splits a receipt tail"
+        );
+        let map_b = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"activate":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        let mut queued = input(Vec::new());
+        apply_native_navigation(&context, &mut queued, &map_b);
+        let mut executions = 0;
+        for command in prefix.commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let acknowledged = launcher.frame().unwrap();
+        for command in build_launcher_frame(&context, queued, &acknowledged).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let updated = launcher.frame().unwrap();
+        assert_eq!(updated.action_panel.as_ref().unwrap().query(), "xyz");
+        assert_eq!(context.input(|input| input.pointer.hover_pos()), Some(pointer));
+        assert_eq!(executions, 0);
+    }
+
+    #[test]
+    fn scope_close_transfers_old_map_f8_without_reinterpreting_it_as_activation() {
+        let context = create_launcher_context();
+        let map_a = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"cancel":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        let map_b = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"activate":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        set_launcher_navigation(&context, map_a);
+        let mut launcher = command_launcher();
+        let actions = launcher.frame().unwrap();
+        let rows = actions.rows.to_vec();
+        launcher.apply(UiCommand::ActionBack);
+        launcher.apply(UiCommand::SetQuery("stable".into()));
+        let generation = crikey_core::Generation::from_raw(2);
+        launcher.begin_generation(generation);
+        launcher.set_root_presentation(
+            generation,
+            vec![crate::ScopeChoice {
+                identity: crate::ScopeIdentity {
+                    owner: crikey_core::PluginId("native-capture".into()),
+                    id: crikey_core::result_presentation::ScopeId("local".into()),
+                    source: crate::PublicationIdentity::Suggestion {
+                        generation,
+                        producer: 1,
+                    },
+                },
+                label: "Local".into(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        );
+        launcher.publish(generation, rows.clone(), false);
+        let root = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &root);
+        let opened = build_launcher_frame(
+            &context,
+            input(vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            }]),
+            &root,
+        );
+        assert!(egui_popup_open(&context), "actual Alt+Down opens the scope popup");
+        let mut executions = 0;
+        for command in opened.commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let root = launcher.frame().unwrap_or(root);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut queued = input(vec![key(egui::Key::Escape), key(egui::Key::F8)]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&queued.events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        apply_native_navigation(&context, &mut queued, &map_b);
+        let closed = build_launcher_frame(&context, queued, &root);
+        assert!(!egui_popup_open(&context));
+        assert!(
+            has_action_input(&context),
+            "the popup transfers a real receipt suffix"
+        );
+        for command in closed.commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        let acknowledged = launcher.frame().unwrap_or(root);
+        let resumed = build_launcher_frame(&context, input(Vec::new()), &acknowledged);
+        let effects =
+            crate::standard_view::tests::apply_standard_frame_commands(&mut launcher, resumed.commands);
+        assert_eq!(
+            effects,
+            [crate::UiEffect::Query(String::new())],
+            "A's Cancel clears the nonempty root query rather than executing under B"
+        );
+        assert_eq!(
+            executions, 0,
+            "F8 admitted under A cannot execute after popup closure"
+        );
+        let cancelled = launcher
+            .frame()
+            .expect("query cancellation keeps the root visible");
+        assert_eq!(cancelled.query, "");
+        // Consume Cancel's actual Query effect by publishing the fresh empty
+        // query generation before admitting the next native key.
+        let generation = crikey_core::Generation::from_raw(3);
+        launcher.begin_generation(generation);
+        launcher.publish(generation, rows, false);
+        let fresh = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &fresh);
+        let mut raw = input(vec![key(egui::Key::F8)]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&raw.events, 0, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        apply_native_navigation(&context, &mut raw, &map_b);
+        for command in build_launcher_frame(&context, raw, &fresh).commands {
+            apply(&mut launcher, command, &mut executions);
+        }
+        assert_eq!(executions, 1, "fresh F8 uses B exactly once");
+    }
+
+    #[test]
+    fn collection_query_transition_keeps_each_keys_admitting_navigation_map() {
+        use crikey_core::structured_view::*;
+        let context = create_launcher_context();
+        let map_a = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"next":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        let map_b = Arc::new(
+            crate::navigation::CompiledNavigation::compile(
+                crate::navigation::NavigationStyle::Default,
+                r#"{"activate":["F8"]}"#,
+            )
+            .unwrap(),
+        );
+        set_launcher_navigation(&context, map_a);
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        let descriptor = crate::standard_view::tests::descriptor(3);
+        let owner = descriptor.definitions[0].item.plugin_id.clone();
+        let request = launcher
+            .open_standard_route(
+                owner.clone(),
+                7,
+                StructuredRouteOutcome::Push(RouteId("grid".into())),
+            )
+            .unwrap();
+        assert!(launcher.publish_standard_view(
+            owner,
+            7,
+            ViewReply {
+                context: ViewExecutionContext {
+                    route: request.route,
+                    session: request.session,
+                    revision: std::num::NonZeroU64::new(11).unwrap(),
+                },
+                descriptor,
+            }
+        ));
+        let collection = launcher.frame().unwrap();
+        build_launcher_frame(&context, input(Vec::new()), &collection);
+        let mut queued = input(vec![
+            egui::Event::Text("Item".into()),
+            egui::Event::Key {
+                key: egui::Key::F8,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let mut native = NativeNavigationInput::default();
+        native.record(&queued.events, 1, ModifiersState::empty());
+        context.data_mut(|data| data.insert_temp(native_navigation_input_id(), native));
+        apply_native_navigation(&context, &mut queued, &map_b);
+        let prefix = build_launcher_frame(&context, queued, &collection);
+        let mut effects =
+            crate::standard_view::tests::apply_standard_frame_commands(&mut launcher, prefix.commands);
+        let updated = launcher.frame().unwrap();
+        assert_eq!(
+            updated.query, "Item",
+            "the genuine collection editor prefix survives"
+        );
+        let tail = build_launcher_frame(&context, input(Vec::new()), &updated);
+        effects.extend(crate::standard_view::tests::apply_standard_frame_commands(
+            &mut launcher,
+            tail.commands,
+        ));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, crate::UiEffect::ExecuteStandard { .. })),
+            "the editor/collection ownership transition cannot turn A's Next into B's Activate"
+        );
+    }
+
     #[test]
     fn native_space_shortcut_capture_reaches_edit_draft() {
         for target in ["launcher.activation-hotkey", "command-key"] {
@@ -4902,6 +5708,12 @@ pub(super) fn translate_keyboard(
     // Read egui's existing popup/layer ownership, never a navigation mirror.
     if popup_open {
         return None;
+    }
+    if let Some(target) = model
+        .and_then(|model| model.settings_focus.as_deref())
+        .and_then(|focus| focus.strip_prefix("record:"))
+    {
+        return Some(native_shortcut_capture(logical_key, modifiers, target));
     }
     if model.is_some_and(|model| model.action_panel.is_some() || !model.navigation.recall.is_empty()) {
         return None;
@@ -5707,7 +6519,19 @@ fn scope_navigation_free(
         data.get_temp::<Arc<crate::navigation::CompiledNavigation>>(navigation_id())
             .expect("launcher context owns compiled navigation")
     });
-    navigation_chord(&navigation, "Down", modifiers).is_none_or(|chord| {
+    scope_navigation_free_for_map(model, modifiers, owner, &navigation)
+}
+
+fn scope_navigation_free_for_map(
+    model: &ViewModel,
+    modifiers: crikey_platform::Modifiers,
+    owner: crate::navigation::NavigationOwner,
+    navigation: &crate::navigation::CompiledNavigation,
+) -> bool {
+    if modifiers.ctrl || !modifiers.alt || modifiers.shift || modifiers.meta {
+        return false;
+    }
+    navigation_chord(navigation, "Down", modifiers).is_none_or(|chord| {
         navigation
             .resolve(chord, navigation_context(model, owner, false))
             .is_none()
@@ -5720,6 +6544,7 @@ fn scope_opening_key(
     event: &egui::Event,
     exact: Option<crikey_platform::Modifiers>,
     owner: crate::navigation::NavigationOwner,
+    navigation: Option<&crate::navigation::CompiledNavigation>,
 ) -> bool {
     let egui::Event::Key {
         key: egui::Key::ArrowDown,
@@ -5730,12 +6555,11 @@ fn scope_opening_key(
     else {
         return false;
     };
+    let modifiers = exact.unwrap_or_else(|| action_render::egui_navigation_modifiers(*modifiers));
     scope_shortcut(Key::Named(NamedKey::ArrowDown), ModifiersState::ALT, Some(model))
-        && scope_navigation_free(
-            context,
-            model,
-            exact.unwrap_or_else(|| action_render::egui_navigation_modifiers(*modifiers)),
-            owner,
+        && navigation.map_or_else(
+            || scope_navigation_free(context, model, modifiers, owner),
+            |navigation| scope_navigation_free_for_map(model, modifiers, owner, navigation),
         )
 }
 
@@ -5750,7 +6574,7 @@ fn scope_opening_event(
             .0
             .iter()
             .find(|entry| entry.0 == index)
-            .map(|entry| entry.1.modifiers)
+            .map(|entry| entry.1.clone())
     });
     let focus = context
         .data(|data| data.get_temp::<Option<egui::Id>>(input_focus_id()))
@@ -5759,8 +6583,9 @@ fn scope_opening_event(
         context,
         model,
         event,
-        exact,
+        exact.as_ref().map(|key| key.modifiers),
         navigation_owner_for_focus(context, Some(model), focus),
+        exact.as_ref().and_then(|key| key.navigation.as_deref()),
     )
 }
 
@@ -5850,8 +6675,15 @@ fn scope_keyboard(
     let enter = if enabled && !composing {
         let mut events = context.input_mut(|input| std::mem::take(&mut input.events));
         let mut enter = false;
-        retain_native_input(context, &mut events, |event, exact| {
-            let shortcut = scope_opening_key(context, model, event, exact, owner);
+        route_native_input(context, &mut events, |event, exact| {
+            let shortcut = scope_opening_key(
+                context,
+                model,
+                event,
+                exact.as_ref().map(|key| key.modifiers),
+                owner,
+                exact.as_ref().and_then(|key| key.navigation.as_deref()),
+            );
             enter |= shortcut;
             !shortcut
         });
@@ -10021,6 +10853,43 @@ mod surface_tests {
 #[cfg(test)]
 mod window_geometry_tests {
     use super::*;
+
+    #[test]
+    fn large_show_and_live_transition_plan_contained_settings_requests() {
+        let screen = PhysicalSize::new(800, 600);
+        let origin = PhysicalPosition::new(0, 0);
+        let normal = theme::Metrics::new(
+            crate::appearance::InterfaceSize::Default,
+            crate::appearance::ResultDensity::Default,
+        );
+        let large = theme::Metrics::new(
+            crate::appearance::InterfaceSize::Large,
+            crate::appearance::ResultDensity::Default,
+        );
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        launcher.apply(UiCommand::OpenSettings);
+        let settings = launcher.frame().unwrap();
+        assert!(settings.settings_open);
+        for initial in [&normal, &large] {
+            let expanded = physical_window_height(applied_expanded_height(520, initial), 1.0);
+            let (x, y) = centred_origin(screen, 720, expanded);
+            let shown = PhysicalPosition::new(x as i32, y as i32);
+            let request = window_height_request(&settings, PhysicalSize::new(720, 96), 520, &large, 1.0);
+            assert_eq!(request, PhysicalSize::new(720, 598));
+            let position = contained_window_position(shown, request, origin, screen);
+            assert_eq!(position.x, 40);
+            assert!(position.y >= 0);
+            assert!(position.y as u32 + request.height <= screen.height);
+            if initial.scale == large.scale {
+                assert_eq!(shown.y, 1, "show reserves the applied expanded height");
+                assert_eq!(position, shown);
+            } else {
+                assert_eq!(shown.y, 40);
+                assert_eq!(position.y, 2, "live growth preserves a reachable lower edge");
+            }
+        }
+    }
 
     /// A backend that resizes asynchronously -- X11, Wayland, and Windows in
     /// several situations -- answers `request_inner_size` with `None`. The

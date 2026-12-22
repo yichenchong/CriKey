@@ -236,7 +236,7 @@ impl TypedEditor {
         // directly, public edits move to their owner's stream, and all pointer
         // events in the admitted prefix remain in raw input for real egui.
         crate::native::route_native_input(context, &mut raw.events, |event, native_key| {
-            let exact = native_key.map(|key| key.modifiers);
+            let exact = native_key.as_ref().map(|key| key.modifiers);
             if batch.enter_submit {
                 return false;
             }

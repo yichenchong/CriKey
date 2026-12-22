@@ -5528,7 +5528,7 @@ fn reserved_surface_cancel_hint_matches_actual_escape_teardown() {
 }
 
 #[test]
-fn ordered_tail_retires_on_navigation_or_editor_owner_replacement() {
+fn ordered_tail_keeps_admitting_map_but_retires_on_editor_owner_replacement() {
     use crikey_ui::navigation::{CompiledNavigation, NavigationStyle};
     for replace_navigation in [false, true] {
         let context = create_launcher_context();
@@ -5553,7 +5553,9 @@ fn ordered_tail_retires_on_navigation_or_editor_owner_replacement() {
         if replace_navigation {
             crikey_ui::set_launcher_navigation(
                 &context,
-                Arc::new(CompiledNavigation::compile(NavigationStyle::Emacs, "{}").unwrap()),
+                Arc::new(
+                    CompiledNavigation::compile(NavigationStyle::Emacs, r#"{"activate":["F8"]}"#).unwrap(),
+                ),
             );
         } else {
             context.memory_mut(|memory| memory.request_focus(egui::Id::new("replacement-editor")));
@@ -5562,7 +5564,18 @@ fn ordered_tail_retires_on_navigation_or_editor_owner_replacement() {
         for command in frame.commands {
             apply_ordered_test_command(&mut launcher, command, &view.rows, &mut generation, &mut effects);
         }
-        assert!(effects.is_empty());
+        if replace_navigation {
+            assert_eq!(
+                effects,
+                vec![ordered_execution("reveal")],
+                "the admitted Enter keeps A's Activate meaning even though B requires F8"
+            );
+        } else {
+            assert!(
+                effects.is_empty(),
+                "replacement editors still retire the prior owner's tail"
+            );
+        }
     }
 }
 
