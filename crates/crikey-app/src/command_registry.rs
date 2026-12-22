@@ -77,6 +77,14 @@ impl CommandRegistry {
         }
         self.publish_owner(owner, declarations)
     }
+    /// Removes declarations, unlike reversible revocation which retains labels.
+    /// Keep the owner epoch retired so stale publications cannot reinstall them.
+    pub(crate) fn withdraw_owner(&mut self, owner: &PluginId) -> Result<u64, RegistryError> {
+        let Some(&(incarnation, true)) = self.owners.get(owner) else {
+            return Ok(self.snapshot.revision);
+        };
+        self.remove_owner(owner, incarnation)
+    }
     pub fn replace_owner(
         &mut self,
         owner: &PluginId,
@@ -227,6 +235,22 @@ mod integration_epoch_tests {
         registry.publish_owner(&owner, vec![first.clone()]).unwrap();
         assert!(registry.resolve(&first.reference).unwrap().incarnation > admitted_epoch);
         assert!(!registry.snapshot().commands.contains_key(&second.reference));
+
+        let retired_epoch = registry.resolve(&first.reference).unwrap().incarnation;
+        registry.withdraw_owner(&owner).unwrap();
+        assert!(!registry.snapshot().commands.contains_key(&first.reference));
+        let withdrawn_revision = registry.snapshot().revision;
+        registry.withdraw_owner(&owner).unwrap();
+        registry
+            .withdraw_owner(&PluginId("never-declared".into()))
+            .unwrap();
+        assert_eq!(registry.snapshot().revision, withdrawn_revision);
+        assert_eq!(
+            registry.replace_owner(&owner, retired_epoch, vec![first.clone()]),
+            Err(RegistryError::StaleIncarnation)
+        );
+        registry.publish_owner(&owner, vec![first.clone()]).unwrap();
+        assert!(registry.resolve(&first.reference).unwrap().incarnation > retired_epoch);
     }
 
     #[test]

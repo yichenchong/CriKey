@@ -281,6 +281,19 @@ fn run_launcher(args: &[String], surface: LaunchSurface) -> ExitCode {
     }
 }
 
+/// Without validated configuration there is no authority to start a third-party
+/// worker. This is separate from crash-recovery safe mode and its journal.
+fn launcher_plugin_roots(
+    mode: &StartupMode,
+    configuration_available: bool,
+    roots: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    if configuration_available {
+        admitted_plugin_roots(mode, roots)
+    } else {
+        Vec::new()
+    }
+}
 fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // Both of these come before any window, GPU or provider exists, and that
     // order is load-bearing. The launcher lock decides whether this process may
@@ -295,16 +308,27 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // would release the lock immediately and prove nothing.
     let directories = StandardDirectories::for_process()
         .map_err(|error| format!("cannot resolve the standard directories: {error}"))?;
-    let _launcher_lock = LauncherLock::acquire(&directories).map_err(|error| error.to_string())?;
+    let launcher_lock = Arc::new(LauncherLock::acquire(&directories).map_err(|error| error.to_string())?);
+    let legacy_roots = discovery_roots(PluginKind::Legacy, legacy_package_roots(), &directories);
+    let modern_roots = discovery_roots(PluginKind::Modern, modern_plugin_roots(), &directories);
+    let native_roots = discovery_roots(PluginKind::Native, native_plugin_roots(), &directories);
+    let package_roots: Vec<_> = [
+        (PluginKind::Legacy, &legacy_roots),
+        (PluginKind::Modern, &modern_roots),
+        (PluginKind::Native, &native_roots),
+    ]
+    .into_iter()
+    .flat_map(|(kind, roots)| roots.iter().cloned().map(move |root| (kind, root)))
+    .collect();
     // The layered configuration (spec 21). Loaded ONCE and retained for the life
     // of the launch: it decides which plugins may load, it bounds the launcher's
     // own result ceiling, and it is the state published to every plugin below.
     // Loading it a second time somewhere else would be two sources of truth
     // separated by a few milliseconds.
     //
-    // A configuration that cannot be read is reported and the launch continues on
-    // built-in defaults. Refusing the launch would let an unreadable file cost
-    // the operator their launcher, and silently disabling everything would be
+    // An unavailable configuration cannot authorize third-party admission,
+    // including its configured-disabled policy. Keep the launcher/builtins
+    // reachable without starting any third-party runtime on an empty fallback.
     let mut configuration = match LauncherConfiguration::load(&directories, overrides) {
         Ok(configuration) => Some(configuration),
         Err(message) => {
@@ -316,6 +340,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // same layered store `crikey plugin disable` writes, and consulted at
     // discovery rather than after loading: the only proof a disabled plugin did
     // not run is that no provider ever started a worker for it.
+    // None's empty set is never admission authority: launcher_plugin_roots
+    // supplies no third-party roots at all when configuration is unavailable.
     let disabled = configuration
         .as_ref()
         .map(|configuration| DisabledPlugins::from_ids(configuration.store.disabled_plugins()))
@@ -487,10 +513,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let legacy_cache_root = legacy_cache_root()?;
     let mut legacy_provider = LegacyProvider::load(
         &mut legacy_pipeline,
-        &admitted_plugin_roots(
-            &startup_mode,
-            &discovery_roots(PluginKind::Legacy, legacy_package_roots(), &directories),
-        ),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &legacy_roots),
         legacy_cache_root,
         crikey_app::LegacyDirectories {
             user_config: Some(directories.config_dir().to_path_buf()),
@@ -556,10 +579,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let cache_root = modern_cache_root()?;
     let mut modern_provider = ModernProvider::load(
         &mut modern_pipeline,
-        &admitted_plugin_roots(
-            &startup_mode,
-            &discovery_roots(PluginKind::Modern, modern_plugin_roots(), &directories),
-        ),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &modern_roots),
         modern_index_root(),
         cache_root,
         &disabled,
@@ -576,6 +596,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     for (plugin, persist) in modern_provider.catalog_declarations() {
         search.set_catalog_persistence(&plugin, persist);
     }
+    let mut admitted_configuration_packages = modern_provider.take_configuration_packages();
     let modern_plugins = modern_provider.plugins().to_vec();
     for plugin in modern_plugins {
         if let Err(error) = modern_provider.request_catalog_build(&plugin, 1, crikey_core::Generation::ZERO) {
@@ -602,10 +623,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let mut native_pipeline = QueryPipeline::new(pipeline_bounds);
     let mut native_provider = NativeProvider::load(
         &mut native_pipeline,
-        &admitted_plugin_roots(
-            &startup_mode,
-            &discovery_roots(PluginKind::Native, native_plugin_roots(), &directories),
-        ),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &native_roots),
         &disabled,
     );
     if let Some(configuration) = configuration.as_ref() {
@@ -620,6 +638,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     for (plugin, persist) in native_provider.catalog_declarations() {
         search.set_catalog_persistence(&plugin, persist);
     }
+    admitted_configuration_packages.extend(native_provider.take_configuration_packages());
     let native_plugins = native_provider.plugins().to_vec();
     for plugin in native_plugins {
         if let Err(error) = native_provider.request_catalog_build(&plugin, 1, crikey_core::Generation::ZERO) {
@@ -757,23 +776,23 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // occasion it opens by itself is a hotkey that could not be bound — and a
     // panel that came up empty on exactly that occasion would be no better than
     // the silence it replaces.
-    view_model.set_settings(settings::rows(
+    view_model.set_settings(crikey_app::launcher_settings::rows(
         configuration.as_ref().map(|configuration| &configuration.store),
     ));
     // And the hint line's visibility, from the same store, before the first
     // frame: a launcher that showed the hints once and hid them on the next
     // activation would look like the setting had not taken.
-    view_model.set_show_hints(settings::configured_show_hints(
+    view_model.set_show_hints(crikey_app::launcher_settings::configured_show_hints(
         configuration.as_ref().map(|configuration| &configuration.store),
     ));
     // And the window's shape, from that same store, for the same reason: the
     // corners are drawn once per frame, so a launcher that came up round and
     // squared off on the next activation would look like the setting had not
     // taken.
-    view_model.set_rounded_corners(settings::configured_rounded_corners(
+    view_model.set_rounded_corners(crikey_app::launcher_settings::configured_rounded_corners(
         configuration.as_ref().map(|configuration| &configuration.store),
     ));
-    view_model.set_preview_ratio(settings::configured_preview_split(
+    view_model.set_preview_ratio(crikey_app::launcher_settings::configured_preview_split(
         configuration.as_ref().map(|configuration| &configuration.store),
     ));
     let preview_wake = render_handle.clone();
@@ -781,13 +800,18 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
         let _ = preview_wake.request_provider_answer();
     });
     let preference_wake = render_handle.clone();
-    let preference_worker = command_preferences::PreferenceWorker::spawn(
+    let mut preference_worker = command_preferences::PreferenceWorker::spawn(
         search.command_preferences_store(),
         configuration
             .as_ref()
             .map(|configuration| configuration.store.clone()),
         directories.clone(),
         overrides.to_vec(),
+        Some(administrator_policy_path(DirectoryConvention::current())),
+        (
+            resident_schema_roots(&directories, &modern_roots, &native_roots),
+            admitted_configuration_packages,
+        ),
         move || {
             let _ = preference_wake.request_action_completion();
         },
@@ -822,6 +846,48 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     };
     #[cfg(not(target_os = "linux"))]
     let mut web_page = WebPageRuntime::new();
+    let controls = vec![
+        native_driver.control(),
+        modern_driver.control(),
+        legacy_driver.control(),
+    ];
+    let owner_wake = render_handle.clone();
+    let (package_owner, owner_requests) = settings::ResidentOwner::new(
+        controls.clone(),
+        Arc::new(move || {
+            let _ = owner_wake.request_action_completion();
+        }),
+    );
+    let jobs_wake = render_handle.clone();
+    let mut settings_management = settings::Management::new();
+    let mut package_jobs = settings_management.package_worker(crikey_app::package_jobs::PackageJobs::new(
+        directories.clone(),
+        package_roots,
+        Some(crikey_app::package_jobs::ResidentPackageAccess::new(
+            Arc::clone(&launcher_lock),
+            package_owner.clone(),
+        )),
+        preference_worker.package_configuration(),
+        Arc::new(move || {
+            let _ = jobs_wake.request_action_completion();
+        }),
+    ));
+    let mut settings_revision = configuration
+        .as_ref()
+        .map(|configuration| configuration.store.revision());
+    let mut stop_epochs = crikey_app::runtime_control::StopEpoch::default();
+    let mut closed_epoch = None;
+    let mut shutdown_worker: Option<std::thread::JoinHandle<()>> = None;
+    let (shutdown_done, shutdown_result) = std::sync::mpsc::sync_channel::<Result<(), ()>>(1);
+    let mut configuration_shutdown_started = false;
+    let shutdown_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_failure_note = Arc::clone(&shutdown_failure);
+    // Keep the same allocation beyond destruction of every callback-owned service.
+    let _held_launcher_lock = Arc::clone(&launcher_lock);
+    let runtime_owners: Vec<_> = controls
+        .iter()
+        .flat_map(|control| control.startup_owners().iter().cloned())
+        .collect();
     let mut retained = RetainedRows::default();
     let mut action_origins = std::collections::BTreeMap::new();
     let mut typed_requests = std::collections::BTreeMap::new();
@@ -862,6 +928,73 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
         std::collections::BTreeMap::new();
     let outcome = launcher
         .run(ready_on_first_event(Rc::clone(&ledger), move |event| {
+            // Service package ownership before admitting any further plugin effects.
+            while let Ok(request) = owner_requests.try_recv() {
+                let epoch = match closed_epoch {
+                    Some(epoch) => epoch,
+                    None => match stop_epochs.advance() {
+                        Ok(epoch) => { closed_epoch = Some(epoch); epoch }
+                        Err(_) => { let _ = request.reply.try_send(Err(crikey_app::package_jobs::JobError::new("stop-epoch", "Runtime shutdown epoch unavailable"))); continue; }
+                    },
+                };
+                if matches!(package_owner.gate.state(), crikey_app::runtime_control::PluginAdmission::FailedClosed { .. }) {
+                    let _ = request.reply.try_send(Err(crikey_app::package_jobs::JobError::new("runtime-failed-closed", "Runtime reconciliation failed; restart the launcher")));
+                    continue;
+                }
+                let mut failed = package_owner.gate.close(epoch).is_err();
+                for control in &controls { failed |= control.admission().close(epoch).is_err(); }
+                hotkey_intent = hotkey_intent.checked_add(1).expect("shortcut intent exhausted");
+                for id in action_origins.keys() { search.cancel_action(id); }
+                action_origins.clear();
+                hotkey_presentations.clear();
+                view_requests.clear();
+                latest_view_refresh = None;
+                if let Some(surface) = view_model.standard_surface().cloned() {
+                    search.retire_view(&surface.owner, surface.context.session);
+                    view_model.standard_unavailable();
+                }
+                view_model.retire_inline_arguments();
+                for owner in &runtime_owners { previews.retire_for_foreground(&mut view_model, owner); }
+                view_model.close_page();
+                search.close_page();
+                web_page.close("package mutation closes all plugin pages");
+                failed |= settings::retire_package_commands(&mut search, &preference_worker, &hotkeys, &runtime_owners).is_err();
+                command_projection_dirty = true;
+                let mut bundle = package_owner.request_stop(epoch, web_page.request_shutdown(epoch));
+                bundle.failed |= failed;
+                if let Err(std::sync::mpsc::TrySendError::Full(Ok(bundle))
+                    | std::sync::mpsc::TrySendError::Disconnected(Ok(bundle))) = request.reply.try_send(Ok(bundle)) {
+                    let gate = package_owner.gate.clone();
+                    let wake = render_handle.clone();
+                    std::thread::spawn(move || {
+                        let _ = bundle.settle();
+                        // An abandoned owner request has no reconciliation
+                        // lease. Physical settlement never reauthorizes it.
+                        gate.finish(epoch, false);
+                        let _ = wake.request_action_completion();
+                    });
+                }
+            }
+            settings_management.observe_runtime_state(package_owner.gate.state());
+            settings_management.drain(view_model.view(), &preference_worker, package_jobs.as_ref());
+            if let Ok(result) = shutdown_result.try_recv() {
+                if result.is_err() {
+                    shutdown_failure_note.store(true, std::sync::atomic::Ordering::Release);
+                    view_model.set_navigation_notice("Shutdown teardown failed; all plugin admission remains closed".into());
+                }
+                if !configuration_shutdown_started {
+                    configuration_shutdown_started = true;
+                    if let Some(worker) = preference_worker.take_shutdown() {
+                        let done = shutdown_done.clone();
+                        let wake = render_handle.clone();
+                        shutdown_worker = Some(std::thread::spawn(move || {
+                            let _ = done.send(worker.join().map_err(|_| ()));
+                            let _ = wake.request_action_completion();
+                        }));
+                    } else { let _ = render_handle.request_exit(); }
+                } else { let _ = render_handle.request_exit(); }
+            }
+            let event = if quit_after_history_reset { NativeLauncherEvent::ActionCompletion } else { event };
             if matches!(&event, NativeLauncherEvent::Command { command, .. } if command_advances_activity(command))
                 || matches!(&event, NativeLauncherEvent::TypedInput { .. })
                 || matches!(&event, NativeLauncherEvent::Activated) && !prepared_activation
@@ -869,7 +1002,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 for id in std::mem::take(&mut view_actions) { search.cancel_action(&id); }
                 hotkey_intent = hotkey_intent.checked_add(1).expect("shortcut intent exhausted");
             }
-            let hotkey_receipts = hotkeys.drain_events();
+            let mut hotkey_receipts = hotkeys.drain_events();
+            if quit_after_history_reset { hotkey_receipts.clear(); }
             if !hotkey_receipts.is_empty() {
                 view_model.clear_standard_activation();
                 standard_activation_session = None;
@@ -877,10 +1011,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             let mut page_failure_status = None;
             while let Some(completion) = preference_worker.take() {
-                hotkey_authoritative = Some(matches!(
-                    completion.state,
-                    command_preferences::CompletionState::Authoritative
-                ));
+                hotkey_authoritative = Some(
+                    settings_management.observe_configuration_authority(completion.state),
+                );
                 if let Some(outcome) = completion.command_edit {
                     view_model.command_edit_completed(outcome);
                 }
@@ -902,6 +1035,14 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     continue;
                 }
                 if let Some(store) = completion.config {
+                    let revision = store.revision();
+                    settings_management.configuration_loaded(
+                        settings_revision.as_ref() != Some(&revision),
+                        hotkey_authoritative == Some(true),
+                        view_model.view(),
+                        &preference_worker,
+                    );
+                    settings_revision = Some(revision);
                     if let Some(configuration) = configuration.as_mut() {
                         configuration.store = store;
                     } else {
@@ -974,13 +1115,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 if configuration.take_reloaded() {
                     command_projection_dirty |= retained.configure(&configuration.store);
-                    view_model.set_settings(settings::rows(Some(&configuration.store)));
-                    view_model.set_show_hints(settings::configured_show_hints(Some(&configuration.store)));
-                    view_model.set_rounded_corners(settings::configured_rounded_corners(Some(
+                    view_model.set_settings(crikey_app::launcher_settings::rows(Some(&configuration.store)));
+                    view_model.set_show_hints(crikey_app::launcher_settings::configured_show_hints(Some(&configuration.store)));
+                    view_model.set_rounded_corners(crikey_app::launcher_settings::configured_rounded_corners(Some(
                         &configuration.store,
                     )));
                     view_model
-                        .set_preview_ratio(settings::configured_preview_split(Some(&configuration.store)));
+                        .set_preview_ratio(crikey_app::launcher_settings::configured_preview_split(Some(&configuration.store)));
                     settings::apply_navigation_preferences(
                         Some(&configuration.store),
                         &mut view_model,
@@ -998,7 +1139,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             // Nothing here is reachable from the query path, and a launcher
             // with no source configured skips it entirely (README invariant 2).
             let mut catalog_query_refresh = false;
-            if !remote_catalog.is_idle() {
+            if closed_epoch.is_none() && !remote_catalog.is_idle() {
                 let now_ms = u64::try_from(remote_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
                 remote_catalog.poll(now_ms);
                 let (reports, published) = apply_remote_catalog(
@@ -1014,6 +1155,17 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             // Fold any legacy rows the supervisor produced since the last turn
             for completion in search.poll_action_completions() {
+                if closed_epoch.is_some() {
+                    // Drain physical terminals without reviving UI/navigation effects.
+                    view_actions.remove(&completion.request_id);
+                    typed_requests.remove(&completion.request_id);
+                    view_requests.remove(&completion.request_id);
+                    action_activity.remove(&completion.request_id);
+                    pending_command_learning.remove(&completion.request_id);
+                    pending_ordinary_learning.remove(&completion.request_id);
+                    pending_typed_items.remove(&completion.request_id);
+                    continue;
+                }
                 view_actions.remove(&completion.request_id);
                 if let Some((owner, producer, view, _intent)) = view_requests.remove(&completion.request_id) {
                     if view_model.view().is_some_and(|(current, _)| current == view) {
@@ -1286,7 +1438,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             // into the retained view model, so a later navigation keystroke
             // keeps them. `publish` refuses a superseded or retired generation,
             // so a late answer can never land under a newer one.
-            if let Some(outcome) = legacy_driver.take_outcome() {
+            if let Some(outcome) = legacy_driver.take_outcome().filter(|_| closed_epoch.is_none()) {
                 retained.absorb(
                     outcome.generation,
                     RowSource::Legacy,
@@ -1298,7 +1450,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             // Each supervisor returns only its own suggestions. The host keeps
             // the canonical ranked answer and all other providers' rows.
-            if let Some(outcome) = modern_driver.take_outcome() {
+            if let Some(outcome) = modern_driver.take_outcome().filter(|_| closed_epoch.is_none()) {
                 retained.absorb(
                     outcome.generation,
                     RowSource::Modern,
@@ -1310,7 +1462,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             // Native rows are folded independently, preserving both existing
             // provider groups and stale-generation rejection.
-            if let Some(outcome) = native_driver.take_outcome() {
+            if let Some(outcome) = native_driver.take_outcome().filter(|_| closed_epoch.is_none()) {
                 retained.absorb(
                     outcome.generation,
                     RowSource::Native,
@@ -1340,7 +1492,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             // results are observable but can never replace live state.
             for result in legacy_driver.take_catalog_results() {
                 match result {
-                    crikey_app::CatalogBuildResult::Complete(build) => {
+                    crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
                         match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
                             Ok(_) => catalog_query_refresh = true,
                             Err(error) => eprintln!("crikey: legacy catalog publication refused: {error}"),
@@ -1350,11 +1502,12 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         eprintln!("crikey: legacy catalog build failed: {reason}");
                     }
                     crikey_app::CatalogBuildResult::Obsolete(_) => {}
+                    crikey_app::CatalogBuildResult::Complete(_) => {}
                 }
             }
             for result in modern_driver.take_catalog_results() {
                 match result {
-                    crikey_app::CatalogBuildResult::Complete(build) => {
+                    crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
                         match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
                             Ok(_) => catalog_query_refresh = true,
                             Err(error) => eprintln!("crikey: modern catalog publication refused: {error}"),
@@ -1364,11 +1517,12 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         eprintln!("crikey: modern catalog build failed: {reason}");
                     }
                     crikey_app::CatalogBuildResult::Obsolete(_) => {}
+                    crikey_app::CatalogBuildResult::Complete(_) => {}
                 }
             }
             for result in native_driver.take_catalog_results() {
                 match result {
-                    crikey_app::CatalogBuildResult::Complete(build) => {
+                    crikey_app::CatalogBuildResult::Complete(build) if closed_epoch.is_none() => {
                         match accept_catalog_build(&mut search, build, &mut ordinary_catalog_state) {
                             Ok(_) => catalog_query_refresh = true,
                             Err(error) => eprintln!("crikey: native catalog publication refused: {error}"),
@@ -1378,13 +1532,14 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         eprintln!("crikey: native catalog build failed: {reason}");
                     }
                     crikey_app::CatalogBuildResult::Obsolete(_) => {}
+                    crikey_app::CatalogBuildResult::Complete(_) => {}
                 }
             }
             let registry_before = search.command_snapshot().revision;
             if let Some(configuration) = configuration.as_ref() {
                 let disabled = DisabledPlugins::from_ids(configuration.store.disabled_plugins());
                 for owner in native_driver.plugins().into_iter().chain(modern_driver.plugins()) {
-                    if let Err(error) = search.set_command_owner_enabled(&owner, !disabled.blocks(&owner)) {
+                    if let Err(error) = search.set_command_owner_enabled(&owner, closed_epoch.is_none() && !disabled.blocks(&owner)) {
                         eprintln!("crikey: command owner policy intake refused: {error:?}");
                     }
                     if disabled.blocks(&owner) {
@@ -1412,7 +1567,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             command_projection_dirty |= registry_before != search.command_snapshot().revision;
             let registry = search.command_snapshot();
             let preferences = search.command_preferences_snapshot();
-            let activation = settings::configured_hotkey(configuration.as_ref().map(|config| &config.store));
+            let activation = crikey_app::launcher_settings::configured_hotkey(configuration.as_ref().map(|config| &config.store));
             hotkey_inputs.reconcile(
                 &hotkeys,
                 &registry,
@@ -1444,7 +1599,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                         failure.accelerator, failure.error
                     ));
                 }
-                let mut rows = settings::rows(configuration.as_ref().map(|config| &config.store));
+                let mut rows = crikey_app::launcher_settings::rows(configuration.as_ref().map(|config| &config.store));
                 if let Some(row) = rows
                     .iter_mut()
                     .find(|row| row.key == crikey_config::KEY_ACTIVATION_HOTKEY)
@@ -1459,6 +1614,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     );
                 }
                 view_model.set_settings(rows);
+                settings_management.panel.activation = report.bindings.get(&crikey_app::BindingOwner::Launcher)
+                    .and_then(|status| status.active.as_deref()).unwrap_or("none").into();
                 hotkey_report = report;
                 command_management_revision = None;
             }
@@ -1731,10 +1888,19 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             let mut input_commands = Vec::new().into_iter();
             let mut input_continuation = None;
             loop {
+                if closed_epoch.is_some() && effect.as_ref().is_some_and(|effect| settings::closed_runtime_effect(effect, &runtime_owners)) {
+                    view_model.set_navigation_notice("Third-party runtime admission is closed until next launch".into());
+                    effect = None;
+                }
                 if let Some(next) = effect.as_ref().and_then(settings::residency) {
                     disposition = Some(next);
                 }
                 match effect {
+                    Some(UiEffect::ManageSettings(request)) => {
+                        if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
+                            settings_management.request(request, view, &preference_worker, package_jobs.as_ref());
+                        }
+                    }
                     Some(UiEffect::OpenStandardLink { owner, context, url }) => {
                         if search.open_view_url(&owner, &context, &view_model.standard_host_state(), &url).is_err() {
                             view_model.set_navigation_notice("Link unavailable".into());
@@ -2400,8 +2566,28 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 None => {}
             }
-            if quit_after_history_reset && !ranking_reset_pending {
-                let _ = render_handle.request_exit();
+            if quit_after_history_reset && !ranking_reset_pending && shutdown_worker.is_none() {
+                if let Ok(epoch) = closed_epoch.map(Ok).unwrap_or_else(|| stop_epochs.advance()) {
+                    closed_epoch = Some(epoch);
+                    let _ = package_owner.gate.close(epoch);
+                    for control in &controls { let _ = control.admission().close(epoch); }
+                    action_origins.clear();
+                    hotkey_presentations.clear();
+                    view_requests.clear();
+                    let _ = search.revoke_runtime_owners(&runtime_owners);
+                    view_model.close_page();
+                    search.close_page();
+                    let bundle = package_owner.request_stop(epoch, web_page.request_shutdown(epoch));
+                    let jobs = package_jobs.take();
+                    let done = shutdown_done.clone();
+                    let wake = render_handle.clone();
+                    let lock = Arc::clone(&launcher_lock);
+                    shutdown_worker = Some(settings::spawn_package_shutdown(jobs, bundle, lock, done, move || {
+                        let _ = wake.request_action_completion();
+                    }));
+                } else {
+                    view_model.set_navigation_notice("Shutdown epoch exhausted; plugin mutation unavailable".into());
+                }
             }
             if !quit_after_history_reset {
                 if let Some(status) = hotkey_recovery {
@@ -2422,6 +2608,16 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
             }
 
+            if closed_epoch.is_some() {
+                retained.legacy.clear();
+                retained.modern.clear();
+                retained.native.clear();
+                if controls.iter().all(|control| matches!(control.admission().state(), crikey_app::runtime_control::PluginAdmission::Offline { .. })) {
+                    retained.legacy_pending = false;
+                    retained.modern_pending = false;
+                    retained.native_pending = false;
+                }
+            }
             command_projection_dirty |= command_projection_revision != search.command_snapshot().revision;
             let management_revision = (
                 search.command_snapshot().revision,
@@ -2496,6 +2692,20 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     command_projection_dirty = false;
                 }
             }
+            if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
+                let entering = settings_management.panel.view != Some(view);
+                let routed = settings_management.route_focus(view, view_model.settings_focus(), &preference_worker);
+                if entering {
+                    if !routed {
+                        settings_management.search(view, command_preferences::SettingsOperation::Search { text: String::new() }, &preference_worker, None);
+                    }
+                    if let Some(jobs) = package_jobs.as_ref() {
+                        settings_management.request(crikey_ui::settings_management::Request::Packages, view, &preference_worker, Some(jobs));
+                    }
+                }
+            }
+            settings_management.observe_runtime_state(package_owner.gate.state());
+            view_model.set_settings_management(settings_management.panel.clone());
             previews.synchronize(&mut view_model, &search);
             if let Some(frame) = view_model.frame() {
                 let _ = render_handle.submit_frame(&frame);
@@ -2504,6 +2714,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
         .map_err(|error| error.to_string());
     // Only a deliberate exit clears the record; a run that ended in an error
     // leaves its plugin set on disk for the next launch to read.
+    if shutdown_failure.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Launcher shutdown could not prove complete service teardown".into());
+    }
     if outcome.is_ok() {
         ledger.borrow_mut().mark_clean_shutdown();
     }
@@ -2518,6 +2731,7 @@ struct ActiveWebSurface {
 }
 
 struct WebPageRuntime {
+    shutdown_epoch: Option<std::num::NonZeroU64>,
     #[cfg(target_os = "linux")]
     supervisor: Option<WebHostSupervisor>,
     #[cfg(target_os = "linux")]
@@ -2531,9 +2745,33 @@ struct WebPageRuntime {
 }
 
 impl WebPageRuntime {
+    fn request_shutdown(
+        &mut self,
+        epoch: std::num::NonZeroU64,
+    ) -> Result<settings::WebSettlement, crikey_app::package_jobs::JobError> {
+        if self.shutdown_epoch.is_some_and(|previous| previous != epoch) {
+            return Err(crikey_app::package_jobs::JobError::new(
+                "web-epoch",
+                "Web owner shutdown epoch changed",
+            ));
+        }
+        self.shutdown_epoch = Some(epoch);
+        self.close("plugin admission permanently closed");
+        #[cfg(target_os = "linux")]
+        if let Some(supervisor) = &self.supervisor {
+            return supervisor
+                .request_shutdown(epoch)
+                .map(settings::WebSettlement::Owned)
+                .map_err(|_| {
+                    crikey_app::package_jobs::JobError::new("web-stop", "Web owner teardown request failed")
+                });
+        }
+        Ok(settings::WebSettlement::NoOwner)
+    }
     #[cfg(target_os = "linux")]
     fn new(storage_root: std::path::PathBuf, wake: WebWake, viewport: (u32, u32)) -> Self {
         Self {
+            shutdown_epoch: None,
             supervisor: None,
             storage_root,
             wake,
@@ -2544,7 +2782,7 @@ impl WebPageRuntime {
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Self {
-        Self {}
+        Self { shutdown_epoch: None }
     }
 
     #[cfg(target_os = "linux")]
@@ -2564,6 +2802,9 @@ impl WebPageRuntime {
         plugin: &PluginId,
         declaration: &PageWebSurface,
     ) -> Result<(), String> {
+        if self.shutdown_epoch.is_some() {
+            return Err("Web plugin admission is closed until next launch".into());
+        }
         search
             .admit_web_surface(
                 plugin,
@@ -3150,7 +3391,7 @@ impl LauncherConfiguration {
         let mut store =
             ConfigStore::load_with_overrides(directories, Some(policy.as_path()), session_overrides)
                 .map_err(|_| "cannot load the configuration".to_owned())?;
-        let problems = config_commands::register_schemas(&mut store, directories);
+        let problems = config_commands::register_schemas(&mut store, directories)?;
         if !problems.is_empty() {
             eprintln!(
                 "crikey: {} plugin configuration schema declaration(s) unavailable",
@@ -3286,6 +3527,23 @@ fn publish_configuration(
 ) {
     modern.publish_configuration(state.clone());
     native.publish_configuration(state);
+}
+
+/// Resident rescans retain absent managed roots: installing later creates them.
+fn resident_schema_roots(
+    directories: &StandardDirectories,
+    modern: &[std::path::PathBuf],
+    native: &[std::path::PathBuf],
+) -> Vec<(PluginKind, std::path::PathBuf)> {
+    let mut roots = Vec::new();
+    for (kind, configured) in [(PluginKind::Modern, modern), (PluginKind::Native, native)] {
+        roots.extend(configured.iter().cloned().map(|root| (kind, root)));
+        let managed = directories.plugin_dir(kind);
+        if !configured.contains(&managed) {
+            roots.push((kind, managed));
+        }
+    }
+    roots
 }
 
 /// Every root a provider scans for `kind`: the operator's `CRIKEY_*_ROOTS`
@@ -4824,6 +5082,9 @@ fn apply_native_command(
 }
 
 #[cfg(test)]
+mod native_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crikey_core::ItemId;
@@ -5008,7 +5269,7 @@ mod tests {
                     let _ = wake.send(());
                 },
             );
-            let activation = settings::configured_hotkey(None);
+            let activation = crikey_app::launcher_settings::configured_hotkey(None);
             let mut inputs = HotkeyInputs::new(&search);
             inputs.reconcile(
                 &hotkeys,
@@ -5023,6 +5284,8 @@ mod tests {
                 None,
                 directories,
                 Vec::new(),
+                None,
+                (Vec::new(), std::collections::BTreeMap::new()),
                 move || {
                     let _ = preference_wake.send(());
                 },
@@ -5132,7 +5395,7 @@ mod tests {
             let scratch = Scratch::new("launcher-healthy-startup");
             let directories = hotkey_test_directories(&scratch);
             let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
-            let activation = settings::configured_hotkey(Some(&config));
+            let activation = crikey_app::launcher_settings::configured_hotkey(Some(&config));
             let key = crikey_platform::Accelerator::parse(&activation)
                 .unwrap()
                 .canonical();
@@ -5176,6 +5439,8 @@ mod tests {
                 Some(config),
                 directories,
                 Vec::new(),
+                None,
+                (Vec::new(), std::collections::BTreeMap::new()),
                 move || {
                     let _ = preference_wake.send(());
                 },
@@ -5284,7 +5549,7 @@ mod tests {
         )
         .unwrap();
         let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
-        let activation = settings::configured_hotkey(Some(&config));
+        let activation = crikey_app::launcher_settings::configured_hotkey(Some(&config));
         let key = crikey_platform::Accelerator::parse(&activation)
             .unwrap()
             .canonical();
@@ -5311,6 +5576,8 @@ mod tests {
             Some(config),
             directories,
             Vec::new(),
+            None,
+            (Vec::new(), std::collections::BTreeMap::new()),
             move || {
                 let _ = preference_wake.send(());
             },
@@ -6190,7 +6457,7 @@ fn main() {
         let mut search = page_service(&runtime);
         let mut model = LauncherViewModel::new();
         let mut web = web_page_runtime();
-        model.set_settings(settings::rows(None));
+        model.set_settings(crikey_app::launcher_settings::rows(None));
         model.activate();
         let (entered, entries) = mpsc::channel();
         let (release, released) = mpsc::channel();
@@ -8253,6 +8520,144 @@ fn main() {
             create_private_dir(&link).is_err(),
             "a trust-root helper must not follow a symlink to another directory"
         );
+    }
+
+    #[test]
+    fn invalid_privacy_state_cannot_start_configured_disabled_eager_providers() {
+        use crikey_app::PipelineConfig;
+        use crikey_platform::{DirectoryConvention, DirectoryEnvironment};
+        let scratch = Scratch::new("privacy-eager-admission");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, scratch.path.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let native_root = directories.plugin_dir(PluginKind::Native);
+        let modern_root = directories.plugin_dir(PluginKind::Modern);
+        let native = native_root.join("disabled-eager");
+        let modern = modern_root.join("disabled-eager");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(&modern).unwrap();
+        let executable = native_fixture::native_conformance_binary()
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        std::fs::write(native.join("crikey.toml"), format!(
+            "manifest-version = 1\n[plugin]\nid = \"disabled-eager\"\nname = \"Disabled native\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[performance]\nstartup = \"eager\"\n"
+        )).unwrap();
+        std::fs::write(native.join("conformance-mode"), "echo").unwrap();
+        std::fs::write(modern.join("crikey.toml"),
+            "manifest-version = 1\n[plugin]\nid = \"disabled-eager\"\nname = \"Disabled modern\"\nversion = \"1.0.0\"\nruntime = \"python\"\nentrypoint = \"preview_plugin:WithoutPreview\"\n[performance]\nstartup = \"eager\"\n[python]\nrequires-python = \">=3.12\"\n").unwrap();
+        std::fs::write(
+            modern.join("preview_plugin.py"),
+            include_str!("../../../compatibility/test-plugins/modern-preview/preview_plugin.py"),
+        )
+        .unwrap();
+        std::fs::write(directories.config_dir().join("config.toml"),
+            "[plugins.native.disabled-eager]\nenabled = false\n[plugins.modern.disabled-eager]\nenabled = false\n").unwrap();
+        // This valid pre-fault read is only the disabled-policy control; it is
+        // never reused as fallback configuration after privacy becomes invalid.
+        let disabled = DisabledPlugins::from_ids(
+            ConfigStore::load_with_policy(&directories, None)
+                .expect("valid disabled configuration")
+                .disabled_plugins(),
+        );
+        let native_id = PluginId("native.disabled-eager".into());
+        let modern_id = PluginId("modern.disabled-eager".into());
+        // Positive controls: these exact eager packages really reach successful
+        // worker initialization when admitted without the disabled policy.
+        let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut native_control = NativeProvider::load(
+            &mut native_pipeline,
+            &launcher_plugin_roots(&StartupMode::Normal, true, &[native_root.clone()]),
+            &DisabledPlugins::default(),
+        );
+        assert_eq!(
+            native_control.plugins(),
+            &[native_id.clone()],
+            "{:?}",
+            native_control.unavailable()
+        );
+        native_control.shutdown(0);
+        let mut modern_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut modern_control = ModernProvider::load(
+            &mut modern_pipeline,
+            &launcher_plugin_roots(&StartupMode::Normal, true, &[modern_root.clone()]),
+            None,
+            scratch.path.join("modern-control-cache"),
+            &DisabledPlugins::default(),
+        );
+        assert_eq!(
+            modern_control.plugins(),
+            &[modern_id.clone()],
+            "{:?}",
+            modern_control.unavailable()
+        );
+        modern_control.shutdown(0);
+        let mut native_disabled = NativeProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &[native_root.clone()],
+            &disabled,
+        );
+        assert!(native_disabled.plugins().is_empty());
+        assert!(native_disabled
+            .unavailable()
+            .iter()
+            .any(|entry| entry.plugin.as_ref() == Some(&native_id)
+                && entry.reason == crikey_app::DISABLED_BY_CONFIGURATION));
+        native_disabled.shutdown(0);
+        let mut modern_disabled = ModernProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &[modern_root.clone()],
+            None,
+            scratch.path.join("modern-disabled-cache"),
+            &disabled,
+        );
+        assert!(modern_disabled.plugins().is_empty());
+        assert!(modern_disabled
+            .unavailable()
+            .iter()
+            .any(|entry| entry.plugin.as_ref() == Some(&modern_id)
+                && entry.reason == crikey_app::DISABLED_BY_CONFIGURATION));
+        modern_disabled.shutdown(0);
+        std::fs::write(
+            directories.config_dir().join(".configuration-privacy.json"),
+            r#"{"version":"eager-privacy-canary"}"#,
+        )
+        .unwrap();
+        let unavailable = LauncherConfiguration::load(&directories, &[]).ok();
+        assert!(unavailable.is_none());
+        let mut native_refused = NativeProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &launcher_plugin_roots(&StartupMode::Normal, unavailable.is_some(), &[native_root]),
+            &DisabledPlugins::default(),
+        );
+        let mut modern_refused = ModernProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &launcher_plugin_roots(&StartupMode::Normal, unavailable.is_some(), &[modern_root]),
+            None,
+            scratch.path.join("modern-refused-cache"),
+            &DisabledPlugins::default(),
+        );
+        assert!(
+            native_refused.plugins().is_empty() && native_refused.unavailable().is_empty(),
+            "unavailable policy must refuse discovery, not start a disabled native worker"
+        );
+        assert!(
+            modern_refused.plugins().is_empty() && modern_refused.unavailable().is_empty(),
+            "unavailable policy must refuse discovery, not start a disabled modern worker"
+        );
+        native_refused.shutdown(0);
+        modern_refused.shutdown(0);
     }
 
     /// A launch in progress whose journal already carries one failure short of

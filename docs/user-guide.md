@@ -43,6 +43,63 @@ The precedence is built-in defaults, administrator policy, user-global,
 profile, plugin defaults, user-plugin settings, then this-session overrides.
 Legacy packages retain their legacy configuration syntax.
 
+CriKey keeps host-only privacy history in `.configuration-privacy.json` beside
+`config.toml`. Keep this file when backing up or restoring configuration; do
+not copy it into a plugin directory or edit it by hand. Its version-1 JSON
+`fields` map contains canonical setting names, sticky `was_private` flags and
+optional `public_sha256` witnesses (32-byte arrays) paired with a `public_source`
+of `user-global` or `plugin-user`. The SHA-256 witness authorizes only the last
+explicitly saved public value in that canonical file and setting cell—not the
+same bytes in another profile, sibling file, alias cell, session override or
+default. No credentials or other raw setting values are recorded. It is not sent
+to plugins. On Unix it is written with mode 0600.
+
+Once private history is recorded, an upgrade, removal or reinstall cannot make
+a retained credential public merely by declaring the same field public. It stays
+masked and omitted from Settings search, including after a restart. New fields
+remain configurable. A checked edit under a current public declaration can
+authorize an explicitly supplied **new** value only at that checked canonical
+write source, never matching credentials at another origin. Re-saving private
+bytes retained by the checked inputs does not grant new authorization. A
+configuration-only restore or external value change that does not match both
+the value and its authorized canonical source remains private. Higher-priority
+layers may still shadow a saved public edit. Switching profiles later does not
+authorize an old profile credential just because its bytes match a public value
+saved elsewhere. Unrelated writes to a legitimate canonical cell preserve
+authorization. If a value was moved into an alias, later unrelated saves cannot
+make it public again by rewriting that alias into canonical form. Saving the
+same currently private alias value does not reuse an old authorization.
+
+Initial migration records fields that the currently owned schema declares
+secret; ordinary never-private public fields retain their existing visibility
+and editing behavior and need no metadata file. Credentials are not deleted.
+Current secret declarations and recorded history also apply to session
+overrides. For a historically private field now declared public, save a new
+value through Settings to authorize that exact public value.
+
+Keep privacy metadata with configuration backups. A running authority that
+knows private history refuses a missing or weakened history file rather than
+replacing it with an empty one. Initial legacy absence is different: CriKey
+cannot reconstruct a secret classification discarded before it ever observed
+it, or recover lost history from a new public declaration after the metadata
+itself was discarded. Restore the matching privacy backup instead of deleting
+this file to resolve an error.
+An older digest without `public_source` retains its private-history marker but
+does not authorize public display: its original write source cannot be proved.
+A fresh checked public value can establish source-bound authorization.
+
+Malformed, unreadable or over-capacity privacy state refuses configuration
+authority instead of dropping history. Privacy markers are persisted before
+package/schema replacement or value persistence; a public authorization is
+persisted only after its checked value. If that later step fails, the value may
+already be saved but remains masked, and the operation reports saved-but-reload
+failure. If configuration cannot be validated at startup, the launcher and
+built-in commands remain reachable, but no third-party runtime is admitted:
+an unavailable disabled-plugin policy is not permission to start plugins.
+Restart after repairing configuration/privacy state to load them. Configuration
+or package management may remain unavailable until repaired. The file is limited
+to 1 MiB and 10,000 canonical plugin-field keys.
+
 Inspect the effective settings without starting plugins:
 
 ```sh
@@ -63,9 +120,33 @@ crikey settings
 crikey settings set launcher.activation-hotkey Ctrl+Alt+K
 ```
 
-Both write the user-global layer, so the panel and the command line always
-agree. A hotkey the desktop refuses leaves the previous one working and says
-so rather than leaving the launcher unreachable.
+Launcher-setting edits write the user-global layer. A hotkey the desktop
+refuses leaves the previous one working and reports the refusal.
+
+Use the category controls for **Launcher**, **Appearance**, **Keyboard**,
+**Shortcuts**, **Plugins**, or **Privacy/History**; **All** shows every section.
+Search stays scoped to the selected category. A declared command's Actions
+panel also offers **Configure command…**, opening its exact Shortcuts controls
+without invoking the command. A plugin's **Configure** opens its own schema.
+
+Settings search matches launcher and schema-backed plugin metadata, not stored
+values, defaults or secret declarations. Browse a plugin to edit its declared
+fields; plugin edits target its own user-plugin file rather than copying
+effective profile or session values into the global file. Legacy plugins retain
+their own configuration mechanism.
+
+Rows distinguish the effective value, its source and restart requirements.
+Higher-priority layers can shadow a saved edit. External changes or changed
+schemas invalidate stale drafts: **Rebase draft** explicitly adopts the current
+revision before retrying; category/search navigation preserves nonsecret
+conflicting text. A saved value whose effective reload failed is reported
+separately from a write that never persisted. Secret inputs are masked and
+retired on save, discard, category changes or leaving their editor; a stale
+schema closes private entry until metadata is refreshed.
+
+An optional plugin boolean without a default or configured value remains
+**unset**. Enter `true` or `false` and Save; once it has an effective value,
+its editor becomes a checkbox.
 
 With results visible, the footer shows the current primary action and
 **Actions**; result navigation remains Up/Down, Tab to complete and Escape to
@@ -689,6 +770,33 @@ manifest, runtime, scheduling, concurrency, and legacy compatibility findings;
 exit status 1 means a degraded plugin. An indexed install checks the published
 package digest and signer policy. A package without a compatible platform
 entrypoint is reported unavailable rather than loaded.
+
+Settings also provides package inspection and background operations. Install
+and remove require confirmation and stop **all third-party runtimes** before
+changing packages, including unrelated plugins. They remain offline until the
+next launcher start; built-in search, Settings and activation remain available.
+Failure to confirm physical teardown refuses the mutation and keeps plugin
+admission closed. Closing Settings does not cancel a running operation.
+
+Cancellation is a request, not rollback: an operation already committing may no
+longer be cancellable. Its terminal result reports the actual package/config
+state and whether another launch is required. Enable/disable is a serialized
+configuration change for the next launch, not live activation. Quit waits for
+running jobs and owned runtime teardown before releasing the launcher lock.
+An enable/disable failure acknowledges a saved configuration only when the write
+persisted but effective reload failed; lookup, load and save failures are not
+reported as saved.
+If package reconciliation also fails, the job details show both the operation
+error and the reconciliation error.
+
+**Package details** inspects the selected local runtime/package identity,
+location and declared metadata without executing it or requiring an index.
+Index search/details and **Update index** use the configured index policy.
+Inspection and index operations do not stop running plugins; no configured
+index is reported explicitly rather than silently changing policy.
+**Diagnose** targets the selected local plugin's namespaced identity, even when
+different runtimes share a package id. Index-only rows retain their package-id
+lookup behavior.
 
 For package authors and operators, package operations are explicit:
 

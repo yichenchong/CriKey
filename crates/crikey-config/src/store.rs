@@ -134,9 +134,8 @@ const ALIASES_PREFIX: &str = "aliases.";
 /// | [`ConfigLayer::UserPlugin`] | `config_dir()/plugins/<plugin-id>.toml` |
 /// | [`ConfigLayer::SessionOverride`] | [`Self::set_session_override`], memory only |
 ///
-/// Exactly one source per layer, which is what makes the precedence in
-/// [`ConfigLayer`] meaningful instead of a rule about which part of a file a key
-/// came from.
+/// Precedence is per canonical key. UserPlugin files additionally resolve in
+/// sorted order; raw inputs hidden by that merge still retain private history.
 ///
 /// # Missing files are not errors
 ///
@@ -155,6 +154,12 @@ pub struct ConfigStore {
     /// Registered `[configuration]` schemas, by plugin id. The only thing that
     /// knows which keys hold secrets.
     schemas: BTreeMap<String, ConfigurationSection>,
+    privacy: crate::privacy::Privacy,
+    /// Canonical winning cell origins for historically private keys only.
+    /// No raw values, timestamps or whole-file identities are cached here.
+    canonical_cells: [BTreeSet<String>; LAYER_COUNT],
+    /// Exact discovered owners authorized to edit their own user documents.
+    discovered_schemas: BTreeMap<String, crate::DiscoveredSchema>,
     /// Whether a plugin key with no registered schema must be treated as secret.
     ///
     /// Set by [`Self::redact_unregistered_plugins`] when schema discovery was
@@ -234,6 +239,9 @@ impl ConfigStore {
             config_path: config_path.clone(),
             sources: Vec::new(),
             schemas: BTreeMap::new(),
+            privacy: Default::default(),
+            canonical_cells: Default::default(),
+            discovered_schemas: BTreeMap::new(),
             redact_unregistered: false,
             revision: Default::default(),
             directories: directories.clone(),
@@ -241,6 +249,20 @@ impl ConfigStore {
             pending: BTreeMap::new(),
             user_document: BTreeMap::new(),
         };
+        // Load host privacy before values so source provenance is retained only
+        // for its bounded set of historical keys, not every public setting.
+        let privacy_path = config_dir.join(crate::privacy::FILE_NAME);
+        crate::persistence::check_plugin_path(&privacy_path, false)?;
+        let privacy_source = crate::persistence::SourceState::read(&privacy_path)?;
+        store.privacy = match privacy_source.bytes.as_deref() {
+            Some(bytes) => crate::privacy::Privacy::decode(bytes).map_err(|reason| ConfigError::Privacy {
+                path: privacy_path.clone(),
+                reason,
+            })?,
+            None => Default::default(),
+        };
+        store.sources.push(privacy_path.clone());
+        store.revision.sources.insert(privacy_path, privacy_source);
         for (key, value) in BUILT_IN_DEFAULTS {
             store.layers[ConfigLayer::BuiltInDefaults.index()].insert((*key).to_owned(), (*value).to_owned());
         }
@@ -299,7 +321,21 @@ impl ConfigStore {
             .parse()
             .map_err(|source: toml::de::Error| ConfigError::parse(path, &text, &source))?;
         let mut flat = BTreeMap::new();
-        tomlmap::flatten(&table, prefix, path, &mut flat)?;
+        if !self.privacy.is_empty() && matches!(layer, ConfigLayer::UserGlobal | ConfigLayer::UserPlugin) {
+            tomlmap::flatten_with_origin(&table, prefix, path, &mut flat, &mut |key, canonical| {
+                if !self.privacy.was_private(key) {
+                    return;
+                }
+                let canonical = canonical && self.document_public_source(key, layer, path).is_some();
+                if canonical {
+                    self.canonical_cells[layer.index()].insert(key.to_owned());
+                } else {
+                    self.canonical_cells[layer.index()].remove(key);
+                }
+            })?;
+        } else {
+            tomlmap::flatten(&table, prefix, path, &mut flat)?;
+        }
         self.layers[layer.index()].extend(flat);
         Ok(())
     }
@@ -541,6 +577,82 @@ impl ConfigStore {
         self.revision.session = self.layers[ConfigLayer::SessionOverride.index()].clone();
     }
 
+    /// Compares declaration ownership and value-privacy provenance.
+    pub fn same_discovered_schemas(&self, other: &Self) -> bool {
+        self.revision.schema_owners == other.revision.schema_owners
+            && self.privacy == other.privacy
+            && self
+                .privacy
+                .keys()
+                .all(|key| self.is_secret(key) == other.is_secret(key))
+    }
+
+    /// Replace discovery as one complete snapshot, removing vanished owners.
+    /// Returns structured validation failures; callers must redact diagnostics.
+    pub fn replace_discovered_schemas(&mut self, owners: &[crate::DiscoveredSchema]) -> Vec<ConfigError> {
+        if let Err(error) = self.revision.check() {
+            return vec![error];
+        }
+        for owner in owners {
+            if let Err(error) = self.remember_schema_privacy(&owner.plugin, &owner.section) {
+                return vec![error];
+            }
+        }
+        if let Err(error) = self.persist_privacy() {
+            return vec![error];
+        }
+        self.schemas.clear();
+        self.discovered_schemas.clear();
+        self.revision.schema_owners.clear();
+        self.layers[ConfigLayer::PluginDefaults.index()].clear();
+        self.redact_unregistered = true;
+        owners
+            .iter()
+            .flat_map(|owner| self.register_discovered_schema(owner))
+            .collect()
+    }
+    /// Registers an exact discovered owner for plugin-user transactions.
+    /// Section-only registration deliberately does not authorize file edits.
+    pub fn register_discovered_schema(&mut self, owner: &crate::DiscoveredSchema) -> Vec<ConfigError> {
+        let signature = match toml::to_string(&owner.section) {
+            Ok(signature) => signature,
+            Err(source) => {
+                return vec![ConfigError::Serialize {
+                    path: owner.package.join("crikey.toml"),
+                    source,
+                }]
+            }
+        };
+        let manifest = owner.package.join("crikey.toml");
+        match crate::persistence::SourceState::read(&manifest) {
+            Ok(source) => {
+                if let Some(bytes) = source.bytes.as_deref() {
+                    let actual = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|text| crikey_plugin_model::Manifest::parse(text).ok());
+                    let matches = actual.is_some_and(|manifest| {
+                        toml::to_string(&manifest.configuration).ok().as_deref() == Some(signature.as_str())
+                    });
+                    if !matches {
+                        return vec![ConfigError::Conflict];
+                    }
+                }
+                self.revision.sources.insert(manifest.clone(), source);
+                if !self.sources.contains(&manifest) {
+                    self.sources.push(manifest);
+                }
+            }
+            Err(error) => return vec![error],
+        }
+        let problems = self.register_plugin_schema(&owner.plugin, &owner.section);
+        self.revision
+            .schema_owners
+            .insert(owner.plugin.0.clone(), (owner.package.clone(), signature));
+        self.discovered_schemas
+            .insert(owner.plugin.0.clone(), owner.clone());
+        problems
+    }
+
     /// Installs `section`'s defaults and validates the values already loaded
     /// against it (spec 21.3), for the platform this process runs on.
     pub fn register_plugin_schema(
@@ -572,6 +684,11 @@ impl ConfigStore {
         section: &ConfigurationSection,
         os: &str,
     ) -> Vec<ConfigError> {
+        if let Err(error) = self.remember_schema_privacy(plugin, section) {
+            return vec![error];
+        }
+        self.discovered_schemas.remove(&plugin.0);
+        self.revision.schema_owners.remove(&plugin.0);
         let mut problems = Vec::new();
         let prefix = format!("{PLUGINS_PREFIX}{}{SETTINGS_MARKER}", plugin.0);
 
@@ -600,7 +717,7 @@ impl ConfigStore {
             loop {
                 match self.resolve(&key) {
                     Some((layer, value)) => {
-                        if let Err(violation) = field.validate(value) {
+                        if let Err(violation) = self.validate_private_value(&key, field, value) {
                             problems.push(ConfigError::Schema {
                                 plugin: plugin.0.clone(),
                                 violation,
@@ -662,10 +779,16 @@ impl ConfigStore {
         let Some((plugin, field)) = split_setting_key(key) else {
             return false;
         };
-        match self.schemas.get(plugin).and_then(|section| section.field(field)) {
+        let declared = match self.schemas.get(plugin).and_then(|section| section.field(field)) {
             Some(declared) => declared.secret,
             None => self.redact_unregistered,
-        }
+        };
+        declared
+            || self.privacy.was_private(key)
+                && self.resolve(key).is_some_and(|(layer, value)| {
+                    self.privacy
+                        .is_private(key, value, self.value_public_source(key, layer))
+                })
     }
 
     /// Fail closed for every namespace without a successfully loaded schema.
@@ -730,15 +853,331 @@ impl ConfigStore {
         &self.config_path
     }
 
+    fn privacy_error(&self, reason: &'static str) -> ConfigError {
+        ConfigError::Privacy {
+            path: self.directories.config_dir().join(crate::privacy::FILE_NAME),
+            reason,
+        }
+    }
+
+    fn remember_schema_privacy(
+        &mut self,
+        plugin: &PluginId,
+        section: &ConfigurationSection,
+    ) -> Result<(), ConfigError> {
+        for field in &section.fields {
+            if field.secret {
+                let key = format!("plugins.{}.settings.{}", plugin.0, field.name);
+                self.privacy
+                    .remember_private(&key)
+                    .map_err(|reason| self.privacy_error(reason))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserves known private classification before package/schema replacement.
+    /// Uses the same writer lock and exact-source transaction as value edits.
+    pub fn persist_privacy(&mut self) -> Result<(), ConfigError> {
+        let path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        crate::persistence::check_plugin_path(&path, false)?;
+        if self.revision.sources.get(&path) != Some(&crate::persistence::SourceState::read(&path)?) {
+            return Err(ConfigError::Conflict);
+        }
+        if let Some(bytes) = Self::pending_privacy_bytes(&self.privacy, &self.revision, &path)? {
+            let _lock = crate::persistence::writer_lock(&self.config_path)?;
+            Self::persist_privacy_bytes(self.directories.config_dir(), &mut self.revision, bytes)?;
+        }
+        self.privacy.mark_persisted();
+        Ok(())
+    }
+
+    fn pending_privacy_bytes(
+        privacy: &crate::privacy::Privacy,
+        revision: &crate::ConfigRevision,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, ConfigError> {
+        let expected = revision.sources.get(path).expect("privacy is a watched source");
+        if !privacy.changed() || expected.bytes.is_none() && privacy.is_empty() {
+            return Ok(None);
+        }
+        let bytes = privacy.encode().map_err(|reason| ConfigError::Privacy {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        Ok((expected.bytes.as_deref() != Some(bytes.as_slice())).then_some(bytes))
+    }
+
+    fn persist_privacy_locked(&mut self) -> Result<(), ConfigError> {
+        let path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        if let Some(bytes) = Self::pending_privacy_bytes(&self.privacy, &self.revision, &path)? {
+            Self::persist_privacy_bytes(self.directories.config_dir(), &mut self.revision, bytes)?;
+        }
+        self.privacy.mark_persisted();
+        Ok(())
+    }
+
+    fn persist_privacy_bytes(
+        directory: &Path,
+        revision: &mut crate::ConfigRevision,
+        bytes: Vec<u8>,
+    ) -> Result<(), ConfigError> {
+        let path = directory.join(crate::privacy::FILE_NAME);
+        crate::persistence::check_plugin_path(&path, false)?;
+        revision.check()?;
+        crate::persistence::atomic_write_in(&path, &bytes, revision, directory, true)?;
+        let actual = crate::persistence::SourceState::read(&path)?;
+        if actual.bytes.as_deref() != Some(bytes.as_slice()) {
+            return Err(ConfigError::Conflict);
+        }
+        revision.sources.insert(path, actual);
+        Ok(())
+    }
+
+    fn validate_private_value(
+        &self,
+        key: &str,
+        field: &crikey_plugin_model::ConfigurationField,
+        value: &str,
+    ) -> Result<(), crikey_plugin_model::FieldViolation> {
+        field.validate_with_privacy(value, self.privacy.was_private(key))
+    }
+
+    fn document_public_source(
+        &self,
+        key: &str,
+        layer: ConfigLayer,
+        path: &Path,
+    ) -> Option<crate::privacy::PublicSource> {
+        use crate::privacy::PublicSource;
+        match layer {
+            ConfigLayer::UserGlobal if path == self.config_path.as_path() => Some(PublicSource::UserGlobal),
+            ConfigLayer::UserPlugin => {
+                let (plugin, _) = split_setting_key(key)?;
+                let parent = path.parent()?;
+                (parent.parent() == Some(self.directories.config_dir())
+                    && parent.file_name() == Some(std::ffi::OsStr::new(PLUGIN_DIRECTORY))
+                    && path.file_stem().and_then(|stem| stem.to_str()) == Some(plugin))
+                .then_some(PublicSource::PluginUser)
+            }
+            _ => None,
+        }
+    }
+
+    fn value_public_source(&self, key: &str, layer: ConfigLayer) -> Option<crate::privacy::PublicSource> {
+        use crate::privacy::PublicSource;
+        if !self.canonical_cells[layer.index()].contains(key) {
+            return None;
+        }
+        match layer {
+            ConfigLayer::UserGlobal => Some(PublicSource::UserGlobal),
+            ConfigLayer::UserPlugin => Some(PublicSource::PluginUser),
+            _ => None,
+        }
+    }
+
+    /// Proves that an already-private candidate is genuinely new.
+    fn public_write_is_new(
+        &self,
+        key: &str,
+        value: &str,
+        canonical: Option<(&Path, &toml::Table)>,
+    ) -> Result<bool, ConfigError> {
+        if ConfigLayer::ALL.iter().any(|layer| {
+            self.layers[layer.index()].get(key).is_some_and(|old| {
+                old == value
+                    && self
+                        .privacy
+                        .is_private(key, old, self.value_public_source(key, *layer))
+            })
+        }) {
+            return Ok(false);
+        }
+        Ok(!self.raw_private_value_is_retained(key, value, canonical)?)
+    }
+
+    /// The caller has already established that these bytes are private.
+    fn raw_private_value_is_retained(
+        &self,
+        key: &str,
+        value: &str,
+        canonical: Option<(&Path, &toml::Table)>,
+    ) -> Result<bool, ConfigError> {
+        // Every contributing raw file matters, regardless of sorting or which
+        // merged layer won. Use the already-CAS-bound snapshot, not fresh or
+        // unbounded filesystem reads, and parse only files that can name key.
+        let directory = self.directories.config_dir().join(PLUGIN_DIRECTORY);
+        let profiles = self.directories.config_dir().join(PROFILE_DIRECTORY);
+        let canonical_key = key.strip_prefix(PLUGINS_PREFIX).expect("checked plugin setting");
+        for (path, source) in &self.revision.sources {
+            let Some(bytes) = source.bytes.as_deref() else {
+                continue;
+            };
+            let relative = if path == &self.config_path
+                || self.policy.as_ref() == Some(path)
+                || path.parent() == Some(profiles.as_path())
+            {
+                key
+            } else if path.parent() == Some(directory.as_path())
+                && path.extension().is_some_and(|extension| extension == "toml")
+            {
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                let Some(relative) = canonical_key
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                else {
+                    continue;
+                };
+                relative
+            } else {
+                continue;
+            };
+            let source = if path == &self.config_path {
+                self.document_public_source(key, ConfigLayer::UserGlobal, path)
+            } else {
+                self.document_public_source(key, ConfigLayer::UserPlugin, path)
+            };
+            let canonical_private = self.privacy.is_private(key, value, source);
+            let empty_prefix = relative == key;
+            if let Some((_, table)) =
+                canonical.filter(|(canonical_path, _)| *canonical_path == path.as_path())
+            {
+                if Self::raw_cell_matches(table, relative, value, canonical_private, empty_prefix) {
+                    return Ok(true);
+                }
+            } else {
+                let table = Self::raw_configuration_table(path, bytes)?;
+                if Self::raw_cell_matches(&table, relative, value, canonical_private, empty_prefix) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn raw_configuration_table(path: &Path, bytes: &[u8]) -> Result<toml::Table, ConfigError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| ConfigError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::other("configuration is not UTF-8"),
+        })?;
+        text.parse()
+            .map_err(|source: toml::de::Error| ConfigError::parse(path, text, &source))
+    }
+
+    /// Inverse of the existing dotted flattening convention, retaining *all*
+    /// matching cells (including quoted dotted aliases) rather than picking a
+    /// winner. Strings are compared borrowed; only a matching nonstring scalar
+    /// needs the loader's shared scalar rendering.
+    fn raw_cell_matches(
+        table: &toml::Table,
+        key: &str,
+        value: &str,
+        canonical_private: bool,
+        empty_prefix: bool,
+    ) -> bool {
+        Self::visit_raw_cells(table, key, true, empty_prefix, &mut |cell, canonical| {
+            (!canonical || canonical_private) && Self::scalar_matches(cell, value)
+        })
+    }
+
+    fn scalar_matches(cell: &toml::Value, value: &str) -> bool {
+        match cell {
+            toml::Value::String(old) => old == value,
+            _ => tomlmap::render_scalar(cell).as_deref() == Some(value),
+        }
+    }
+
+    fn visit_raw_cells(
+        table: &toml::Table,
+        key: &str,
+        canonical: bool,
+        empty_prefix: bool,
+        visit: &mut impl FnMut(&toml::Value, bool) -> bool,
+    ) -> bool {
+        for (name, cell) in table {
+            // flatten omits an empty leading table prefix; it is an alias,
+            // never a canonical writer cell for a nonempty setting key.
+            if empty_prefix && name.is_empty() {
+                if let toml::Value::Table(nested) = cell {
+                    if Self::visit_raw_cells(nested, key, false, true, visit) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            let Some(rest) = key.strip_prefix(name.as_str()) else {
+                continue;
+            };
+            let canonical = canonical && tomlmap::key_segments(name).nth(1).is_none();
+            if rest.is_empty() {
+                if !matches!(cell, toml::Value::Table(_)) && visit(cell, canonical) {
+                    return true;
+                }
+            } else if let (Some(rest), toml::Value::Table(nested)) = (rest.strip_prefix('.'), cell) {
+                if Self::visit_raw_cells(nested, rest, canonical, false, visit) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn prepare_privacy_write(&mut self, key: &str, declared_secret: bool) -> Result<(), ConfigError> {
+        if declared_secret || self.privacy.was_private(key) {
+            self.privacy
+                .remember_private(key)
+                .map_err(|reason| self.privacy_error(reason))?;
+        }
+        Ok(())
+    }
+
+    fn check_privacy_continuity(&self, fresh: &Self) -> Result<(), ConfigError> {
+        let path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        let Some(bytes) = self
+            .revision
+            .sources
+            .get(&path)
+            .and_then(|state| state.bytes.as_deref())
+        else {
+            return Ok(());
+        };
+        let durable = crate::privacy::Privacy::decode(bytes).map_err(|reason| self.privacy_error(reason))?;
+        if durable
+            .keys()
+            .any(|key| durable.was_private(key) && !fresh.privacy.was_private(key))
+        {
+            return Err(self.privacy_error("known private history disappeared; restore the privacy metadata"));
+        }
+        Ok(())
+    }
+
     /// Atomically saves pending user-global edits, checking the exact loaded
     /// sources under the shared cross-process writer lock. Blocking: worker only.
     /// Prefer `commit_user_global` when editing a published store: setters stage
     /// drafts immediately, whereas that method publishes only after success.
     pub fn save(&mut self) -> Result<(), ConfigError> {
-        let lock = crate::persistence::writer_lock(&self.config_path)?;
+        let _lock = crate::persistence::writer_lock(&self.config_path)?;
+        self.save_locked()
+    }
+
+    fn save_locked(&mut self) -> Result<(), ConfigError> {
         self.revision.check()?;
+        self.persist_privacy_locked()?;
         // Freshly load retained layers while holding the writer lock.
         let mut validation = self.reload()?;
+        // nest rewrites the whole raw global document. Retire only permissions
+        // whose current cell is an alias before that rewrite can make it look
+        // canonical again; preserve permissions on genuinely canonical cells.
+        let canonical = &validation.canonical_cells[ConfigLayer::UserGlobal.index()];
+        let raw = &validation.user_document;
+        validation
+            .privacy
+            .revoke_public_where(crate::privacy::PublicSource::UserGlobal, |key| {
+                raw.contains_key(key) && !canonical.contains(key)
+            });
+        let mut public_writes = Vec::new();
         for (key, value) in &self.pending {
             let Some(value) = value else { continue };
             if key == KEY_PROFILE && !valid_profile_name(value) {
@@ -747,15 +1186,35 @@ impl ConfigStore {
                     reason: "profile must be one safe path component",
                 });
             }
-            if let Some((plugin, field)) = split_setting_key(key) {
-                if let Some(field) = self.schemas.get(plugin).and_then(|schema| schema.field(field)) {
-                    field.validate(value).map_err(|violation| ConfigError::Schema {
-                        plugin: plugin.to_owned(),
-                        violation,
-                    })?;
+            if let Some((plugin, name)) = split_setting_key(key) {
+                let field = self.schemas.get(plugin).and_then(|schema| schema.field(name));
+                if let Some(field) = field {
+                    self.validate_private_value(key, field, value)
+                        .map_err(|violation| ConfigError::Schema {
+                            plugin: plugin.to_owned(),
+                            violation,
+                        })?;
                 }
+                let public =
+                    field.is_some_and(|field| !field.secret && field.applies_to(std::env::consts::OS));
+                if public && validation.privacy.was_private(key) {
+                    let private = !validation.canonical_cells[ConfigLayer::UserGlobal.index()].contains(key)
+                        || validation.user_document.get(key).is_none_or(|old| old != value)
+                        || validation.privacy.is_private(
+                            key,
+                            value,
+                            Some(crate::privacy::PublicSource::UserGlobal),
+                        );
+                    if !private || validation.public_write_is_new(key, value, None)? {
+                        public_writes.push((key.clone(), value.clone(), private));
+                    }
+                }
+                validation.prepare_privacy_write(key, field.is_some_and(|field| field.secret))?;
             }
         }
+        // Durably mask retained data before touching its value. No public
+        // witness is granted until that checked value is actually on disk.
+        validation.persist_privacy_locked()?;
         let mut flat = self.user_document.clone();
         for (key, value) in &self.pending {
             match value {
@@ -771,6 +1230,7 @@ impl ConfigStore {
         // exact source joins the final check even if the old store never read it.
         validation.layers[ConfigLayer::UserGlobal.index()] = flat;
         validation.layers[ConfigLayer::Profile.index()].clear();
+        let mut changed_profile = None;
         if let Some(profile) = validation.get(KEY_PROFILE).map(str::to_owned) {
             if !valid_profile_name(&profile) {
                 return Err(ConfigError::Setting {
@@ -783,7 +1243,33 @@ impl ConfigStore {
                 .config_dir()
                 .join(PROFILE_DIRECTORY)
                 .join(format!("{profile}.toml"));
+            let prior = validation.revision.sources.remove(&path);
             validation.read_file_into(ConfigLayer::Profile, &path, "")?;
+            if prior.as_ref().and_then(|source| source.bytes.as_deref())
+                != validation
+                    .revision
+                    .sources
+                    .get(&path)
+                    .and_then(|source| source.bytes.as_deref())
+            {
+                changed_profile = Some(path);
+            }
+        }
+        // Newly consulted profile bytes were not part of the original proof.
+        // Recheck just that source; do not reparse already-proven documents or
+        // mistake our newly staged UserGlobal value for retained private data.
+        if let Some(path) = changed_profile.filter(|_| !public_writes.is_empty()) {
+            if let Some(bytes) = validation
+                .revision
+                .sources
+                .get(&path)
+                .and_then(|source| source.bytes.as_deref())
+            {
+                let table = Self::raw_configuration_table(&path, bytes)?;
+                public_writes.retain(|(key, value, private)| {
+                    !*private || !Self::raw_cell_matches(&table, key, value, true, true)
+                });
+            }
         }
         let document = tomlmap::nest(
             &validation.layers[ConfigLayer::UserGlobal.index()],
@@ -796,12 +1282,60 @@ impl ConfigStore {
         // A non-cooperating editor is not protected by our lock. Recheck after
         // validation, immediately before replacement; never overwrite a change
         // observed while preparing the candidate.
-        self.revision.check()?;
+        validation.revision.check()?;
         crate::persistence::atomic_write(&self.config_path, text.as_bytes(), &validation.revision)?;
-        let reloaded = self.reload().map_err(|_| ConfigError::PersistedReload)?;
+        let witness_source = if public_writes.is_empty() {
+            None
+        } else {
+            let committed = crate::persistence::SourceState::read(&self.config_path)
+                .map_err(|_| ConfigError::PersistedReload)?;
+            if committed.bytes.as_deref() != Some(text.as_bytes()) {
+                return Err(ConfigError::PersistedReload);
+            }
+            Some(committed)
+        };
+        let mut reloaded = self.reload().map_err(|_| ConfigError::PersistedReload)?;
+        if witness_source
+            .as_ref()
+            .is_some_and(|committed| reloaded.revision.sources.get(&self.config_path) != Some(committed))
+        {
+            return Err(ConfigError::PersistedReload);
+        }
+        for (key, value, _) in public_writes {
+            reloaded
+                .privacy
+                .authorize_public(&key, &value, crate::privacy::PublicSource::UserGlobal);
+        }
+        reloaded
+            .persist_privacy_locked()
+            .map_err(|_| ConfigError::PersistedReload)?;
         *self = reloaded;
-        drop(lock);
         Ok(())
+    }
+
+    /// Fresh read/change/save/effective reload under the existing writer lock.
+    /// The resident configuration worker is the sole caller/publication owner.
+    pub fn commit_plugin_enabled(&mut self, plugin: &PluginId, enabled: bool) -> Result<(), ConfigError> {
+        let _lock = crate::persistence::writer_lock(&self.config_path)?;
+        let mut fresh = self.reload()?;
+        fresh.set_user_global(
+            &format!("plugins.{}.enabled", plugin.0),
+            if enabled { "true" } else { "false" },
+        );
+        fresh.save_locked()?;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// Fresh retained-input read before replacing the complete discovered schema set.
+    pub fn reload_unregistered(&self) -> Result<Self, ConfigError> {
+        let overrides: Vec<_> = self.layers[ConfigLayer::SessionOverride.index()]
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let fresh = Self::load_with_overrides(&self.directories, self.policy.as_deref(), &overrides)?;
+        self.check_privacy_continuity(&fresh)?;
+        Ok(fresh)
     }
 
     /// Reloads retained directories, policy, session values and plugin schemas.
@@ -837,11 +1371,32 @@ impl ConfigStore {
 
     fn reload_with_session_overrides(&self, overrides: &[(String, String)]) -> Result<Self, ConfigError> {
         let mut store = Self::load_with_overrides(&self.directories, self.policy.as_deref(), overrides)?;
+        self.check_privacy_continuity(&store)?;
         for (plugin, schema) in &self.schemas {
             store.register_plugin_schema(&PluginId(plugin.clone()), schema);
         }
+        for owner in self.discovered_schemas.values() {
+            let path = owner.package.join("crikey.toml");
+            if self.revision.sources.get(&path) != Some(&crate::persistence::SourceState::read(&path)?) {
+                return Err(ConfigError::Conflict);
+            }
+            let _ = store.register_discovered_schema(owner);
+        }
         store.redact_unregistered = self.redact_unregistered;
         Ok(store)
+    }
+
+    /// Whether a checked write changed retained-value privacy classification.
+    pub fn privacy_changed_since(&self, before: &crate::ConfigRevision) -> bool {
+        if self.privacy.is_empty() {
+            return false;
+        }
+        let path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        self.revision
+            .sources
+            .get(&path)
+            .and_then(|state| state.bytes.as_deref())
+            != before.sources.get(&path).and_then(|state| state.bytes.as_deref())
     }
 
     /// An opaque exact-source token, including shadowed documents and session
@@ -871,8 +1426,7 @@ impl ConfigStore {
                     key: key.to_owned(),
                     reason: "configuration field is unavailable",
                 })?;
-            declaration
-                .validate(value)
+            self.validate_private_value(key, declaration, value)
                 .map_err(|violation| ConfigError::Schema {
                     plugin: plugin.to_owned(),
                     violation,
@@ -882,6 +1436,232 @@ impl ConfigStore {
         candidate.set_user_global(key, value);
         candidate.save()?;
         *self = candidate;
+        Ok(())
+    }
+
+    /// Commits one declared field to `plugins/<namespaced-id>.toml` (UserPlugin),
+    /// not the weaker global layer. `field` is the schema-relative field name.
+    ///
+    /// Call only on the serialized configuration worker: takes the same blocking
+    /// cross-process lock as `save`, with no independent store or polling owner.
+    /// The caller must retain the exact discovered owner with its draft and
+    /// re-register discovery replacements before admission. Unregistered owners
+    /// are unavailable; changed owner/schema or source revisions are conflicts.
+    /// Success publishes a full retained-input reload. `PersistedReload` means
+    /// disk was committed but this store remains unchanged; reload before retry.
+    /// External editors racing the final check/rename cannot be excluded.
+    pub fn commit_plugin_user(
+        &mut self,
+        owner: &crate::DiscoveredSchema,
+        field: &str,
+        value: &str,
+        expected: &crate::ConfigRevision,
+    ) -> Result<(), ConfigError> {
+        self.commit_plugin_user_with_reload(owner, field, value, expected, Self::reload)
+    }
+
+    fn commit_plugin_user_with_reload(
+        &mut self,
+        owner: &crate::DiscoveredSchema,
+        field: &str,
+        value: &str,
+        expected: &crate::ConfigRevision,
+        reload: impl FnOnce(&Self) -> Result<Self, ConfigError>,
+    ) -> Result<(), ConfigError> {
+        let unavailable = || ConfigError::Setting {
+            key: format!("plugins.{}.settings.{field}", owner.plugin.0),
+            reason: "configuration field or discovered owner is unavailable",
+        };
+        if &self.revision != expected {
+            return Err(ConfigError::Conflict);
+        }
+        let registered = self
+            .discovered_schemas
+            .get(&owner.plugin.0)
+            .ok_or_else(unavailable)?;
+        let path = self
+            .directories
+            .config_dir()
+            .join(PLUGIN_DIRECTORY)
+            .join(format!("{}.toml", owner.plugin.0));
+        let signature = toml::to_string(&owner.section).map_err(|source| ConfigError::Serialize {
+            path: path.clone(),
+            source,
+        })?;
+        if registered.package != owner.package
+            || self
+                .revision
+                .schema_owners
+                .get(&owner.plugin.0)
+                .is_none_or(|(_, registered)| registered != &signature)
+        {
+            return Err(ConfigError::Conflict);
+        }
+        // Portable single-component spelling; rejects separators, drive names,
+        // traversal, alternate streams and trailing-dot aliases on Windows.
+        let namespace = owner.plugin.0.split('.').next().unwrap_or_default();
+        const RESERVED: &[&str] = &[
+            "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+            "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+        ];
+        if !owner.plugin.0.contains('.')
+            || owner
+                .plugin
+                .0
+                .contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+            || owner.plugin.0.chars().any(|character| character.is_control())
+            || owner.plugin.0.ends_with('.')
+            || owner.plugin.0.ends_with(' ')
+            || {
+                let mut components = Path::new(&owner.plugin.0).components();
+                !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    || components.next().is_some()
+            }
+            || RESERVED
+                .iter()
+                .any(|reserved| namespace.eq_ignore_ascii_case(reserved))
+        {
+            return Err(unavailable());
+        }
+        let declaration = registered
+            .section
+            .field(field)
+            .filter(|declaration| declaration.applies_to(std::env::consts::OS))
+            .ok_or_else(unavailable)?;
+        let key = format!("plugins.{}.settings.{field}", owner.plugin.0);
+        self.validate_private_value(&key, declaration, value)
+            .map_err(|violation| ConfigError::Schema {
+                plugin: owner.plugin.0.clone(),
+                violation,
+            })?;
+        let public = !declaration.secret;
+        let _lock = crate::persistence::writer_lock(&self.config_path)?;
+        self.revision.check()?;
+        let directory = path.parent().expect("plugin document has a parent");
+        crate::persistence::check_plugin_path(directory, true)?;
+        crate::persistence::check_plugin_path(&path, false)?;
+        // Read the actual raw document, not the schema-filtered effective map:
+        // invalid/unknown unrelated fields must survive this single-field edit.
+        let raw_table = match self
+            .revision
+            .sources
+            .get(&path)
+            .and_then(|source| source.bytes.as_deref())
+        {
+            Some(bytes) => Self::raw_configuration_table(&path, bytes)?,
+            None => toml::Table::new(),
+        };
+        let prefix = format!("{PLUGINS_PREFIX}{}.", owner.plugin.0);
+        // Track only existing public authorizations in this exact document.
+        // File-local origins must not be confused with a sibling winning the
+        // merged layer: unrelated writes must preserve a valid canonical cell.
+        let mut origins: BTreeMap<&str, bool> = self
+            .privacy
+            .public_keys(crate::privacy::PublicSource::PluginUser)
+            .filter(|key| split_setting_key(key).is_some_and(|(plugin, _)| plugin == owner.plugin.0))
+            .filter_map(|key| {
+                key.strip_prefix(prefix.as_str())
+                    .map(|relative| (relative, false))
+            })
+            .collect();
+        let mut flat = BTreeMap::new();
+        if origins.is_empty() {
+            tomlmap::flatten(&raw_table, "", &path, &mut flat)?;
+        } else {
+            tomlmap::flatten_with_origin(&raw_table, "", &path, &mut flat, &mut |key, canonical| {
+                if let Some(origin) = origins.get_mut(key) {
+                    *origin = canonical;
+                }
+            })?;
+        }
+        let target_key = format!("settings.{field}");
+        // A later sibling TOML can hide this exact canonical file's retained
+        // bytes in the merged UserPlugin layer. Re-saving them is not consent
+        // to make those private bytes public.
+        let trusted_consent = origins.get(target_key.as_str()) == Some(&true)
+            && flat.get(&target_key).is_some_and(|old| old == value)
+            && !self
+                .privacy
+                .is_private(&key, value, Some(crate::privacy::PublicSource::PluginUser));
+        let authorize_public = public
+            && self.privacy.was_private(&key)
+            && (trusted_consent || self.public_write_is_new(&key, value, Some((&path, &raw_table)))?);
+        let mut privacy = self.privacy.clone();
+        privacy.revoke_public_where(crate::privacy::PublicSource::PluginUser, |key| {
+            split_setting_key(key).is_some_and(|(plugin, _)| plugin == owner.plugin.0)
+                && key.strip_prefix(prefix.as_str()).is_some_and(|relative| {
+                    flat.contains_key(relative) && origins.get(relative) != Some(&true)
+                })
+        });
+        if declaration.secret || privacy.was_private(&key) {
+            privacy
+                .remember_private(&key)
+                .map_err(|reason| self.privacy_error(reason))?;
+        }
+        let mut persistence_revision = self.revision.clone();
+        let privacy_path = self.directories.config_dir().join(crate::privacy::FILE_NAME);
+        if let Some(bytes) = Self::pending_privacy_bytes(&privacy, &persistence_revision, &privacy_path)? {
+            Self::persist_privacy_bytes(self.directories.config_dir(), &mut persistence_revision, bytes)?;
+        }
+        drop(origins);
+        drop(raw_table);
+        flat.insert(target_key, value.to_owned());
+        let nested = tomlmap::nest(&flat, &path)?;
+        let text = toml::to_string_pretty(&nested).map_err(|source| ConfigError::Serialize {
+            path: path.clone(),
+            source,
+        })?;
+        persistence_revision.check()?;
+        if !directory.exists() {
+            std::fs::create_dir(directory).map_err(|source| ConfigError::Write {
+                path: directory.to_path_buf(),
+                source,
+            })?;
+            let state = crate::persistence::SourceState::read(directory)?;
+            if !state.is_directory || !state.entries.is_empty() {
+                return Err(ConfigError::Conflict);
+            }
+            persistence_revision
+                .sources
+                .insert(directory.to_path_buf(), state);
+        }
+        crate::persistence::check_plugin_path(directory, true)?;
+        crate::persistence::check_plugin_path(&path, false)?;
+        // Stage outside the watched plugin directory: creating the temporary
+        // file there would itself invalidate its exact directory revision.
+        crate::persistence::atomic_write_in(
+            &path,
+            text.as_bytes(),
+            &persistence_revision,
+            self.directories.config_dir(),
+            true,
+        )?;
+        let witness_source = if !authorize_public {
+            None
+        } else {
+            let committed =
+                crate::persistence::SourceState::read(&path).map_err(|_| ConfigError::PersistedReload)?;
+            if committed.bytes.as_deref() != Some(text.as_bytes()) {
+                return Err(ConfigError::PersistedReload);
+            }
+            Some(committed)
+        };
+        let mut reloaded = reload(self).map_err(|_| ConfigError::PersistedReload)?;
+        if witness_source
+            .as_ref()
+            .is_some_and(|committed| reloaded.revision.sources.get(&path) != Some(committed))
+        {
+            return Err(ConfigError::PersistedReload);
+        }
+        if authorize_public {
+            reloaded
+                .privacy
+                .authorize_public(&key, value, crate::privacy::PublicSource::PluginUser);
+        }
+        reloaded
+            .persist_privacy_locked()
+            .map_err(|_| ConfigError::PersistedReload)?;
+        *self = reloaded;
         Ok(())
     }
 }
@@ -924,7 +1704,7 @@ fn plugin_scheduling_profile_key(plugin: &PluginId) -> String {
 /// A plugin id contains dots (`modern.example`), so the split is anchored on the
 /// LAST `.settings.` and the field name is required to be dot-free — which the
 /// manifest model already guarantees for a declared field.
-fn split_setting_key(key: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_setting_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(PLUGINS_PREFIX)?;
     let marker = rest.rfind(SETTINGS_MARKER)?;
     let plugin = &rest[..marker];
@@ -972,6 +1752,121 @@ fn valid_profile_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_persisted_reload_failure_keeps_publication_but_not_the_old_disk() {
+        use crikey_platform::DirectoryEnvironment;
+        let root = tempfile::tempdir().unwrap();
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, key| {
+            environment.set(key, root.path().as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let mut store = ConfigStore::load_with_policy(&directories, None).unwrap();
+        let mut owner = crate::DiscoveredSchema {
+            plugin: PluginId("modern.example".into()),
+            package: root.path().join("package"),
+            section: toml::from_str("[[field]]\nname = \"value\"\ndefault = \"old\"\nsecret = true\n")
+                .unwrap(),
+        };
+        assert!(store.register_discovered_schema(&owner).is_empty());
+        store.persist_privacy().unwrap();
+        owner.section.fields[0].secret = false;
+        assert!(store.register_discovered_schema(&owner).is_empty());
+        let expected = store.revision();
+        let result = store.commit_plugin_user_with_reload(&owner, "value", "new", &expected, |store| {
+            assert!(store
+                .directories
+                .config_dir()
+                .join("plugins/modern.example.toml")
+                .is_file());
+            std::fs::write(store.config_path(), "[launcher]\nvalue = [invalid\n").unwrap();
+            store.reload()
+        });
+        assert!(matches!(result, Err(ConfigError::PersistedReload)));
+        assert_eq!(store.revision(), expected);
+        assert_eq!(store.get("plugins.modern.example.settings.value"), Some("old"));
+        std::fs::remove_file(store.config_path()).unwrap();
+        let consumer = store.reload().unwrap();
+        assert_eq!(consumer.get("plugins.modern.example.settings.value"), Some("new"));
+        assert!(
+            consumer.is_secret("plugins.modern.example.settings.value"),
+            "historically private bytes committed before failed reload have no public witness"
+        );
+        assert_ne!(
+            consumer.display_value("plugins.modern.example.settings.value"),
+            Some("new")
+        );
+        assert_eq!(
+            consumer.layer_of("plugins.modern.example.settings.value"),
+            Some(ConfigLayer::UserPlugin)
+        );
+    }
+
+    #[test]
+    fn public_witness_refuses_a_target_replaced_before_effective_reload() {
+        use crikey_platform::DirectoryEnvironment;
+        let root = tempfile::tempdir().unwrap();
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, root.path().as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let mut store = ConfigStore::load_with_policy(&directories, None).unwrap();
+        let mut owner = crate::DiscoveredSchema {
+            plugin: PluginId("modern.example".into()),
+            package: root.path().join("package"),
+            section: toml::from_str(
+                "[[field]]\nname = \"value\"\ndefault = \"old-private\"\nsecret = true\n",
+            )
+            .unwrap(),
+        };
+        assert!(store.register_discovered_schema(&owner).is_empty());
+        store.persist_privacy().unwrap();
+        owner.section.fields[0].secret = false;
+        assert!(store.register_discovered_schema(&owner).is_empty());
+        let expected = store.revision();
+        let path = root.path().join("plugins/modern.example.toml");
+        let result =
+            store.commit_plugin_user_with_reload(&owner, "value", "explicit-public", &expected, |store| {
+                // A non-cooperating editor can replace the just-written target
+                // despite the shared writer lock. Its value must not certify ours.
+                std::fs::write(&path, "[settings]\nvalue = \"substituted-private-canary\"\n").unwrap();
+                store.reload()
+            });
+        assert!(matches!(result, Err(ConfigError::PersistedReload)));
+        assert_eq!(store.revision(), expected);
+        let recovered = store.reload().unwrap();
+        let key = "plugins.modern.example.settings.value";
+        assert_eq!(recovered.get(key), Some("substituted-private-canary"));
+        assert!(recovered.is_secret(key));
+        std::fs::write(&path, "[settings]\nvalue = \"explicit-public\"\n").unwrap();
+        let restored = recovered.reload().unwrap();
+        assert_eq!(restored.get(key), Some("explicit-public"));
+        assert!(
+            restored.is_secret(key),
+            "failed target confirmation cannot publish a public witness"
+        );
+        assert_ne!(restored.display_value(key), restored.get(key));
+    }
 
     #[test]
     fn the_wire_spelling_matches_the_manifest_models_serde_spelling() {

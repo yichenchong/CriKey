@@ -31,16 +31,48 @@ pub(crate) fn flatten(
     path: &Path,
     out: &mut BTreeMap<String, String>,
 ) -> Result<(), ConfigError> {
+    flatten_cells::<false>(table, prefix, path, out, true, &mut |_, _| {})
+}
+
+/// Same traversal as flatten, reporting each physical cell before last-wins
+/// insertion. The canonical flag uses the writer's exact key segmentation.
+pub(crate) fn flatten_with_origin(
+    table: &toml::Table,
+    prefix: &str,
+    path: &Path,
+    out: &mut BTreeMap<String, String>,
+    origin: &mut impl FnMut(&str, bool),
+) -> Result<(), ConfigError> {
+    flatten_cells::<true>(table, prefix, path, out, true, origin)
+}
+
+fn flatten_cells<const ORIGIN: bool>(
+    table: &toml::Table,
+    prefix: &str,
+    path: &Path,
+    out: &mut BTreeMap<String, String>,
+    canonical: bool,
+    origin: &mut impl FnMut(&str, bool),
+) -> Result<(), ConfigError> {
     for (name, value) in table {
+        let cell_canonical = ORIGIN
+            && canonical
+            && key_segments(name).nth(1).is_none()
+            && !(prefix.is_empty() && name.is_empty());
         let key = if prefix.is_empty() {
             name.clone()
         } else {
             format!("{prefix}.{name}")
         };
         match value {
-            toml::Value::Table(nested) => flatten(nested, &key, path, out)?,
+            toml::Value::Table(nested) => {
+                flatten_cells::<ORIGIN>(nested, &key, path, out, cell_canonical, origin)?
+            }
             other => match render_scalar(other) {
                 Some(text) => {
+                    if ORIGIN {
+                        origin(&key, cell_canonical);
+                    }
                     out.insert(key, text);
                 }
                 None => {
@@ -67,6 +99,11 @@ pub(crate) fn render_scalar(value: &toml::Value) -> Option<String> {
     }
 }
 
+/// The canonical physical cell path used by checked writers and privacy origin.
+pub(crate) fn key_segments(key: &str) -> std::str::Split<'_, char> {
+    key.split('.')
+}
+
 /// Rebuilds a nested TOML document from dotted keys, for writing.
 ///
 /// Refuses a set of keys where one is a strict prefix of another (`a.b` and
@@ -75,7 +112,7 @@ pub(crate) fn render_scalar(value: &toml::Value) -> Option<String> {
 pub(crate) fn nest(flat: &BTreeMap<String, String>, path: &Path) -> Result<toml::Table, ConfigError> {
     let mut root = toml::Table::new();
     for (key, value) in flat {
-        let mut segments = key.split('.').peekable();
+        let mut segments = key_segments(key).peekable();
         let mut table = &mut root;
         while let Some(segment) = segments.next() {
             if segments.peek().is_none() {

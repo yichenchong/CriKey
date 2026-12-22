@@ -101,12 +101,14 @@ fn positional(command: &str, args: &[String], maximum: usize) -> Result<Vec<Stri
 /// user's setting is competing with. Schema problems are reported on stderr and do
 /// not stop the listing — a broken plugin must not make the whole configuration
 /// uninspectable, which is when inspecting it matters most.
+/// Unusable privacy state or failure to preserve new private history refuses
+/// the load; it must not be reported as a successful durable registration.
 pub(crate) fn load() -> Result<ConfigStore, String> {
     let directories = StandardDirectories::for_process()
         .map_err(|error| format!("cannot resolve the standard directories: {error}"))?;
     let mut store =
         ConfigStore::load(&directories).map_err(|error| format!("cannot load the configuration: {error}"))?;
-    for problem in register_schemas(&mut store, &directories) {
+    for problem in register_schemas(&mut store, &directories)? {
         eprintln!("crikey: {problem}");
     }
     Ok(store)
@@ -118,7 +120,10 @@ pub(crate) fn load() -> Result<ConfigStore, String> {
 /// Shared with `crikey run` (see `crate::register_plugin_schemas`) in intent but
 /// not in code: this one scans the same roots the launcher scans, so the two see
 /// the same plugins and therefore agree about which keys are secret.
-pub(crate) fn register_schemas(store: &mut ConfigStore, directories: &StandardDirectories) -> Vec<String> {
+pub(crate) fn register_schemas(
+    store: &mut ConfigStore,
+    directories: &StandardDirectories,
+) -> Result<Vec<String>, String> {
     let mut messages = Vec::new();
     let (schemas, problems) = discover_plugin_schemas(&schema_roots(directories));
     let had_discovery_problem = !problems.is_empty();
@@ -131,16 +136,22 @@ pub(crate) fn register_schemas(store: &mut ConfigStore, directories: &StandardDi
     }
     for schema in schemas {
         for error in store.register_plugin_schema(&schema.plugin, &schema.section) {
+            if !matches!(error, crikey_config::ConfigError::Schema { .. }) {
+                return Err(format!("cannot preserve plugin configuration privacy: {error}"));
+            }
             messages.push(error.to_string());
         }
     }
+    store
+        .persist_privacy()
+        .map_err(|error| format!("cannot preserve plugin configuration privacy: {error}"))?;
     if had_discovery_problem {
         // A failed manifest may have declared secrets we cannot inspect. Keep
         // every key in an unregistered namespace redacted rather than allowing
         // an unrelated parse error to turn `config get` into a token dump.
         store.redact_unregistered_plugins();
     }
-    messages
+    Ok(messages)
 }
 
 /// Every root a plugin schema could be declared in.

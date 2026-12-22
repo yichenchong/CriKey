@@ -33,6 +33,25 @@ pub struct DiscoveredSchema {
     pub section: ConfigurationSection,
 }
 
+/// The exact manifest accepted by a provider or a committed installer receipt.
+/// Unsupported runtimes still reserve their namespaced identity. Never format
+/// the retained source or schema: defaults may contain private values.
+#[derive(Clone)]
+pub struct PackageSchemaSource {
+    pub package: PathBuf,
+    pub manifest: String,
+    pub configuration: Option<ConfigurationSection>,
+}
+impl std::fmt::Debug for PackageSchemaSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PackageSchemaSource")
+            .field("package", &self.package)
+            .field("schema_supported", &self.configuration.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A package whose manifest could not be used.
 ///
 /// Reported rather than swallowed: a plugin whose schema failed to load silently
@@ -68,7 +87,7 @@ pub fn discover_plugin_schemas(roots: &[PathBuf]) -> (Vec<DiscoveredSchema>, Vec
             .collect();
         packages.sort();
         for package in packages {
-            match read_package(&package) {
+            match discover_package_schema(&package) {
                 Ok(Some(schema)) if seen.insert(schema.plugin.clone()) => schemas.push(schema),
                 Ok(Some(_shadowed)) => {}
                 Ok(None) => {}
@@ -84,7 +103,19 @@ pub fn discover_plugin_schemas(roots: &[PathBuf]) -> (Vec<DiscoveredSchema>, Vec
 /// `Ok(None)` covers the two "nothing to do" cases: no `crikey.toml` at all (the
 /// directory is not a plugin package), and a runtime whose configuration this
 /// store does not own.
-fn read_package(package: &Path) -> Result<Option<DiscoveredSchema>, String> {
+pub fn discover_package_schema(package: &Path) -> Result<Option<DiscoveredSchema>, String> {
+    Ok(read_package_schema_source(package)?.and_then(|(plugin, source)| {
+        source.configuration.map(|section| DiscoveredSchema {
+            plugin,
+            package: source.package,
+            section,
+        })
+    }))
+}
+
+/// Reads one exact package identity, retaining its manifest for subsequent
+/// source checks. Native-hosted unsupported runtimes reserve the native ID.
+pub fn read_package_schema_source(package: &Path) -> Result<Option<(PluginId, PackageSchemaSource)>, String> {
     let manifest_path = package.join("crikey.toml");
     let text = match std::fs::read_to_string(&manifest_path) {
         Ok(text) => text,
@@ -92,14 +123,20 @@ fn read_package(package: &Path) -> Result<Option<DiscoveredSchema>, String> {
         Err(error) => return Err(format!("cannot read crikey.toml: {error}")),
     };
     let manifest = Manifest::parse(&text).map_err(|error| format!("invalid crikey.toml: {error}"))?;
-    let Some(namespace) = runtime_namespace(manifest.plugin.runtime) else {
-        return Ok(None);
+    let supported = runtime_namespace(manifest.plugin.runtime);
+    let namespace = match (supported, manifest.plugin.runtime) {
+        (Some(namespace), _) => namespace,
+        (None, Runtime::CAbi | Runtime::Wasm) => "native",
+        _ => return Ok(None),
     };
-    Ok(Some(DiscoveredSchema {
-        plugin: PluginId(format!("{namespace}.{}", manifest.plugin.id)),
-        package: package.to_path_buf(),
-        section: manifest.configuration,
-    }))
+    Ok(Some((
+        PluginId(format!("{namespace}.{}", manifest.plugin.id)),
+        PackageSchemaSource {
+            package: package.to_path_buf(),
+            manifest: text,
+            configuration: supported.map(|_| manifest.configuration),
+        },
+    )))
 }
 
 /// The host id namespace for a runtime, or `None` when this store does not own

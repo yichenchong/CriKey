@@ -314,12 +314,57 @@ struct DeferredActionInput {
     token: u64,
     source: Arc<crate::ActionInputCheckpoint>,
     focus_ready: bool,
+    settings_owner: Option<crate::settings_management::FocusOwner>,
+    settings_traversal: bool,
     typed_focus: Option<egui::Id>,
     events: Vec<egui::Event>,
 }
 
 fn action_input_queue() -> egui::Id {
     egui::Id::new("crikey-action-input-tail")
+}
+
+/// A native close is a semantic boundary before the next paint. These events
+/// all predate that boundary and still belong to Settings, not to the root
+/// TextEdit that may receive genuinely later input before redraw.
+fn retire_settings_input(context: &egui::Context, input: &mut RawInput) {
+    if crate::settings_management::has_editor_view(context) {
+        input.events.clear();
+        clear_action_input(context);
+    }
+    crate::settings_management::clear_editors(context);
+}
+
+fn queue_action_tail(
+    context: &egui::Context,
+    model: &ViewModel,
+    events: Vec<egui::Event>,
+    settings_traversal: bool,
+) {
+    static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
+    let token = NEXT_INPUT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+        .expect("native input identity exhausted");
+    let typed_focus = model
+        .navigation
+        .inline_arguments
+        .as_ref()
+        .and_then(|_| context.memory(|memory| memory.focused()));
+    context.data_mut(|data| {
+        data.insert_temp(action_input_queue(), token);
+        data.insert_temp(
+            action_input_queue(),
+            Some(DeferredActionInput {
+                token,
+                source: Arc::new(crate::ActionInputCheckpoint::of(model)),
+                focus_ready: false,
+                settings_owner: None,
+                settings_traversal,
+                typed_focus,
+                events,
+            }),
+        );
+    });
 }
 
 fn has_action_input(context: &egui::Context) -> bool {
@@ -368,6 +413,10 @@ fn prepare_action_input(
         });
         let valid = focused
             && editor_owned
+            && (!model.settings_open
+                || !pending.focus_ready && !pending.settings_traversal
+                || crate::settings_management::focused_owner(context, &model.navigation.settings_management)
+                    == pending.settings_owner)
             && (owner.typed.is_none()
                 || (owner.typed != pending.source.typed && !pending.focus_ready)
                 || context.memory(|memory| memory.focused() == pending.typed_focus))
@@ -387,7 +436,7 @@ fn prepare_action_input(
             pending.events.append(&mut input.events);
             let new_editor = model.settings_open && owner.view != pending.source.view
                 || owner.typed.is_some() && owner.typed != pending.source.typed;
-            if receipt.is_none() || (new_editor && !pending.focus_ready) {
+            if receipt.is_none() || ((new_editor || pending.settings_traversal) && !pending.focus_ready) {
                 // Establish the replacement surface's ordinary editor focus
                 // once before delivering the retained stream.
                 let establish_focus = receipt.is_some();
@@ -426,6 +475,27 @@ fn prepare_action_input(
                 {
                     context.memory_mut(|memory| memory.request_focus(egui::Id::new("crikey-root-search")));
                 }
+            }
+        }
+    }
+    if focused && model.settings_open {
+        if let Some(index) = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    ..
+                }
+            )
+        }) {
+            if index + 1 < input.events.len() {
+                // Let the real egui focus ring consume Tab first. Its suffix
+                // waits for that painted owner (including Shift+Tab's delayed
+                // focus), rather than guessing which field/button comes next.
+                let events = input.events.split_off(index + 1);
+                queue_action_tail(context, model, events, true);
+                return (Some(UiCommand::UserActivity), false, resumed);
             }
         }
     }
@@ -488,27 +558,7 @@ fn prepare_action_input(
     let events = input.events.split_off(index + 1);
     input.events.pop();
     if !events.is_empty() {
-        static NEXT_INPUT: AtomicU64 = AtomicU64::new(1);
-        let token = NEXT_INPUT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
-            .expect("native input identity exhausted");
-        context.data_mut(|data| {
-            data.insert_temp(action_input_queue(), token);
-            data.insert_temp(
-                action_input_queue(),
-                Some(DeferredActionInput {
-                    token,
-                    source: Arc::new(crate::ActionInputCheckpoint::of(model)),
-                    focus_ready: false,
-                    typed_focus: model
-                        .navigation
-                        .inline_arguments
-                        .as_ref()
-                        .and_then(|_| context.memory(|memory| memory.focused())),
-                    events,
-                }),
-            );
-        });
+        queue_action_tail(context, model, events, false);
     }
     (Some(command), false, resumed)
 }
@@ -522,6 +572,8 @@ fn build_launcher_frame_with_transparency(
     editor: &mut crate::typed_input::TypedEditor,
     typed_submissions: &mut Vec<crate::TypedInputSubmission>,
 ) -> NativeUiFrame {
+    let settings_input = crate::settings_management::capture_input(context);
+    crate::settings_management::retire_editors(context, model);
     if !native_web_input
         && model.page.as_ref().is_some_and(|page| {
             page.frame.web.is_some() && page.web_surface_id.is_some_and(|surface_id| surface_id != 0)
@@ -539,6 +591,13 @@ fn build_launcher_frame_with_transparency(
     }
     let (action_boundary, waiting_for_input, resumed_input) =
         prepare_action_input(context, &mut input, model);
+    crate::settings_management::prepare_input(
+        context,
+        &mut input,
+        &model.navigation.settings_management,
+        model.settings_open,
+        settings_input,
+    );
     let mut commands = Vec::new();
     let mut pass_commands = Vec::new();
     let mut first_pass = true;
@@ -614,20 +673,31 @@ fn build_launcher_frame_with_transparency(
             }
         }
     }
-    if waiting_for_input {
-        if model.navigation.inline_arguments.is_some() {
-            let focused = context.memory(|memory| memory.focused());
-            context.data_mut(|data| {
-                if let Some(Some(mut pending)) =
-                    data.remove_temp::<Option<DeferredActionInput>>(action_input_queue())
-                {
-                    if pending.focus_ready {
-                        pending.typed_focus = focused;
-                    }
-                    data.insert_temp(action_input_queue(), Some(pending));
+    if model.settings_open || waiting_for_input && model.navigation.inline_arguments.is_some() {
+        let settings_owner = model
+            .settings_open
+            .then(|| {
+                crate::settings_management::focused_owner(context, &model.navigation.settings_management)
+            })
+            .flatten();
+        let typed_focus = model
+            .navigation
+            .inline_arguments
+            .as_ref()
+            .and_then(|_| context.memory(|memory| memory.focused()));
+        context.data_mut(|data| {
+            if let Some(Some(mut pending)) =
+                data.remove_temp::<Option<DeferredActionInput>>(action_input_queue())
+            {
+                if pending.focus_ready || pending.settings_traversal {
+                    pending.settings_owner = settings_owner;
+                    pending.typed_focus = typed_focus;
                 }
-            });
-        }
+                data.insert_temp(action_input_queue(), Some(pending));
+            }
+        });
+    }
+    if waiting_for_input {
         commands.clear();
     } else {
         let host_boundary = action_boundary.is_some();
@@ -1806,6 +1876,11 @@ where
         let Some(session) = self.active_session else {
             return;
         };
+        if matches!(&command, UiCommand::Quit) {
+            if let Some(graphics) = self.graphics.as_mut() {
+                retire_settings_input(&graphics.egui_context, graphics.egui_state.egui_input_mut());
+            }
+        }
         if matches!(
             &command,
             UiCommand::Dismiss
@@ -1819,6 +1894,11 @@ where
         (self.on_event)(NativeLauncherEvent::Command { session, command });
         if self.accept_latest_frame(session, false) {
             self.request_redraw();
+        }
+        if self.frame.as_ref().is_none_or(|frame| !frame.settings_open) {
+            if let Some(graphics) = self.graphics.as_mut() {
+                retire_settings_input(&graphics.egui_context, graphics.egui_state.egui_input_mut());
+            }
         }
         event_loop.set_control_flow(ControlFlow::Wait);
     }
@@ -3014,6 +3094,7 @@ impl GraphicsState {
 
     fn hide(&mut self) {
         self.typed_editor.clear();
+        crate::settings_management::clear_editors(&self.egui_context);
         clear_action_input(&self.egui_context);
         let _ = self.egui_state.take_egui_input(&self.window);
         self.window.set_ime_allowed(false);
@@ -3554,6 +3635,154 @@ fn native_shortcut_capture(key: Key<&str>, modifiers: ModifiersState, target: &s
 }
 
 #[cfg(test)]
+mod settings_input_boundary_tests {
+    use super::*;
+
+    fn input(events: Vec<egui::Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 900.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        }
+    }
+    fn center(frame: &NativeUiFrame, label: &str) -> egui::Pos2 {
+        frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted native target: {label}"))
+    }
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn native_settings_escape_retires_queued_private_paste_before_root_pointer_and_text() {
+        let context = create_launcher_context();
+        let mut launcher = crate::LauncherViewModel::new();
+        launcher.activate();
+        let root = launcher.frame().unwrap();
+        let root_paint = build_launcher_frame(&context, input(Vec::new()), &root);
+        let root_target = center(&root_paint, "Search apps, files, and actions");
+        launcher.open_settings(None);
+        let view = launcher.view().unwrap().0;
+        let key = "plugins.native.sample.settings.token";
+        launcher.set_settings_management(crate::settings_management::Panel {
+            view: Some(view),
+            config: 1,
+            schema: 1,
+            projection_config: 1,
+            projection_schema: 1,
+            authoritative: true,
+            fields: Arc::from([crate::settings_management::Field {
+                key: key.into(),
+                label: "Token".into(),
+                description: String::new(),
+                category: "Plugins".into(),
+                plugin: Some(crikey_core::PluginId("native.sample".into())),
+                value: String::new(),
+                source: "unset".into(),
+                restart: false,
+                secret: true,
+                toggle: None,
+                value_available: true,
+            }]),
+            ..Default::default()
+        });
+        let settings = launcher.frame().unwrap();
+        let painted = build_launcher_frame(&context, input(Vec::new()), &settings);
+        let mask = center(&painted, "Enter secret");
+        build_launcher_frame(&context, input(click(mask)), &settings);
+        let private = egui::Id::new(("managed-setting", Some(view.get()), key, true)).with("private-input");
+        assert_eq!(context.memory(|memory| memory.focused()), Some(private));
+
+        let canary = "native-close-private-paste";
+        let mut queued = input(vec![egui::Event::Paste(canary.into())]);
+        let cancel = translate_keyboard(
+            Key::Named(NamedKey::Escape),
+            ElementState::Pressed,
+            ModifiersState::empty(),
+            Some(&settings),
+            false,
+        )
+        .expect("native Escape is an immediate host command in Settings");
+        assert!(matches!(cancel, UiCommand::Cancel));
+        launcher.apply(cancel);
+        let mut root = launcher
+            .frame()
+            .expect("native close publishes the restored root");
+        assert!(!root.settings_open);
+        // Same retirement consumer as dispatch_command, after the actual host
+        // close but before it can erase the queued input's private ownership.
+        retire_settings_input(&context, &mut queued);
+
+        queued.events.extend(click(root_target));
+        queued.events.push(egui::Event::Text("root-suffix".into()));
+        // PointerActivity on the root crosses dispatch_command again before
+        // redraw. It must not discard this genuinely later root input.
+        launcher.apply(UiCommand::PointerActivity);
+        if let Some(updated) = launcher.frame() {
+            root = updated;
+        }
+        retire_settings_input(&context, &mut queued);
+        // frame() is a publication drain, not a snapshot getter. Like the
+        // native owner, retain the last publication across no-op activity.
+        let painted = build_launcher_frame(&context, queued, &root);
+        assert!(!format!("{:?}", painted.output.shapes).contains(canary));
+        assert!(painted.commands.iter().any(|command| matches!(command,
+            UiCommand::SetQuery(text) if text == "root-suffix")));
+        for command in painted.commands {
+            launcher.apply(command);
+        }
+        root = launcher.frame().expect("the real root edit publishes its query");
+        assert_eq!(root.query, "root-suffix");
+
+        let undo = build_launcher_frame(
+            &context,
+            input(vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            }]),
+            &root,
+        );
+        assert!(!format!("{:?}", undo.output.shapes).contains(canary));
+        assert!(!undo.commands.iter().any(|command| matches!(command,
+            UiCommand::SetQuery(text) if text.contains(canary))));
+    }
+}
+
+#[cfg(test)]
 mod shortcut_capture_tests {
     use super::*;
 
@@ -3734,6 +3963,14 @@ fn deferred_root_key(key: egui::Key, modifiers: egui::Modifiers, model: &ViewMod
         egui::Key::F6 => Key::Named(NamedKey::F6),
         egui::Key::K => Key::Character("k"),
         egui::Key::Comma => Key::Character(","),
+        egui::Key::Space => Key::Named(NamedKey::Space),
+        _ if model
+            .settings_focus
+            .as_deref()
+            .is_some_and(|focus| focus.starts_with("record:")) =>
+        {
+            Key::Character(key.name())
+        }
         _ => return None,
     };
     let mut native = ModifiersState::empty();
@@ -4747,11 +4984,12 @@ fn draw_launcher(
                 // floating over it: the launcher is one column, and a list the
                 // user cannot reach behind a panel is only noise.
                 ui.add_space(theme::SPACE_3);
-                egui::ScrollArea::vertical()
-                    .id_salt("settings-scroll")
-                    .max_height((ui.available_height() - theme::FOOTER_HEIGHT - theme::SPACE_3).max(0.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| draw_settings(ui, model, commands, colors));
+                ui.scope(|ui| {
+                    ui.set_max_height(
+                        (ui.available_height() - theme::FOOTER_HEIGHT - theme::SPACE_3).max(0.0),
+                    );
+                    draw_settings(ui, model, commands, colors);
+                });
             } else if model.navigation.standard_route {
                 standard_render::draw(ui, model, commands, colors);
             } else if shows_results(model)
@@ -6822,6 +7060,19 @@ fn draw_settings(
         .rounding(Rounding::same(theme::RADIUS_MEDIUM))
         .inner_margin(Margin::same(theme::SPACE_3))
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let scope_id = egui::Id::new("crikey-settings-focus-scope");
+            let scope = (
+                model.navigation.settings_management.view.map(crate::ViewId::get),
+                model.navigation.settings_management.query_reset,
+            );
+            if ui.data(|data| data.get_temp::<(Option<u64>, u64)>(scope_id)) != Some(scope) {
+                ui.data_mut(|data| {
+                    data.remove::<String>(egui::Id::new("crikey-settings-honoured-focus"));
+                    data.insert_temp(scope_id, scope);
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Settings")
@@ -6836,88 +7087,163 @@ fn draw_settings(
                 });
             });
             ui.add_space(theme::SPACE_2);
-            if ui.button("Clear query history").clicked() {
-                commands.push(UiCommand::ClearQueryHistory);
-            }
-            let search_id = egui::Id::new("shortcut-settings-search");
-            let mut shortcut_search = ui
-                .data(|data| data.get_temp::<String>(search_id))
-                .unwrap_or_default();
-            ui.add(
-                TextEdit::singleline(&mut shortcut_search)
-                    .hint_text("Search Shortcuts by command, alias, or key"),
-            );
-            ui.data_mut(|data| data.insert_temp(search_id, shortcut_search.clone()));
-            let shortcut_search = shortcut_search.to_lowercase();
-            egui::CollapsingHeader::new("Shortcuts / Configure Commands")
-                .id_salt("configure-commands")
-                .show(ui, |ui| {
-                    if model.command_management.is_empty() {
-                        ui.label("No declared or saved commands.");
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("all-command-management")
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for row in model.command_management.iter() {
-                                if !shortcut_search.is_empty()
-                                    && !row.label.to_lowercase().contains(&shortcut_search)
-                                    && !row.description.to_lowercase().contains(&shortcut_search)
-                                    && !row.command_state.as_ref().is_some_and(|state| {
-                                        state
-                                            .aliases
-                                            .iter()
-                                            .any(|alias| alias.to_lowercase().contains(&shortcut_search))
-                                            || state.hotkey.as_ref().is_some_and(|hotkey| {
-                                                hotkey.to_lowercase().contains(&shortcut_search)
-                                            })
-                                    })
-                                {
-                                    continue;
-                                }
-                                let crate::ActionTarget::Command(reference) = &row.target else {
-                                    continue;
-                                };
-                                egui::CollapsingHeader::new(format!(
-                                    "{} — {} / {}",
-                                    row.label, reference.provider_id.0, reference.command_id
-                                ))
-                                .id_salt(("configure-command", &row.target))
-                                .show(ui, |ui| {
-                                    action_render::draw_command_controls(ui, row, model, commands, false)
-                                });
-                            }
-                        });
+            let category = model.navigation.settings_management.category;
+            if model.settings_focus.as_deref().is_none_or(|focus| {
+                !focus
+                    .strip_prefix("record:")
+                    .unwrap_or(focus)
+                    .starts_with("command:")
+            }) {
+                ui.data_mut(|data| {
+                    data.remove::<(Option<u64>, String)>(egui::Id::new("settings-command-focus-honoured"))
                 });
-            if model.settings.is_empty() {
-                ui.label(
-                    RichText::new("The launcher host published no settings.")
-                        .size(theme::TEXT_SMALL)
-                        .color(colors.text_muted),
-                );
             }
-            for row in model.settings.iter() {
-                draw_setting_row(
-                    ui,
-                    row,
-                    &model.setting_edits,
-                    model.settings_focus.as_deref(),
-                    commands,
-                    colors,
-                );
-                ui.add_space(theme::SPACE_1);
-            }
-            // The footer of the sheet is set apart by space rather than by a
-            // rule: it is the last thing on a surface that has already ended.
+            crate::settings_management::draw_categories(ui, &model.navigation.settings_management, commands);
+            ui.add_space(theme::SPACE_2);
+            // Only the body scrolls. The Back header and Quit footer remain
+            // reachable regardless of report length or editor content.
+            let quit_height = ui.spacing().interact_size.y + theme::SPACE_2 + theme::SPACE_1;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-scroll")
+                .max_height((ui.available_height() - quit_height).max(0.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    crate::settings_management::draw(
+                        ui,
+                        &model.navigation.settings_management,
+                        &model.setting_edits,
+                        model.settings_focus.as_deref(),
+                        commands,
+                    );
+                    if category.shows(crate::settings_management::Category::PrivacyHistory)
+                        && ui.button("Clear query history").clicked()
+                    {
+                        commands.push(UiCommand::ClearQueryHistory);
+                    }
+                    if category.shows(crate::settings_management::Category::Shortcuts) {
+                        let search_id = egui::Id::new("shortcut-settings-search");
+                        let command_focus = model
+                            .settings_focus
+                            .as_deref()
+                            .map(|focus| focus.strip_prefix("record:").unwrap_or(focus))
+                            .filter(|focus| focus.starts_with("command:"));
+                        let reveal_command = command_focus.is_some_and(|focus| {
+                            let id = egui::Id::new("settings-command-focus-honoured");
+                            let mut honoured = ui
+                                .data_mut(|data| data.remove_temp::<(Option<u64>, String)>(id))
+                                .unwrap_or_default();
+                            let view = model.navigation.settings_management.view.map(crate::ViewId::get);
+                            let changed = honoured.0 != view || honoured.1 != focus;
+                            if changed {
+                                honoured.0 = view;
+                                honoured.1.clear();
+                                honoured.1.push_str(focus);
+                            }
+                            ui.data_mut(|data| data.insert_temp(id, honoured));
+                            changed
+                        });
+                        if reveal_command {
+                            ui.data_mut(|data| data.remove::<String>(search_id));
+                        }
+                        let mut shortcut_search = ui
+                            .data(|data| data.get_temp::<String>(search_id))
+                            .unwrap_or_default();
+                        ui.add(
+                            TextEdit::singleline(&mut shortcut_search)
+                                .hint_text("Search Shortcuts by command, alias, or key"),
+                        );
+                        ui.data_mut(|data| data.insert_temp(search_id, shortcut_search.clone()));
+                        let shortcut_search = shortcut_search.to_lowercase();
+                        let mut command_settings = |ui: &mut egui::Ui| {
+                            if model.command_management.is_empty() {
+                                ui.label("No declared or saved commands.");
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("all-command-management")
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for row in model.command_management.iter() {
+                                        if !shortcut_search.is_empty()
+                                            && !row.label.to_lowercase().contains(&shortcut_search)
+                                            && !row.description.to_lowercase().contains(&shortcut_search)
+                                            && !row.command_state.as_ref().is_some_and(|state| {
+                                                state.aliases.iter().any(|alias| {
+                                                    alias.to_lowercase().contains(&shortcut_search)
+                                                }) || state.hotkey.as_ref().is_some_and(|hotkey| {
+                                                    hotkey.to_lowercase().contains(&shortcut_search)
+                                                })
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        let crate::ActionTarget::Command(reference) = &row.target else {
+                                            continue;
+                                        };
+                                        let focused = command_focus.is_some_and(|focus| {
+                                            focus == crate::command_edit_key(reference, false)
+                                                || focus == crate::command_edit_key(reference, true)
+                                        });
+                                        let shown = egui::CollapsingHeader::new(format!(
+                                            "{} — {} / {}",
+                                            row.label, reference.provider_id.0, reference.command_id
+                                        ))
+                                        .id_salt(("configure-command", &row.target))
+                                        .open(focused.then_some(true))
+                                        .show(ui, |ui| {
+                                            action_render::draw_command_controls(
+                                                ui, row, model, commands, false,
+                                            )
+                                        });
+                                        if focused && reveal_command {
+                                            shown.header_response.scroll_to_me(Some(Align::TOP));
+                                        }
+                                    }
+                                });
+                        };
+                        if category == crate::settings_management::Category::Shortcuts {
+                            ui.heading("Shortcuts / Configure Commands");
+                            command_settings(ui);
+                        } else {
+                            egui::CollapsingHeader::new("Shortcuts / Configure Commands")
+                                .id_salt("configure-commands")
+                                .show(ui, command_settings);
+                        }
+                    }
+                    if model.settings.is_empty()
+                        && model.navigation.settings_management.schema == 0
+                        && category == crate::settings_management::Category::All
+                    {
+                        ui.label(
+                            RichText::new("The launcher host published no settings.")
+                                .size(theme::TEXT_SMALL)
+                                .color(colors.text_muted),
+                        );
+                    }
+                    for row in model.settings.iter().filter(|_| {
+                        model.navigation.settings_management.schema == 0
+                            && category == crate::settings_management::Category::All
+                    }) {
+                        draw_setting_row(
+                            ui,
+                            row,
+                            &model.setting_edits,
+                            model.settings_focus.as_deref(),
+                            commands,
+                            colors,
+                        );
+                        ui.add_space(theme::SPACE_1);
+                    }
+                    ui.add_space(theme::SPACE_2);
+                    if let Some(hint) = commit_hint(&model.settings) {
+                        ui.label(
+                            RichText::new(hint)
+                                .size(theme::TEXT_SMALL)
+                                .color(colors.text_muted),
+                        );
+                    }
+                });
             ui.add_space(theme::SPACE_2);
             ui.horizontal(|ui| {
-                if let Some(hint) = commit_hint(&model.settings) {
-                    ui.label(
-                        RichText::new(hint)
-                            .size(theme::TEXT_SMALL)
-                            .color(colors.text_muted),
-                    );
-                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Quit CriKey").clicked() {
                         commands.push(UiCommand::Quit);
@@ -7177,11 +7503,15 @@ fn focus_once(ui: &egui::Ui, response: &egui::Response, row: &SettingRow, focus_
         return;
     }
     let honoured_id = egui::Id::new("crikey-settings-honoured-focus");
-    let honoured = ui.data(|data| data.get_temp::<String>(honoured_id));
-    if honoured.as_deref() != Some(row.key.as_str()) {
+    let mut honoured = ui
+        .data_mut(|data| data.remove_temp::<String>(honoured_id))
+        .unwrap_or_default();
+    if honoured != row.key {
         response.request_focus();
-        ui.data_mut(|data| data.insert_temp(honoured_id, row.key.clone()));
+        honoured.clear();
+        honoured.push_str(&row.key);
     }
+    ui.data_mut(|data| data.insert_temp(honoured_id, honoured));
 }
 
 /// The vertical room [`draw_status`] needs, in logical pixels: one status row,
