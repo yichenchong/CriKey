@@ -1259,7 +1259,12 @@ class Fixture(Plugin):
     let item: u32 = initial
         .rows
         .iter()
-        .find(|row| row.plugin == blocked)
+        .find(|row| {
+            matches!(
+                &row.target,
+                crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+            )
+        })
         .expect("real deferred result")
         .label
         .split_whitespace()
@@ -1360,7 +1365,12 @@ class Fixture(Plugin):
         initial
             .rows
             .iter()
-            .filter(|row| row.plugin == blocked)
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+                )
+            })
             .cloned()
             .collect(),
         false,
@@ -1422,7 +1432,12 @@ class Fixture(Plugin):
         modern.take_outcome().filter(|frame| {
             frame.generation == next
                 && !frame.pending_plugins
-                && frame.rows.iter().any(|row| row.plugin == healthy)
+                && frame.rows.iter().any(|row| {
+                    matches!(
+                        &row.target,
+                        crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                    )
+                })
         })
     });
     model.apply(crikey_ui::UiCommand::SetQuery("selected again".into()));
@@ -1432,7 +1447,12 @@ class Fixture(Plugin):
         outcome
             .rows
             .iter()
-            .filter(|row| row.plugin == healthy)
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                )
+            })
             .cloned()
             .collect(),
         false,
