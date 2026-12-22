@@ -368,22 +368,25 @@ impl PreviewService {
                         PreviewStatus::Unavailable("Preview owner unavailable".into())
                     } else {
                         match update.state {
-                            PreviewState::Content(content) => {
-                                self.presented =
-                                    Some((identity.clone(), endpoint, Some(Arc::clone(&content))));
-                                PreviewStatus::Content(content)
-                            }
-                            PreviewState::Empty => {
-                                self.presented = Some((identity.clone(), endpoint, None));
-                                PreviewStatus::Empty
-                            }
+                            PreviewState::Content(content) => PreviewStatus::Content(content),
+                            PreviewState::Empty => PreviewStatus::Empty,
                             PreviewState::Unavailable(reason) => PreviewStatus::Unavailable(reason),
                             PreviewState::Error(reason) => PreviewStatus::Error(reason),
                             PreviewState::Cancelled => PreviewStatus::Unavailable("Preview cancelled".into()),
                             PreviewState::Loading => PreviewStatus::Loading,
                         }
                     };
-                    model.publish_preview(self.selected.as_ref().unwrap(), state);
+                    self.presented = None;
+                    let retained = match &state {
+                        PreviewStatus::Content(content) => Some(Some(Arc::clone(content))),
+                        PreviewStatus::Empty => Some(None),
+                        _ => None,
+                    };
+                    if model.publish_preview(self.selected.as_ref().unwrap(), state) {
+                        if let Some(content) = retained {
+                            self.presented = Some((identity.clone(), endpoint, content));
+                        }
+                    }
                     if self
                         .presented
                         .as_ref()
@@ -759,6 +762,50 @@ mod tests {
             retired_request: None,
         };
         (service, model, endpoint, identity)
+    }
+
+    #[test]
+    fn rejected_preview_drops_exact_terminal_allocation_and_link_target() {
+        let (mut service, mut model, _, identity) = active_preview();
+        let mut row = model.selected_preview_row().unwrap().clone();
+        // Legal root payload below the wire limit, but adding a 1-MiB image's
+        // CPU allocation and render pixels crosses the shared 8-MiB budget.
+        row.description = "r".repeat(6 * 1024 * 1024 + 256 * 1024);
+        model.publish(identity.query, vec![row], false);
+        assert_eq!(model.preview_selection().as_ref(), service.selected.as_ref());
+        let content = Arc::new(crikey_ui::PreparedPreview {
+            content: Arc::new(PreviewContent {
+                text: None,
+                image: Some(crikey_core::PreviewImage {
+                    width: 512,
+                    height: 512,
+                    rgba: vec![255; 512 * 512 * 4],
+                }),
+                values: vec![crikey_core::PreviewValue {
+                    label: "Link".into(),
+                    value: "https://example.com/refused".into(),
+                    kind: crikey_core::PreviewValueKind::Link,
+                }],
+            }),
+            blocks: Arc::default(),
+        });
+        let weak = Arc::downgrade(&content);
+        (service.publish)(PreviewUpdate {
+            identity,
+            state: PreviewState::Content(content),
+        });
+        service.synchronize(&mut model, &crate::SearchService::new(crate::App::new()));
+        let frame = model.frame().unwrap();
+        assert!(matches!(
+            frame.preview.status,
+            Some(PreviewStatus::Unavailable(_))
+        ));
+        assert!(frame.preview.link_target.is_none());
+        assert!(service.presented.is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "the exact rejected terminal Arc must be released"
+        );
     }
 
     #[test]

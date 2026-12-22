@@ -2670,6 +2670,8 @@ impl ModernProvider {
             .find(|loaded| loaded.plugin == queued.owner)
             .map(|loaded| loaded.key.clone())
             .ok_or_else(|| crikey_core::CoreError::Invalid("view owner unavailable".into()))?;
+        // This supervisor owns settlement. A queued AfterPreview route must
+        // refuse before waiting on a permit only this same consumer can reap.
         if matches!(self.pool.workers.get(&key), Some(WorkerLifecycle::Retiring(_))) {
             return Err(crikey_core::CoreError::Invalid(
                 "modern preview producer settlement is pending".into(),
@@ -6444,6 +6446,9 @@ class StopFixture(Plugin):
             r#"
 from pathlib import Path
 from crikey_sdk.arguments import ArgumentSchema, PasswordField, SchemaBinding, ResultPresentation
+def callback_witness(name):
+    directory = Path(__file__).with_name("preview-witness-directory")
+    return Path(directory.read_text(encoding="utf-8")) / name
 class TypedIdleExitSuggestions(IdleExitSuggestions):
     def supports_result_presentation(self):
         return True
@@ -6451,16 +6456,17 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
         return ResultPresentation(schemas=(SchemaBinding("B",
             ArgumentSchema((PasswordField(id="secret", label="Secret", required=True, min_bytes=1, max_bytes=64),)),
             action_id="primary"),))
-    def _record_callback(self, name):
-        directory = Path(__file__).with_name("preview-witness-directory")
-        root = Path(directory.read_text(encoding="utf-8"))
-        root.joinpath(name).write_text("entered\n", encoding="utf-8")
     def execute_typed(self, item, action_id, values):
-        self._record_callback("typed-executed")
-    async def structured_view(self, request, context):
-        from crikey_sdk import ViewDescriptor, ListView
-        self._record_callback("view-executed")
-        return ViewDescriptor("Witness control", (), ListView(items=(), initial_selection=None))
+        callback_witness("typed-executed").write_text(str(os.getpid()), encoding="utf-8")
+from crikey_sdk import ViewDescriptor, RouteItemDefinition, ActionSection, ExecutablePresentation, ListView, ItemPresentation
+class ViewIdleExitSuggestions(IdleExitSuggestions):
+    def structured_view(self, request, context):
+        callback_witness("view-executed").write_text(str(os.getpid()), encoding="utf-8")
+        local = Item("route-item", "Queued route item", "route-only")
+        definition = RouteItemDefinition(local, actionless_policy="plugin",
+            action_sections=(ActionSection("main", "Actions", (ExecutablePresentation(None),)),))
+        return ViewDescriptor("Queued route", (definition,),
+            ListView(items=(ItemPresentation("route-item"),), initial_selection="route-item"))
 "#
         );
         for (shutdown_while_unsettled, typed, view) in [
@@ -6470,8 +6476,10 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
             (false, false, true),
         ] {
             let (fixture, mut provider, mut pipeline) = Fixture::load_sources(
-                if typed || view {
+                if typed {
                     "TypedIdleExitSuggestions"
+                } else if view {
+                    "ViewIdleExitSuggestions"
                 } else {
                     "IdleExitSuggestions"
                 },
@@ -6535,7 +6543,7 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
                 static_catalog_items: Arc::clone(&provider.catalog.static_items),
                 accepted_commands: Arc::clone(&provider.catalog.accepted_commands),
                 root: Arc::clone(&provider.catalog.root),
-                views: Arc::new(Mutex::new(crate::standard_view::ViewAuthority::default())),
+                views: Arc::default(),
                 cancellation: Arc::clone(&provider.cancellation),
                 incarnations: Arc::clone(&endpoint.incarnations),
                 pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -6551,109 +6559,164 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
                 )),
             };
             let action_id = ActionId("primary".into());
-            let submit = |surface| {
-                if view {
-                    use crikey_core::structured_view::{
-                        RouteId, ViewRefreshReason, ViewRequest, ViewRequestMode, ViewSessionIdentity,
-                    };
-                    crate::PluginActionExecutor::request_view(
-                        &actions,
-                        &owner,
-                        endpoint.incarnation(&owner).unwrap(),
-                        ViewRequest {
-                            mode: ViewRequestMode::Open,
-                            route: RouteId("gallery".into()),
-                            session: ViewSessionIdentity {
-                                logical_view: std::num::NonZeroU64::MIN,
-                                surface: std::num::NonZeroU64::new(surface).unwrap(),
-                            },
-                            previous_revision: None,
-                            state: None,
-                            query: String::new(),
-                            scroll: None,
-                            reason: ViewRefreshReason::Explicit,
-                        },
-                    )
-                    .unwrap()
-                } else if typed {
-                    use crikey_core::structured_arguments::{FieldId, Password, StructuredValue};
-                    let executable = ExecutableKey {
-                        target: OwnedItem {
-                            owner: owner.clone(),
-                            item: selected_item.stable_id.clone(),
-                        },
-                        action: Some(action_id.clone()),
-                    };
-                    let binding = crate::PluginActionExecutor::root_binding(&actions, &executable, None)
-                        .expect("real suggestion publishes this typed schema");
-                    let receipt = crate::PluginActionExecutor::submit_typed(
-                        &actions,
-                        &binding,
-                        ArgumentValues(BTreeMap::from([(
-                            FieldId("secret".into()),
-                            StructuredValue::Password(Password::new("typed-handoff-value".into()).unwrap()),
-                        )])),
-                    )
-                    .unwrap();
-                    receipt.receipt.request_id
-                } else {
-                    crate::PluginActionExecutor::submit_plugin_action(
-                        &actions,
-                        &owner,
-                        &selected_item,
-                        &action_id,
-                        None,
-                    )
-                    .unwrap()
-                }
-            };
-            if typed || view {
-                // A real normal callback first proves that the sandbox permits
-                // this exact witness write. Absence after refusal must not be a
-                // side effect of a denied write beside the confined package.
-                let control_id = submit(1);
-                let control = action_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-                let completion = match control {
-                    crate::standard_view::ForegroundRequest::Action(action) => {
-                        let outcome = provider.execute_action_request(action);
-                        assert!(matches!(
-                            &outcome,
-                            Ok(crate::ActionEffect::Typed(
-                                crikey_core::structured_arguments::SubmissionOutcome::Completed
-                            ))
-                        ));
-                        PluginActionCompletion {
-                            request_id: control_id.clone(),
-                            plugin: owner.clone(),
-                            item_id: selected_item.stable_id.clone(),
-                            action_id: Some(action_id.clone()),
-                            outcome,
-                        }
-                    }
-                    crate::standard_view::ForegroundRequest::View(mut request) => {
-                        let outcome = provider.execute_view_request(&mut request);
-                        assert!(matches!(&outcome, Ok(crate::ActionEffect::View(_))));
-                        request.completion(request.finish(outcome))
-                    }
+            // Prove the exact sandbox-declared witness paths work on the same
+            // live producer before absence is used as nonexecution evidence.
+            if typed {
+                use crikey_core::structured_arguments::{
+                    FieldId, Password, StructuredValue, SubmissionOutcome,
+                };
+                let executable = ExecutableKey {
+                    target: OwnedItem {
+                        owner: owner.clone(),
+                        item: selected_item.stable_id.clone(),
+                    },
+                    action: Some(action_id.clone()),
+                };
+                let binding = crate::PluginActionExecutor::root_binding(&actions, &executable, None).unwrap();
+                let receipt = crate::PluginActionExecutor::submit_typed(
+                    &actions,
+                    &binding,
+                    ArgumentValues(BTreeMap::from([(
+                        FieldId("secret".into()),
+                        StructuredValue::Password(Password::new("positive-control".into()).unwrap()),
+                    )])),
+                )
+                .unwrap();
+                let crate::standard_view::ForegroundRequest::Action(action) =
+                    action_receiver.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!("typed positive control must use the mixed channel");
+                };
+                let completion = PluginActionCompletion {
+                    request_id: receipt.receipt.request_id.clone(),
+                    plugin: owner.clone(),
+                    item_id: selected_item.stable_id.clone(),
+                    action_id: Some(action_id.clone()),
+                    outcome: provider.execute_action_request(action),
                 };
                 enqueue_modern_completion(&actions.completions, &actions.action_wake, completion);
-                let controls = crate::PluginActionExecutor::poll_plugin_actions(&actions);
-                assert_eq!(controls.len(), 1);
-                assert_eq!(controls[0].request_id, control_id);
-                let marker = fixture.witnesses.join("fixture").join(if typed {
-                    "typed-executed"
-                } else {
-                    "view-executed"
-                });
-                assert_eq!(fs::read_to_string(&marker).unwrap(), "entered\n");
-                fs::remove_file(marker).unwrap();
+                let completions = crate::PluginActionExecutor::poll_plugin_actions(&actions);
+                assert_eq!(completions.len(), 1);
+                assert_eq!(completions[0].request_id, receipt.receipt.request_id);
+                assert!(
+                    matches!(
+                        &completions[0].outcome,
+                        Ok(crate::ActionEffect::Typed(SubmissionOutcome::Completed))
+                    ),
+                    "real typed positive control failed: {:?}",
+                    completions[0]
+                );
+                let witness = fixture.witnesses.join("fixture/typed-executed");
+                assert_eq!(fs::read_to_string(&witness).unwrap(), pid.to_string());
+                fs::remove_file(witness).unwrap();
+                assert_eq!(actions.in_flight.load(Ordering::Acquire), 0);
+                assert_eq!(budget.in_flight(BudgetKind::Action), 0);
+            }
+            if view {
+                use crikey_core::structured_view::*;
+                use std::num::NonZeroU64;
+                let producer = provider.pool.live_mut(&key).unwrap().incarnation();
+                let id = crate::PluginActionExecutor::request_view(
+                    &actions,
+                    &owner,
+                    producer,
+                    ViewRequest {
+                        mode: ViewRequestMode::Open,
+                        route: RouteId("positive".into()),
+                        session: ViewSessionIdentity {
+                            logical_view: NonZeroU64::new(3).unwrap(),
+                            surface: NonZeroU64::new(3).unwrap(),
+                        },
+                        previous_revision: None,
+                        state: None,
+                        query: String::new(),
+                        scroll: None,
+                        reason: ViewRefreshReason::Explicit,
+                    },
+                )
+                .unwrap();
+                let crate::standard_view::ForegroundRequest::View(mut request) =
+                    action_receiver.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!("view positive control must use the mixed channel");
+                };
+                let result = provider.execute_view_request(&mut request);
+                let result = request.finish(result);
+                let completion = request.completion(result);
+                drop(request);
+                enqueue_modern_completion(&actions.completions, &actions.action_wake, completion);
+                let completions = crate::PluginActionExecutor::poll_plugin_actions(&actions);
+                assert_eq!(completions.len(), 1);
+                assert_eq!(completions[0].request_id, id);
+                let Ok(crate::ActionEffect::View(reply)) = &completions[0].outcome else {
+                    panic!("real view positive control failed: {:?}", completions[0]);
+                };
+                assert_eq!(reply.context.route.0, "positive");
+                let witness = fixture.witnesses.join("fixture/view-executed");
+                assert_eq!(fs::read_to_string(&witness).unwrap(), pid.to_string());
+                crate::PluginActionExecutor::retire_view(&actions, &owner, reply.context.session);
+                fs::remove_file(witness).unwrap();
+                assert_eq!(actions.in_flight.load(Ordering::Acquire), 0);
                 assert_eq!(budget.in_flight(BudgetKind::Action), 0);
             }
             let guard = endpoint.gates[&owner].try_preview(cancelled.clone()).unwrap();
-            let request_id = submit(2);
+            let request_id = if view {
+                use crikey_core::structured_view::*;
+                use std::num::NonZeroU64;
+                let producer = provider.pool.live_mut(&key).unwrap().incarnation();
+                crate::PluginActionExecutor::request_view(
+                    &actions,
+                    &owner,
+                    producer,
+                    ViewRequest {
+                        mode: ViewRequestMode::Open,
+                        route: RouteId("queued".into()),
+                        session: ViewSessionIdentity {
+                            logical_view: NonZeroU64::new(1).unwrap(),
+                            surface: NonZeroU64::new(1).unwrap(),
+                        },
+                        previous_revision: None,
+                        state: None,
+                        query: String::new(),
+                        scroll: None,
+                        reason: ViewRefreshReason::Explicit,
+                    },
+                )
+                .unwrap()
+            } else if typed {
+                use crikey_core::structured_arguments::{FieldId, Password, StructuredValue};
+                let executable = ExecutableKey {
+                    target: OwnedItem {
+                        owner: owner.clone(),
+                        item: selected_item.stable_id.clone(),
+                    },
+                    action: Some(action_id.clone()),
+                };
+                let binding = crate::PluginActionExecutor::root_binding(&actions, &executable, None)
+                    .expect("real suggestion publishes this typed schema");
+                let receipt = crate::PluginActionExecutor::submit_typed(
+                    &actions,
+                    &binding,
+                    ArgumentValues(BTreeMap::from([(
+                        FieldId("secret".into()),
+                        StructuredValue::Password(Password::new("typed-handoff-value".into()).unwrap()),
+                    )])),
+                )
+                .unwrap();
+                receipt.receipt.request_id
+            } else {
+                crate::PluginActionExecutor::submit_plugin_action(
+                    &actions,
+                    &owner,
+                    &selected_item,
+                    &action_id,
+                    None,
+                )
+                .unwrap()
+            };
             let mut queued = action_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-            // The real mixed foreground mailbox must reserve the exact preview
-            // handoff for ordinary, typed and view work alike.
+            // The actual mixed foreground channel carries both action/typed
+            // work and view RPCs admitted behind the real preview permit.
             match &mut queued {
                 crate::standard_view::ForegroundRequest::Action(action) => {
                     assert!(!view);
@@ -6764,7 +6827,7 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
             );
             assert!(
                 !fixture.witnesses.join("fixture/view-executed").exists(),
-                "retiring view work cannot reach its callback"
+                "retiring view work cannot reach its SDK callback"
             );
             let frame = provider.drive_query(&mut pipeline, "preview again", 2).unwrap();
             assert!(
@@ -6782,6 +6845,77 @@ class TypedIdleExitSuggestions(IdleExitSuggestions):
                     crikey_ui::ActionTarget::Result { owner: row_owner, .. } if row_owner == &owner
                 )
             }));
+            if view {
+                use crikey_core::structured_view::*;
+                use std::num::NonZeroU64;
+                let sibling_key = provider
+                    .loaded
+                    .iter()
+                    .find(|loaded| loaded.plugin == sibling)
+                    .unwrap()
+                    .key
+                    .clone();
+                let producer = provider.pool.live_mut(&sibling_key).unwrap().incarnation();
+                let sibling_pid = provider.action_items.lock().unwrap()
+                    [&(sibling.clone(), ItemId("B".into()))]
+                    .0
+                    .metadata["fixture.pid"]
+                    .clone();
+                let id = crate::PluginActionExecutor::request_view(
+                    &actions,
+                    &sibling,
+                    producer,
+                    ViewRequest {
+                        mode: ViewRequestMode::Open,
+                        route: RouteId("queued".into()),
+                        session: ViewSessionIdentity {
+                            logical_view: NonZeroU64::new(2).unwrap(),
+                            surface: NonZeroU64::new(2).unwrap(),
+                        },
+                        previous_revision: None,
+                        state: None,
+                        query: String::new(),
+                        scroll: None,
+                        reason: ViewRefreshReason::Explicit,
+                    },
+                )
+                .unwrap();
+                let crate::standard_view::ForegroundRequest::View(mut request) =
+                    action_receiver.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!("foreign route must use the mixed foreground channel");
+                };
+                let result = provider.execute_view_request(&mut request);
+                let result = request.finish(result);
+                let completion = request.completion(result);
+                drop(request);
+                enqueue_modern_completion(&actions.completions, &actions.action_wake, completion);
+                let completions = crate::PluginActionExecutor::poll_plugin_actions(&actions);
+                assert_eq!(completions.len(), 1);
+                assert_eq!(completions[0].request_id, id);
+                let Ok(crate::ActionEffect::View(reply)) = &completions[0].outcome else {
+                    panic!(
+                        "foreign route failed while another owner retires: {:?}",
+                        completions[0]
+                    );
+                };
+                assert_eq!(reply.context.route.0, "queued");
+                assert!(crate::PluginActionExecutor::view_current(
+                    &actions,
+                    &sibling,
+                    &reply.context
+                ));
+                assert_eq!(
+                    fs::read_to_string(fixture.witnesses.join("second/view-executed")).unwrap(),
+                    sibling_pid,
+                    "foreign SDK view callback must make real progress on its exact producer"
+                );
+                assert!(
+                    !fixture.witnesses.join("fixture/view-executed").exists(),
+                    "foreign progress must not execute the retiring origin"
+                );
+                assert_eq!(actions.in_flight.load(Ordering::Acquire), 0);
+            }
             let mut alive = libc::pollfd {
                 fd: process.as_raw_fd(),
                 events: libc::POLLIN,

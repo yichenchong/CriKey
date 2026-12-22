@@ -87,6 +87,337 @@ fn open(model: &mut LauncherViewModel, route: &str, descriptor: Arc<ViewDescript
     context
 }
 #[test]
+fn settled_first_click_receipt_releases_departed_collection_pixels() {
+    let mut model = LauncherViewModel::new();
+    model.activate();
+    let mut prior = (*descriptor(3)).clone();
+    let image = Arc::new(crikey_core::PreviewImage {
+        width: 512,
+        height: 512,
+        rgba: vec![255; 512 * 512 * 4],
+    });
+    let pixels = Arc::downgrade(&image);
+    let StandardView::Grid(grid) = &mut prior.view else {
+        unreachable!()
+    };
+    Arc::make_mut(&mut grid.collection.items)[1].image = Some(image);
+    let original = open(&mut model, "pixels", Arc::new(prior));
+    model.apply(UiCommand::StandardSelect {
+        context: original.clone(),
+        target: target(1),
+    });
+    assert!(pixels.upgrade().is_some());
+    assert!(model.publish_standard_view(
+        owner(),
+        7,
+        ViewReply {
+            context: ViewExecutionContext {
+                revision: NonZeroU64::new(12).unwrap(),
+                ..original
+            },
+            descriptor: descriptor(3),
+        }
+    ));
+    assert!(
+        model.standard_pointer_source.is_some(),
+        "exact second packet may still be in transit"
+    );
+    assert!(
+        pixels.upgrade().is_none(),
+        "compact receipt cannot retain departed raster allocation"
+    );
+    assert_eq!(
+        model
+            .standard_pointer_source
+            .as_ref()
+            .unwrap()
+            .descriptor
+            .definitions
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn second_click_painted_pending_survives_terminal_before_packet_only_for_unchanged_source() {
+    for changed in [false, true] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        let original = open(&mut model, "race", descriptor(3));
+        model.apply(UiCommand::StandardSelect {
+            context: original.clone(),
+            target: target(1),
+        });
+        assert!(model.standard_refresh_pending);
+        // Packet was painted before this terminal was drained by the host.
+        let packet = UiCommand::StandardDoubleClick {
+            context: original.clone(),
+            executable: ExecutableKey {
+                target: target(1),
+                action: None,
+            },
+        };
+        let mut replacement = (*descriptor(3)).clone();
+        if changed {
+            Arc::make_mut(&mut replacement.definitions)[1].item.target = "changed executable".into();
+        }
+        let current = ViewExecutionContext {
+            revision: NonZeroU64::new(12).unwrap(),
+            ..original
+        };
+        assert!(model.publish_standard_view(
+            owner(),
+            7,
+            ViewReply {
+                context: current.clone(),
+                descriptor: Arc::new(replacement),
+            }
+        ));
+        let effect = model.apply(packet.clone());
+        if changed {
+            assert!(effect.is_none());
+        } else {
+            assert!(matches!(effect, Some(UiEffect::ExecuteStandard { context, .. }) if context == current));
+        }
+        assert!(model.apply(packet).is_none(), "old-context packet is single-use");
+    }
+}
+
+#[test]
+fn explicit_input_covers_replaced_root_and_back_reopens_fresh_authority() {
+    for replace in [false, true] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        let request = model
+            .open_standard_route(
+                owner(),
+                7,
+                if replace {
+                    StructuredRouteOutcome::Replace(RouteId("prior".into()))
+                } else {
+                    StructuredRouteOutcome::Push(RouteId("prior".into()))
+                },
+            )
+            .unwrap();
+        let original = ViewExecutionContext {
+            route: request.route,
+            session: request.session,
+            revision: NonZeroU64::new(11).unwrap(),
+        };
+        assert!(model.publish_standard_view(
+            owner(),
+            7,
+            ViewReply {
+                context: original.clone(),
+                descriptor: descriptor(2),
+            }
+        ));
+        let old_view = model.view().unwrap().0;
+        assert!(model.open_root_input(RootInputScope::Clear));
+        assert_eq!(model.view().unwrap().1, ViewKind::RootList);
+        assert!(model.standard_surface().is_none());
+        assert_eq!(
+            model.apply(UiCommand::SetQuery("Other command".into())),
+            Some(UiEffect::Query("Other command".into()))
+        );
+        assert!(model
+            .apply(UiCommand::StandardActivate {
+                context: original.clone(),
+                executable: ExecutableKey {
+                    target: target(0),
+                    action: None
+                },
+            })
+            .is_none());
+        model.apply(UiCommand::Back);
+        assert!(
+            matches!(model.take_page_reopen(), Some(NavigationRoute::Standard { route, .. })
+            if route.0 == "prior")
+        );
+        assert_ne!(model.view().unwrap().0, old_view);
+        let fresh = model
+            .open_standard_route(
+                owner(),
+                7,
+                StructuredRouteOutcome::Replace(RouteId("prior".into())),
+            )
+            .unwrap();
+        assert_ne!(fresh.session.surface, original.session.surface);
+    }
+}
+
+#[test]
+fn typed_root_input_replaces_standard_owner_and_back_restores_form_draft() {
+    use crikey_core::structured_arguments::{NonSecretDraft, NonSecretValue};
+    for form in [false, true] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        let schema = Arc::new(ArgumentSchema {
+            fields: vec![ArgumentField {
+                id: FieldId("name".into()),
+                label: "Name".into(),
+                required: false,
+                placeholder: None,
+                validation_message: None,
+                kind: FieldKind::Text {
+                    min_bytes: 0,
+                    max_bytes: 128,
+                    multiline: false,
+                    default: None,
+                },
+            }],
+        });
+        let mut prior = (*descriptor(1)).clone();
+        if form {
+            if let ActionMenuEntry::Action(action) =
+                &mut Arc::make_mut(&mut prior.definitions)[0].action_sections[0].entries[0]
+            {
+                action.schema = Some(schema.clone());
+            }
+            prior.view = StandardView::Form(FormView {
+                submit: ExecutableKey {
+                    target: target(0),
+                    action: None,
+                },
+            });
+        }
+        let original = open(&mut model, "prior-owner", Arc::new(prior));
+        if form {
+            let revision = model.inline_arguments().unwrap().revision;
+            model.apply(UiCommand::SetTypedDraft {
+                revision,
+                draft_revision: 1,
+                draft: [(FieldId("name".into()), NonSecretValue::Text("prior draft".into()))].into(),
+            });
+        }
+        assert!(model.open_root_input(RootInputScope::Clear));
+        assert_eq!(model.view().unwrap().1, ViewKind::RootList);
+        assert!(model.standard_surface().is_none());
+        assert!(model.inline_arguments().is_none());
+        let generation = Generation::from_raw(100);
+        model.apply(UiCommand::SetQuery("Other typed command".into()));
+        model.begin_generation(generation);
+        let executable = ExecutableKey {
+            target: OwnedItem {
+                owner: PluginId("other.owner".into()),
+                item: ItemId("typed".into()),
+            },
+            action: None,
+        };
+        assert!(model.open_inline_arguments(
+            500,
+            executable.clone(),
+            schema.clone(),
+            PublicationIdentity::Catalog {
+                instance: 1,
+                generation,
+                producer: 1,
+                publication: 1,
+            },
+            None,
+        ));
+        let input = model.inline_arguments().unwrap();
+        assert_eq!(input.executable, executable);
+        assert!(Arc::ptr_eq(&input.schema, &schema));
+        assert!(input.view_context.is_none());
+        assert!(model.accepts_typed_input(input.revision, input.view, input.generation));
+        model.apply(UiCommand::Back);
+        assert!(matches!(
+            model.take_page_reopen(),
+            Some(NavigationRoute::Standard { .. })
+        ));
+        if form {
+            let input = model.inline_arguments().unwrap();
+            assert_eq!(
+                input.draft.as_ref(),
+                &NonSecretDraft {
+                    executable: ExecutableKey {
+                        target: target(0),
+                        action: None
+                    },
+                    values: [(FieldId("name".into()), NonSecretValue::Text("prior draft".into()))].into(),
+                }
+            );
+            assert!(!model.accepts_typed_input(input.revision, input.view, input.generation));
+        }
+        let request = model
+            .open_standard_route(
+                owner(),
+                7,
+                StructuredRouteOutcome::Replace(RouteId("prior-owner".into())),
+            )
+            .unwrap();
+        assert_ne!(request.session.surface, original.session.surface);
+    }
+}
+
+#[test]
+fn standard_query_byte_refusal_preserves_editable_route_and_selection() {
+    for query in ["a".repeat(8193), "é".repeat(4097)] {
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        let context = open(&mut model, "query", descriptor(3));
+        model.apply(UiCommand::StandardSelect {
+            context: context.clone(),
+            target: target(1),
+        });
+        model.set_standard_refresh_pending(false);
+        let before = model.standard_host_state();
+        assert!(model.apply(UiCommand::SetQuery(query)).is_none());
+        assert_eq!(model.query, "");
+        assert_eq!(model.standard_host_state().selected, before.selected);
+        assert!(!model.standard_refresh_pending);
+        assert_eq!(model.standard_surface().unwrap().context, context);
+        assert!(model
+            .frame()
+            .unwrap()
+            .navigation
+            .unavailable
+            .unwrap()
+            .contains("8 KiB"));
+        assert_eq!(
+            model.apply(UiCommand::SetQuery("valid".into())),
+            Some(UiEffect::RefreshStandard(ViewRefreshReason::Query))
+        );
+        let request = model.standard_refresh_request(ViewRefreshReason::Query).unwrap();
+        assert_eq!(request.query, "valid");
+        assert!(request.validate().is_ok());
+        assert!(model.frame().unwrap().navigation.unavailable.is_none());
+    }
+}
+
+#[test]
+fn stale_viewport_after_back_cannot_overwrite_restored_anchor() {
+    let mut model = LauncherViewModel::new();
+    model.activate();
+    open(&mut model, "first", descriptor(40));
+    let first = model.view().unwrap().0;
+    let saved = LogicalScroll { row: 17, offset: 6.0 };
+    model.apply(UiCommand::SetLogicalScroll {
+        view: first,
+        scroll: saved.clone(),
+    });
+    open(&mut model, "second", descriptor(40));
+    let second = model.view().unwrap().0;
+    model.apply(UiCommand::Back);
+    model.apply(UiCommand::SetLogicalScroll {
+        view: second,
+        scroll: LogicalScroll {
+            row: 31,
+            offset: 12.0,
+        },
+    });
+    assert_eq!(model.navigation_scroll, saved);
+    let restored = model.view().unwrap().0;
+    let current = LogicalScroll { row: 18, offset: 2.0 };
+    model.apply(UiCommand::SetLogicalScroll {
+        view: restored,
+        scroll: current.clone(),
+    });
+    assert_eq!(model.navigation_scroll, current);
+}
+
+#[test]
 fn grid_spatial_selection_and_actionless_execution_keep_exact_context() {
     let mut model = LauncherViewModel::new();
     model.activate();
@@ -693,6 +1024,7 @@ fn shared_descriptors_count_once_and_actual_capacity_refuses() {
         state: NavigationRestoration::default(),
         descriptor: Some(shared.clone()),
         admitted_descriptor: None,
+        gesture_descriptor: None,
         transient_bytes: 0,
         transient_pixels: 0,
         panel: None,
@@ -2015,10 +2347,10 @@ fn successful_filtered_reply_reconciles_removed_selection_editor_and_anchor_with
             },
         });
         assert!(model.inline_arguments().is_some());
-        model.apply(UiCommand::SetLogicalScroll(LogicalScroll {
-            row: 1,
-            offset: 33.0,
-        }));
+        model.apply(UiCommand::SetLogicalScroll {
+            view: model.view().unwrap().0,
+            scroll: LogicalScroll { row: 1, offset: 33.0 },
+        });
         if query {
             model.apply(UiCommand::SetQuery("filtered".into()));
         } else {
@@ -2762,10 +3094,9 @@ fn collection_double_click_activates_exact_selected_or_unselected_target_once() 
                     descriptor: collection_descriptor(),
                 }
             ));
-            assert!(
-                model.standard_activation_bytes()
-                    >= queued_bytes + standard_surface_bytes(model.standard_pointer_source.as_ref().unwrap())
-            );
+            // Revision adoption retains the existing compact receipt; it no
+            // longer creates a second full-surface allocation.
+            assert!(model.within_navigation_budget());
             assert!(model.take_standard_activation().is_none());
             context.revision = NonZeroU64::new(13).unwrap();
             assert!(model.publish_standard_view(
@@ -3034,6 +3365,13 @@ fn pending_collection_double_click_discards_changed_definitions_and_superseding_
                 model.apply(UiCommand::OpenSettings);
             }
         }
+        let retired_packet = UiCommand::StandardDoubleClick {
+            context: context.clone(),
+            executable: ExecutableKey {
+                target: target(1),
+                action: None,
+            },
+        };
         context.revision = NonZeroU64::new(12).unwrap();
         model.publish_standard_view(
             owner(),
@@ -3049,6 +3387,10 @@ fn pending_collection_double_click_discards_changed_definitions_and_superseding_
         );
         assert!(model.standard_deferred_activation.is_none());
         assert!(model.standard_pointer_source.is_none());
+        assert!(
+            model.apply(retired_packet).is_none(),
+            "superseded old-context packet cannot revive an execution: {change}"
+        );
     }
 }
 
@@ -3087,7 +3429,7 @@ fn settle_route(
     let mut output = paint_route(renderer, frame, *time, events);
     for _ in 0..24 {
         for command in output.commands {
-            if let UiCommand::SetLogicalScroll(_) = command {
+            if let UiCommand::SetLogicalScroll { .. } = command {
                 model.apply(command);
             }
         }
@@ -3095,8 +3437,8 @@ fn settle_route(
         output = paint_route(renderer, frame, *time, vec![]);
     }
     for command in &output.commands {
-        if let UiCommand::SetLogicalScroll(scroll) = command {
-            model.apply(UiCommand::SetLogicalScroll(scroll.clone()));
+        if let UiCommand::SetLogicalScroll { .. } = command {
+            model.apply(command.clone());
         }
     }
     output
@@ -3244,8 +3586,8 @@ fn settle_route_on_requested_repaints(
     for _ in 0..64 {
         let output = paint_route(renderer, frame, *time, vec![]);
         for command in &output.commands {
-            if let UiCommand::SetLogicalScroll(scroll) = command {
-                model.apply(UiCommand::SetLogicalScroll(scroll.clone()));
+            if let UiCommand::SetLogicalScroll { .. } = command {
+                model.apply(command.clone());
             }
         }
         let delay = output.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
