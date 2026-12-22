@@ -1134,6 +1134,15 @@ pub(crate) fn draw(
                 )
             });
             remember_input(ui, &source_input, None);
+            let confirm_id = egui::Id::new("package-confirm");
+            if ui.data(|data| {
+                data.get_temp::<(u64, Request)>(confirm_id).is_some_and(|(_, request)| {
+                    matches!(request, Request::InstallFrom { source: confirmed_source, kind: confirmed_kind }
+                        if confirmed_source != source || confirmed_kind != kind)
+                })
+            }) {
+                ui.data_mut(|data| data.remove::<(u64, Request)>(confirm_id));
+            }
             ui.horizontal(|ui| {
                 if ui.button("Search index").clicked() {
                     send(Request::PackageSearch(source.clone()), commands);
@@ -1266,7 +1275,8 @@ pub(crate) fn draw(
                 match &request {
                     Request::Remove { kind, id } => { ui.label(format!("Remove {} package {id}", kind.directory_name())); }
                     Request::Install(id) => { ui.label(format!("Install package {id}")); }
-                    Request::InstallFrom { kind, .. } => { ui.label(format!("Install from {}", kind.label())); }
+                    Request::InstallFrom { kind: SourceKind::Url, .. } => { ui.label("Install from the HTTPS package URL entered above"); }
+                    Request::InstallFrom { kind, source } => { ui.label(format!("Install from {}: {source}", kind.label())); }
                     _ => (),
                 }
                 ui.label("Install/remove permanently closes every third-party runtime, command, hotkey and plugin page until the next launcher start. Built-in search, settings and activation remain available. Closing this page does not cancel the job.");
@@ -1417,8 +1427,158 @@ mod tests {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing painted input target: {label}"))
+            .unwrap_or_else(|| {
+                let painted: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) => {
+                            Some(text.galley.text().chars().take(96).collect::<String>())
+                        }
+                        _ => None,
+                    })
+                    .take(24)
+                    .collect();
+                panic!("missing painted input target: {label}; first painted labels: {painted:?}");
+            })
     }
+    #[test]
+    fn package_confirmation_tracks_pointer_edited_source_and_kind() {
+        for change_kind in [false, true] {
+            let context = egui::Context::default();
+            let panel = Panel {
+                view: Some(ViewId(98)),
+                category: Category::Plugins,
+                ..Default::default()
+            };
+            // Enter the logical view before supplying its initial field data:
+            // view retirement intentionally clears the previous source.
+            paint(&context, &panel, Vec::new(), 0.0);
+            let source_id = egui::Id::new("package-source");
+            context.data_mut(|data| {
+                data.insert_temp(source_id, String::from("directory-A"));
+                data.insert_temp(source_id.with("kind"), SourceKind::Directory);
+            });
+            let initial = paint(&context, &panel, Vec::new(), 0.5);
+            let install = settings_text_center(&initial, "Install…");
+            let confirmation = paint(&context, &panel, settings_click(install), 1.0);
+            settings_text_center(&confirmation, "Install from Package directory: directory-A");
+            if change_kind {
+                let kind = settings_text_center(&confirmation, "Package directory");
+                paint(&context, &panel, settings_click(kind), 2.0);
+                assert!(
+                    context.memory(|memory| memory.any_popup_open()),
+                    "source-kind click opens the real menu"
+                );
+                // egui 0.29's new popup Area first measures its contents in
+                // an invisible sizing pass and requests the next real paint.
+                let popup = paint(&context, &panel, Vec::new(), 2.5);
+                let archive = settings_text_center(&popup, "Package archive");
+                paint(&context, &panel, settings_click(archive), 3.0);
+            } else {
+                let input = settings_text_center(&confirmation, "directory-A");
+                paint(&context, &panel, settings_click(input), 2.0);
+                paint(
+                    &context,
+                    &panel,
+                    vec![
+                        egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        },
+                        egui::Event::Text("directory-B".into()),
+                    ],
+                    3.0,
+                );
+            }
+            assert!(
+                context
+                    .data(|data| data.get_temp::<(u64, Request)>(egui::Id::new("package-confirm")))
+                    .is_none(),
+                "editing the visible target must retire prior consent"
+            );
+            let edited = paint(&context, &panel, Vec::new(), 4.0);
+            let install = settings_text_center(&edited, "Install…");
+            let reconfirm = paint(&context, &panel, settings_click(install), 5.0);
+            let (kind, source) = if change_kind {
+                (SourceKind::Archive, "directory-A")
+            } else {
+                (SourceKind::Directory, "directory-B")
+            };
+            settings_text_center(&reconfirm, &format!("Install from {}: {source}", kind.label()));
+            let confirm = settings_text_center(&reconfirm, "Confirm operation");
+            let (_, commands) = paint_commands(&context, &panel, settings_click(confirm), 6.0);
+            assert!(commands.iter().any(|command| matches!(
+                command,
+                UiCommand::ManageSettings(Request::InstallFrom { kind: actual_kind, source: actual_source })
+                    if *actual_kind == kind && actual_source == source
+            )));
+        }
+    }
+
+    #[test]
+    fn url_confirmation_does_not_repeat_credentials_but_binds_the_exact_source() {
+        let context = egui::Context::default();
+        let panel = Panel {
+            view: Some(ViewId(99)),
+            category: Category::Plugins,
+            ..Default::default()
+        };
+        // Initial source data belongs to the entered view, not its retired
+        // predecessor. The first production paint establishes that lifetime.
+        paint(&context, &panel, Vec::new(), 0.0);
+        let source_id = egui::Id::new("package-source");
+        context.data_mut(|data| {
+            data.insert_temp(source_id.with("kind"), SourceKind::Url);
+            data.insert_temp(source_id, String::from("https://example.test/old"));
+        });
+        let initial = paint(&context, &panel, Vec::new(), 0.5);
+        let input = settings_text_center(&initial, "https://example.test/old");
+        paint(&context, &panel, settings_click(input), 1.0);
+        let source = "https://user:CREDENTIAL-CANARY@example.test/p?token=QUERY-CANARY#FRAGMENT-CANARY";
+        let entered = paint(
+            &context,
+            &panel,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Text(source.into()),
+            ],
+            2.0,
+        );
+        let install = settings_text_center(&entered, "Install…");
+        let confirmation = paint(&context, &panel, settings_click(install), 3.0);
+        // Inspect only the confirmation copy. The editable source field
+        // intentionally retains the URL the operator entered.
+        let label = confirmation
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().starts_with("Install from") => {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .expect("confirmation identity");
+        assert_eq!(label, "Install from the HTTPS package URL entered above");
+        assert!(!label.contains("CANARY"));
+        let confirm = settings_text_center(&confirmation, "Confirm operation");
+        let (_, commands) = paint_commands(&context, &panel, settings_click(confirm), 4.0);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            UiCommand::ManageSettings(Request::InstallFrom { kind: SourceKind::Url, source: actual })
+                if actual == source
+        )));
+    }
+
     fn private_test_panel() -> Panel {
         Panel {
             view: Some(ViewId(96)),

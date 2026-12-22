@@ -53,6 +53,7 @@ pub mod command_preferences;
 mod discovery;
 mod layer;
 mod persistence;
+mod privacy;
 mod publisher;
 mod remote_catalog;
 mod snapshot;
@@ -62,7 +63,10 @@ mod watch;
 
 use std::path::PathBuf;
 
-pub use discovery::{discover_plugin_schemas, DiscoveredSchema, SchemaProblem};
+pub use discovery::{
+    discover_package_schema, discover_plugin_schemas, read_package_schema_source, DiscoveredSchema,
+    PackageSchemaSource, SchemaProblem,
+};
 pub use layer::{ConfigLayer, LAYER_COUNT};
 pub use persistence::ConfigRevision;
 pub use publisher::ConfigurationPublisher;
@@ -86,6 +90,9 @@ pub use watch::ConfigSourceWatch;
 /// layer is that the answer is always a single path.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// Host-only privacy state is unusable; never discard its retained history.
+    #[error("configuration privacy unavailable at {path}: {reason}")]
+    Privacy { path: PathBuf, reason: &'static str },
     /// A source changed since the caller's snapshot; the draft was not written.
     #[error("configuration changed; reload and explicitly rebase the draft")]
     Conflict,

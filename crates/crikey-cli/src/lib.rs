@@ -281,6 +281,19 @@ fn run_launcher(args: &[String], surface: LaunchSurface) -> ExitCode {
     }
 }
 
+/// Without validated configuration there is no authority to start a third-party
+/// worker. This is separate from crash-recovery safe mode and its journal.
+fn launcher_plugin_roots(
+    mode: &StartupMode,
+    configuration_available: bool,
+    roots: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    if configuration_available {
+        admitted_plugin_roots(mode, roots)
+    } else {
+        Vec::new()
+    }
+}
 fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // Both of these come before any window, GPU or provider exists, and that
     // order is load-bearing. The launcher lock decides whether this process may
@@ -313,9 +326,9 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // Loading it a second time somewhere else would be two sources of truth
     // separated by a few milliseconds.
     //
-    // A configuration that cannot be read is reported and the launch continues on
-    // built-in defaults. Refusing the launch would let an unreadable file cost
-    // the operator their launcher, and silently disabling everything would be
+    // An unavailable configuration cannot authorize third-party admission,
+    // including its configured-disabled policy. Keep the launcher/builtins
+    // reachable without starting any third-party runtime on an empty fallback.
     let mut configuration = match LauncherConfiguration::load(&directories, overrides) {
         Ok(configuration) => Some(configuration),
         Err(message) => {
@@ -327,6 +340,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     // same layered store `crikey plugin disable` writes, and consulted at
     // discovery rather than after loading: the only proof a disabled plugin did
     // not run is that no provider ever started a worker for it.
+    // None's empty set is never admission authority: launcher_plugin_roots
+    // supplies no third-party roots at all when configuration is unavailable.
     let disabled = configuration
         .as_ref()
         .map(|configuration| DisabledPlugins::from_ids(configuration.store.disabled_plugins()))
@@ -496,7 +511,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let legacy_cache_root = legacy_cache_root()?;
     let mut legacy_provider = LegacyProvider::load(
         &mut legacy_pipeline,
-        &admitted_plugin_roots(&startup_mode, &legacy_roots),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &legacy_roots),
         legacy_cache_root,
         crikey_app::LegacyDirectories {
             user_config: Some(directories.config_dir().to_path_buf()),
@@ -562,7 +577,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let cache_root = modern_cache_root()?;
     let mut modern_provider = ModernProvider::load(
         &mut modern_pipeline,
-        &admitted_plugin_roots(&startup_mode, &modern_roots),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &modern_roots),
         modern_index_root(),
         cache_root,
         &disabled,
@@ -579,6 +594,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     for (plugin, persist) in modern_provider.catalog_declarations() {
         search.set_catalog_persistence(&plugin, persist);
     }
+    let mut admitted_configuration_packages = modern_provider.take_configuration_packages();
     let modern_plugins = modern_provider.plugins().to_vec();
     for plugin in modern_plugins {
         if let Err(error) = modern_provider.request_catalog_build(&plugin, 1, crikey_core::Generation::ZERO) {
@@ -605,7 +621,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let mut native_pipeline = QueryPipeline::new(pipeline_bounds);
     let mut native_provider = NativeProvider::load(
         &mut native_pipeline,
-        &admitted_plugin_roots(&startup_mode, &native_roots),
+        &launcher_plugin_roots(&startup_mode, configuration.is_some(), &native_roots),
         &disabled,
     );
     if let Some(configuration) = configuration.as_ref() {
@@ -620,6 +636,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     for (plugin, persist) in native_provider.catalog_declarations() {
         search.set_catalog_persistence(&plugin, persist);
     }
+    admitted_configuration_packages.extend(native_provider.take_configuration_packages());
     let native_plugins = native_provider.plugins().to_vec();
     for plugin in native_plugins {
         if let Err(error) = native_provider.request_catalog_build(&plugin, 1, crikey_core::Generation::ZERO) {
@@ -789,7 +806,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
         directories.clone(),
         overrides.to_vec(),
         Some(administrator_policy_path(DirectoryConvention::current())),
-        package_roots.iter().map(|(_, path)| path.clone()).collect(),
+        (
+            resident_schema_roots(&directories, &modern_roots, &native_roots),
+            admitted_configuration_packages,
+        ),
         move || {
             let _ = preference_wake.request_action_completion();
         },
@@ -837,22 +857,19 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
         }),
     );
     let jobs_wake = render_handle.clone();
-    let mut package_jobs = Some(
-        crikey_app::package_jobs::PackageJobs::new(
-            directories.clone(),
-            package_roots,
-            Some(crikey_app::package_jobs::ResidentPackageAccess::new(
-                Arc::clone(&launcher_lock),
-                package_owner.clone(),
-            )),
-            preference_worker.package_configuration(),
-            Arc::new(move || {
-                let _ = jobs_wake.request_action_completion();
-            }),
-        )
-        .map_err(|_| "Package worker could not start".to_owned())?,
-    );
     let mut settings_management = settings::Management::new();
+    let mut package_jobs = settings_management.package_worker(crikey_app::package_jobs::PackageJobs::new(
+        directories.clone(),
+        package_roots,
+        Some(crikey_app::package_jobs::ResidentPackageAccess::new(
+            Arc::clone(&launcher_lock),
+            package_owner.clone(),
+        )),
+        preference_worker.package_configuration(),
+        Arc::new(move || {
+            let _ = jobs_wake.request_action_completion();
+        }),
+    ));
     let mut settings_revision = configuration
         .as_ref()
         .map(|configuration| configuration.store.revision());
@@ -939,7 +956,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 view_model.close_page();
                 search.close_page();
                 web_page.close("package mutation closes all plugin pages");
-                failed |= search.revoke_runtime_owners(&runtime_owners).is_err();
+                failed |= settings::retire_package_commands(&mut search, &preference_worker, &hotkeys, &runtime_owners).is_err();
                 command_projection_dirty = true;
                 let mut bundle = package_owner.request_stop(epoch, web_page.request_shutdown(epoch));
                 bundle.failed |= failed;
@@ -992,15 +1009,7 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             let mut page_failure_status = None;
             while let Some(completion) = preference_worker.take() {
-                hotkey_authoritative = matches!(
-                    completion.state,
-                    command_preferences::CompletionState::Authoritative
-                );
-                if !hotkey_authoritative {
-                    settings_management.configuration_unavailable(
-                        completion.state == command_preferences::CompletionState::SchemaUnavailable,
-                    );
-                }
+                hotkey_authoritative = settings_management.observe_configuration_authority(completion.state);
                 if let Some(outcome) = completion.command_edit {
                     view_model.command_edit_completed(outcome);
                 }
@@ -1894,8 +1903,8 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                 }
                 match effect {
                     Some(UiEffect::ManageSettings(request)) => {
-                        if let (Some((view, crikey_ui::ViewKind::Settings)), Some(jobs)) = (view_model.view(), package_jobs.as_ref()) {
-                            settings_management.request(request, view, &preference_worker, jobs);
+                        if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
+                            settings_management.request(request, view, &preference_worker, package_jobs.as_ref());
                         }
                     }
                     Some(UiEffect::OpenStandardLink { owner, context, url }) => {
@@ -2577,19 +2586,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
                     view_model.close_page();
                     search.close_page();
                     let bundle = package_owner.request_stop(epoch, web_page.request_shutdown(epoch));
-                    if let Some(mut jobs) = package_jobs.take() {
-                        let done = shutdown_done.clone();
-                        let wake = render_handle.clone();
-                        let lock = Arc::clone(&launcher_lock);
-                        shutdown_worker = Some(std::thread::spawn(move || {
-                            let jobs_result = jobs.shutdown();
-                            let stop_result = bundle.settle();
-                            drop(jobs);
-                            drop(lock);
-                            let _ = done.send(if jobs_result.is_ok() && stop_result.is_ok() { Ok(()) } else { Err(()) });
-                            let _ = wake.request_action_completion();
-                        }));
-                    }
+                    let jobs = package_jobs.take();
+                    let done = shutdown_done.clone();
+                    let wake = render_handle.clone();
+                    let lock = Arc::clone(&launcher_lock);
+                    shutdown_worker = Some(settings::spawn_package_shutdown(jobs, bundle, lock, done, move || {
+                        let _ = wake.request_action_completion();
+                    }));
                 } else {
                     view_model.set_navigation_notice("Shutdown epoch exhausted; plugin mutation unavailable".into());
                 }
@@ -2699,13 +2702,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             if let Some((view, crikey_ui::ViewKind::Settings)) = view_model.view() {
                 let entering = settings_management.panel.view != Some(view);
-                let routed = package_jobs.is_some() && settings_management.route_focus(view, view_model.settings_focus(), &preference_worker);
-                if entering && package_jobs.is_some() {
+                let routed = settings_management.route_focus(view, view_model.settings_focus(), &preference_worker);
+                if entering {
                     if !routed {
                         settings_management.search(view, command_preferences::SettingsOperation::Search { text: String::new() }, &preference_worker, None);
                     }
                     if let Some(jobs) = package_jobs.as_ref() {
-                        settings_management.request(crikey_ui::settings_management::Request::Packages, view, &preference_worker, jobs);
+                        settings_management.request(crikey_ui::settings_management::Request::Packages, view, &preference_worker, Some(jobs));
                     }
                 }
             }
@@ -3303,7 +3306,7 @@ impl LauncherConfiguration {
         let mut store =
             ConfigStore::load_with_overrides(directories, Some(policy.as_path()), session_overrides)
                 .map_err(|_| "cannot load the configuration".to_owned())?;
-        let problems = config_commands::register_schemas(&mut store, directories);
+        let problems = config_commands::register_schemas(&mut store, directories)?;
         if !problems.is_empty() {
             eprintln!(
                 "crikey: {} plugin configuration schema declaration(s) unavailable",
@@ -3439,6 +3442,23 @@ fn publish_configuration(
 ) {
     modern.publish_configuration(state.clone());
     native.publish_configuration(state);
+}
+
+/// Resident rescans retain absent managed roots: installing later creates them.
+fn resident_schema_roots(
+    directories: &StandardDirectories,
+    modern: &[std::path::PathBuf],
+    native: &[std::path::PathBuf],
+) -> Vec<(PluginKind, std::path::PathBuf)> {
+    let mut roots = Vec::new();
+    for (kind, configured) in [(PluginKind::Modern, modern), (PluginKind::Native, native)] {
+        roots.extend(configured.iter().cloned().map(|root| (kind, root)));
+        let managed = directories.plugin_dir(kind);
+        if !configured.contains(&managed) {
+            roots.push((kind, managed));
+        }
+    }
+    roots
 }
 
 /// Every root a provider scans for `kind`: the operator's `CRIKEY_*_ROOTS`
@@ -4957,6 +4977,9 @@ fn apply_native_command(
     }
     model.apply(command)
 }
+
+#[cfg(test)]
+mod native_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -7115,6 +7138,144 @@ mod tests {
             create_private_dir(&link).is_err(),
             "a trust-root helper must not follow a symlink to another directory"
         );
+    }
+
+    #[test]
+    fn invalid_privacy_state_cannot_start_configured_disabled_eager_providers() {
+        use crikey_app::PipelineConfig;
+        use crikey_platform::{DirectoryConvention, DirectoryEnvironment};
+        let scratch = Scratch::new("privacy-eager-admission");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, scratch.path.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let native_root = directories.plugin_dir(PluginKind::Native);
+        let modern_root = directories.plugin_dir(PluginKind::Modern);
+        let native = native_root.join("disabled-eager");
+        let modern = modern_root.join("disabled-eager");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(&modern).unwrap();
+        let executable = native_fixture::native_conformance_binary()
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        std::fs::write(native.join("crikey.toml"), format!(
+            "manifest-version = 1\n[plugin]\nid = \"disabled-eager\"\nname = \"Disabled native\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[performance]\nstartup = \"eager\"\n"
+        )).unwrap();
+        std::fs::write(native.join("conformance-mode"), "echo").unwrap();
+        std::fs::write(modern.join("crikey.toml"),
+            "manifest-version = 1\n[plugin]\nid = \"disabled-eager\"\nname = \"Disabled modern\"\nversion = \"1.0.0\"\nruntime = \"python\"\nentrypoint = \"preview_plugin:WithoutPreview\"\n[performance]\nstartup = \"eager\"\n[python]\nrequires-python = \">=3.12\"\n").unwrap();
+        std::fs::write(
+            modern.join("preview_plugin.py"),
+            include_str!("../../../compatibility/test-plugins/modern-preview/preview_plugin.py"),
+        )
+        .unwrap();
+        std::fs::write(directories.config_dir().join("config.toml"),
+            "[plugins.native.disabled-eager]\nenabled = false\n[plugins.modern.disabled-eager]\nenabled = false\n").unwrap();
+        // This valid pre-fault read is only the disabled-policy control; it is
+        // never reused as fallback configuration after privacy becomes invalid.
+        let disabled = DisabledPlugins::from_ids(
+            ConfigStore::load_with_policy(&directories, None)
+                .expect("valid disabled configuration")
+                .disabled_plugins(),
+        );
+        let native_id = PluginId("native.disabled-eager".into());
+        let modern_id = PluginId("modern.disabled-eager".into());
+        // Positive controls: these exact eager packages really reach successful
+        // worker initialization when admitted without the disabled policy.
+        let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut native_control = NativeProvider::load(
+            &mut native_pipeline,
+            &launcher_plugin_roots(&StartupMode::Normal, true, &[native_root.clone()]),
+            &DisabledPlugins::default(),
+        );
+        assert_eq!(
+            native_control.plugins(),
+            &[native_id.clone()],
+            "{:?}",
+            native_control.unavailable()
+        );
+        native_control.shutdown(0);
+        let mut modern_pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut modern_control = ModernProvider::load(
+            &mut modern_pipeline,
+            &launcher_plugin_roots(&StartupMode::Normal, true, &[modern_root.clone()]),
+            None,
+            scratch.path.join("modern-control-cache"),
+            &DisabledPlugins::default(),
+        );
+        assert_eq!(
+            modern_control.plugins(),
+            &[modern_id.clone()],
+            "{:?}",
+            modern_control.unavailable()
+        );
+        modern_control.shutdown(0);
+        let mut native_disabled = NativeProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &[native_root.clone()],
+            &disabled,
+        );
+        assert!(native_disabled.plugins().is_empty());
+        assert!(native_disabled
+            .unavailable()
+            .iter()
+            .any(|entry| entry.plugin.as_ref() == Some(&native_id)
+                && entry.reason == crikey_app::DISABLED_BY_CONFIGURATION));
+        native_disabled.shutdown(0);
+        let mut modern_disabled = ModernProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &[modern_root.clone()],
+            None,
+            scratch.path.join("modern-disabled-cache"),
+            &disabled,
+        );
+        assert!(modern_disabled.plugins().is_empty());
+        assert!(modern_disabled
+            .unavailable()
+            .iter()
+            .any(|entry| entry.plugin.as_ref() == Some(&modern_id)
+                && entry.reason == crikey_app::DISABLED_BY_CONFIGURATION));
+        modern_disabled.shutdown(0);
+        std::fs::write(
+            directories.config_dir().join(".configuration-privacy.json"),
+            r#"{"version":"eager-privacy-canary"}"#,
+        )
+        .unwrap();
+        let unavailable = LauncherConfiguration::load(&directories, &[]).ok();
+        assert!(unavailable.is_none());
+        let mut native_refused = NativeProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &launcher_plugin_roots(&StartupMode::Normal, unavailable.is_some(), &[native_root]),
+            &DisabledPlugins::default(),
+        );
+        let mut modern_refused = ModernProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &launcher_plugin_roots(&StartupMode::Normal, unavailable.is_some(), &[modern_root]),
+            None,
+            scratch.path.join("modern-refused-cache"),
+            &DisabledPlugins::default(),
+        );
+        assert!(
+            native_refused.plugins().is_empty() && native_refused.unavailable().is_empty(),
+            "unavailable policy must refuse discovery, not start a disabled native worker"
+        );
+        assert!(
+            modern_refused.plugins().is_empty() && modern_refused.unavailable().is_empty(),
+            "unavailable policy must refuse discovery, not start a disabled modern worker"
+        );
+        native_refused.shutdown(0);
+        modern_refused.shutdown(0);
     }
 
     /// A launch in progress whose journal already carries one failure short of

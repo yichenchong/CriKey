@@ -719,13 +719,61 @@ fn install_source(
     let mut installer = PluginInstaller::new(directories).with_signature_policy(policy);
     // Nothing to stop: this process is not the launcher, and a live launcher is
     // refused by the installer's exclusive lock rather than asked to quit.
-    match installer.install(source, &mut |_| Ok(())) {
+    match installer.install(source, &mut |id| protect_package_configuration(directories, id)) {
         Ok(installed) => {
             print_installed(&installed, "installed");
             ExitCode::from(EX_OK)
         }
         Err(error) => fail(&format!("installation failed: {error}")),
     }
+}
+
+/// Called while the existing package lock excludes another package swap.
+/// Failure preserves disk packages rather than discarding private provenance.
+fn protect_package_configuration(
+    directories: &StandardDirectories,
+    id: &str,
+) -> Result<(), crikey_package_manager::PackageError> {
+    let preserve = || -> Result<(), ()> {
+        let mut config = ConfigStore::load(directories).map_err(|_| ())?;
+        // Preserve the actual managed artifacts being displaced even if an
+        // operator root shadows their ID in ordinary declaration discovery.
+        for kind in [PluginKind::Modern, PluginKind::Native] {
+            let path = directories.plugin_dir(kind).join(id);
+            if let Some((plugin, source)) =
+                crikey_config::read_package_schema_source(&path).map_err(|_| ())?
+            {
+                if plugin.0 != format!("{}.{}", kind.directory_name(), id) {
+                    return Err(());
+                }
+                if let Some(section) = source.configuration {
+                    let owner = crikey_config::DiscoveredSchema {
+                        plugin,
+                        package: source.package,
+                        section,
+                    };
+                    if config
+                        .register_discovered_schema(&owner)
+                        .iter()
+                        .any(|error| !matches!(error, crikey_config::ConfigError::Schema { .. }))
+                    {
+                        return Err(());
+                    }
+                }
+            } else if path.join("crikey.toml").exists() {
+                return Err(());
+            }
+        }
+        // Do not inspect the installer's uncommitted staging directory as a
+        // current schema. Only the exact existing artifacts above can add
+        // private history before this swap.
+        config.persist_privacy().map_err(|_| ())
+    };
+    preserve().map_err(|()| {
+        crikey_package_manager::PackageError::Install(
+            "Configuration privacy could not be preserved; no package was replaced".into(),
+        )
+    })
 }
 
 /// Whether `value` is shaped like a plugin id rather than a path.
@@ -771,8 +819,15 @@ fn remove(args: &[String]) -> ExitCode {
     let id = installed.id.clone();
     let kind = installed.kind;
 
+    let lock = match crikey_package_manager::LauncherLock::acquire(&directories) {
+        Ok(lock) => lock,
+        Err(error) => return fail(&format!("removal failed: {error}")),
+    };
+    if let Err(error) = protect_package_configuration(&directories, &id) {
+        return fail(&format!("removal failed: {error}"));
+    }
     let mut installer = PluginInstaller::new(&directories);
-    match installer.remove(kind, &id) {
+    match installer.remove_under_owned_lock(&lock, kind, &id) {
         Ok(removed) => {
             print_installed(&removed, "removed");
             ExitCode::from(EX_OK)

@@ -948,6 +948,7 @@ impl SearchService {
     pub fn revoke_runtime_owners(&mut self, owners: &[PluginId]) -> Result<(), RegistryError> {
         for owner in owners {
             self.set_command_owner_enabled(owner, false)?;
+            self.withdraw_command_catalog(owner)?;
             self.catalog.invalidate(owner);
             self.owners.retain(|current| current != owner);
             self.results.retain(|hit| &hit.item.plugin_id != owner);

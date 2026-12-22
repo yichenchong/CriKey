@@ -43,6 +43,63 @@ The precedence is built-in defaults, administrator policy, user-global,
 profile, plugin defaults, user-plugin settings, then this-session overrides.
 Legacy packages retain their legacy configuration syntax.
 
+CriKey keeps host-only privacy history in `.configuration-privacy.json` beside
+`config.toml`. Keep this file when backing up or restoring configuration; do
+not copy it into a plugin directory or edit it by hand. Its version-1 JSON
+`fields` map contains canonical setting names, sticky `was_private` flags and
+optional `public_sha256` witnesses (32-byte arrays) paired with a `public_source`
+of `user-global` or `plugin-user`. The SHA-256 witness authorizes only the last
+explicitly saved public value in that canonical file and setting cell—not the
+same bytes in another profile, sibling file, alias cell, session override or
+default. No credentials or other raw setting values are recorded. It is not sent
+to plugins. On Unix it is written with mode 0600.
+
+Once private history is recorded, an upgrade, removal or reinstall cannot make
+a retained credential public merely by declaring the same field public. It stays
+masked and omitted from Settings search, including after a restart. New fields
+remain configurable. A checked edit under a current public declaration can
+authorize an explicitly supplied **new** value only at that checked canonical
+write source, never matching credentials at another origin. Re-saving private
+bytes retained by the checked inputs does not grant new authorization. A
+configuration-only restore or external value change that does not match both
+the value and its authorized canonical source remains private. Higher-priority
+layers may still shadow a saved public edit. Switching profiles later does not
+authorize an old profile credential just because its bytes match a public value
+saved elsewhere. Unrelated writes to a legitimate canonical cell preserve
+authorization. If a value was moved into an alias, later unrelated saves cannot
+make it public again by rewriting that alias into canonical form. Saving the
+same currently private alias value does not reuse an old authorization.
+
+Initial migration records fields that the currently owned schema declares
+secret; ordinary never-private public fields retain their existing visibility
+and editing behavior and need no metadata file. Credentials are not deleted.
+Current secret declarations and recorded history also apply to session
+overrides. For a historically private field now declared public, save a new
+value through Settings to authorize that exact public value.
+
+Keep privacy metadata with configuration backups. A running authority that
+knows private history refuses a missing or weakened history file rather than
+replacing it with an empty one. Initial legacy absence is different: CriKey
+cannot reconstruct a secret classification discarded before it ever observed
+it, or recover lost history from a new public declaration after the metadata
+itself was discarded. Restore the matching privacy backup instead of deleting
+this file to resolve an error.
+An older digest without `public_source` retains its private-history marker but
+does not authorize public display: its original write source cannot be proved.
+A fresh checked public value can establish source-bound authorization.
+
+Malformed, unreadable or over-capacity privacy state refuses configuration
+authority instead of dropping history. Privacy markers are persisted before
+package/schema replacement or value persistence; a public authorization is
+persisted only after its checked value. If that later step fails, the value may
+already be saved but remains masked, and the operation reports saved-but-reload
+failure. If configuration cannot be validated at startup, the launcher and
+built-in commands remain reachable, but no third-party runtime is admitted:
+an unavailable disabled-plugin policy is not permission to start plugins.
+Restart after repairing configuration/privacy state to load them. Configuration
+or package management may remain unavailable until repaired. The file is limited
+to 1 MiB and 10,000 canonical plugin-field keys.
+
 Inspect the effective settings without starting plugins:
 
 ```sh

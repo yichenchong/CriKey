@@ -750,6 +750,7 @@ pub struct ModernUnavailable {
 #[derive(Debug, Clone)]
 struct LoadedPlugin {
     plugin: PluginId,
+    configuration: Option<crikey_config::PackageSchemaSource>,
     key: WorkerKey,
     /// The installed package directory, never a path supplied by plugin output.
     package_dir: PathBuf,
@@ -2006,6 +2007,11 @@ impl ModernProvider {
         self.plugins.push(plugin.clone());
         self.loaded.push(LoadedPlugin {
             plugin,
+            configuration: Some(crikey_config::PackageSchemaSource {
+                package: dir.to_owned(),
+                manifest: text,
+                configuration: Some(manifest.configuration),
+            }),
             key,
             package_dir: dir.to_owned(),
             interpreter,
@@ -2135,6 +2141,22 @@ impl ModernProvider {
             .map(|loaded| (loaded.plugin.clone(), loaded.permissions.clone()))
             .collect()
     }
+    /// Transfers exact admitted manifest provenance once, before driver startup.
+    pub fn take_configuration_packages(&mut self) -> BTreeMap<PluginId, crikey_config::PackageSchemaSource> {
+        self.loaded
+            .iter_mut()
+            .map(|loaded| {
+                (
+                    loaded.plugin.clone(),
+                    loaded
+                        .configuration
+                        .take()
+                        .expect("configuration provenance transferred once"),
+                )
+            })
+            .collect()
+    }
+
     /// The modern plugins that loaded and are being served through the pipeline.
     pub fn plugins(&self) -> &[PluginId] {
         &self.plugins
