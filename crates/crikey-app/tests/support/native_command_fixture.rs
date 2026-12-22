@@ -107,6 +107,8 @@ impl Plugin for Worker {
         }
         if self.mode == "handoff" {
             item.metadata.insert("crikey.preview".into(), "deferred".into());
+        }
+        if self.mode == "handoff" || self.mode == "soft-fail" {
             item.argument_policy = crikey_core::ArgumentPolicy::Required;
         }
         // Even a catalog item's claimed namespace is not command owner authority.
@@ -123,8 +125,9 @@ impl Plugin for Worker {
         if self.mode == "deadline" { std::thread::sleep(std::time::Duration::from_secs(2)); }
         if self.mode == "error" { return Err(CoreError::Invalid("declaration callback refused".into())); }
         if self.mode == "cancelled" { return Ok(PluginCommands::Cancelled); }
-        if self.mode.starts_with("repeated") {
-            let commands = (0..128).map(|index| {
+        if self.mode.starts_with("repeated") || self.mode == "capacity" {
+            let count = if self.mode == "capacity" { 6000 } else { 128 };
+            let commands = (0..count).map(|index| {
                 let mut command = CommandBuilder::new(
                     format!("repeat-{index}"), format!("Repeated {index}"), "installed"
                 ).build()?;
@@ -137,14 +140,27 @@ impl Plugin for Worker {
         let mut command = CommandBuilder::new("crikey.host", std::process::id().to_string(), item).build()?;
         if self.mode == "bad-action" { command.action_id = Some(crikey_core::ActionId("absent".into())); }
         if self.mode == "action" || self.mode == "host-action" { command.action_id = Some(crikey_core::ActionId("alternate".into())); }
-        if self.mode == "bad-arguments" { command.argument_policy = crikey_core::ArgumentPolicy::Required; }
+        if self.mode == "bad-arguments" || self.mode == "soft-fail" {
+            command.argument_policy = crikey_core::ArgumentPolicy::Required;
+        }
         if self.mode == "handoff" {
             command.argument_policy = crikey_core::ArgumentPolicy::Required;
             command.action_id = Some(crikey_core::ActionId("alternate".into()));
         }
         Ok(PluginCommands::Declarations(vec![command]))
     }
-    fn suggest(&mut self, _: Query, _: &dyn PluginContext, sink: &mut dyn SuggestionSink) -> Result<()> {
+    fn suggest(&mut self, query: Query, _: &dyn PluginContext, sink: &mut dyn SuggestionSink) -> Result<()> {
+        if self.mode == "soft-fail" {
+            use std::io::Write;
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open("queries")
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            writeln!(log, "{}:{}", query.text, std::process::id())
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            if query.text == "failed-request" {
+                return Err(CoreError::Invalid("recoverable guest suggestion failure".into()));
+            }
+            return sink.finish();
+        }
         sink.emit_batch(vec![ItemBuilder::new("suggestion-only", std::process::id().to_string()).build()])?;
         sink.finish()
     }
@@ -201,6 +217,13 @@ fn wait_for<T>(mut observe: impl FnMut() -> Option<T>) -> T {
 }
 
 fn setup(mode: &str) -> (Scratch, QueryPipeline, NativeProvider, PluginId) {
+    setup_with_collection_window(mode, Duration::from_secs(5))
+}
+
+fn setup_with_collection_window(
+    mode: &str,
+    collection_window: Duration,
+) -> (Scratch, QueryPipeline, NativeProvider, PluginId) {
     let scratch = Scratch::new();
     let package = scratch.0.join("commands");
     fs::create_dir_all(&package).unwrap();
@@ -229,7 +252,7 @@ max-catalog-tasks = 2
     let provider = NativeProvider::load_with_collection_window(
         &mut pipeline,
         &[scratch.0.clone()],
-        Duration::from_secs(5),
+        collection_window,
         &DisabledPlugins::default(),
     );
     let owner = PluginId("native.commands".into());
@@ -249,11 +272,4 @@ fn snapshot(provider: &NativeProvider, owner: &PluginId) -> Arc<NativeCommandSna
     provider
         .command_snapshot(owner)
         .expect("terminal catalog work publishes declaration status")
-}
-fn assert_catalog(result: CatalogBuildResult) -> String {
-    let CatalogBuildResult::Complete(build) = result else {
-        panic!("ordinary catalog was discarded: {result:?}");
-    };
-    assert_eq!(build.items.len(), 1);
-    build.items[0].label.clone()
 }

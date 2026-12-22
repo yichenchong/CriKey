@@ -39,7 +39,23 @@ pub(crate) fn apply_navigation_preferences(
     history: &mut crikey_app::QueryHistoryStore,
 ) {
     model.set_resume_delay(crikey_app::launcher_settings::configured_resume_delay(store));
-    let mode = crikey_app::launcher_settings::configured_query_history(store);
+    // A failed startup load is not an authoritative opt-out. Keep the
+    // provisional session private without reconciling (or deleting) saved data.
+    let Some(store) = store else {
+        return;
+    };
+    let mode = match store.get("launcher.query-history") {
+        Some("off") => crikey_app::QueryHistoryMode::Off,
+        Some("persistent") => crikey_app::QueryHistoryMode::Persistent,
+        None | Some("session") => crikey_app::QueryHistoryMode::Session,
+        Some(_) => {
+            let message =
+                "Query history preference failed: launcher.query-history must be off, session, or persistent";
+            eprintln!("crikey: {message}");
+            model.set_navigation_notice(message.to_owned());
+            return;
+        }
+    };
     if mode == crikey_app::QueryHistoryMode::Off {
         model.set_query_recall(Vec::new());
     }
@@ -3217,6 +3233,10 @@ mod tests {
         }
 
         fn store(&self) -> ConfigStore {
+            ConfigStore::load_with_policy(&self.directories(), None).expect("an empty tree loads")
+        }
+
+        fn directories(&self) -> StandardDirectories {
             // Every variable any convention consults, pinned to one scratch
             // directory: the Windows base is resolved from `APPDATA` and
             // `LOCALAPPDATA` before the `CRIKEY_*_DIR` overrides are applied,
@@ -3239,9 +3259,8 @@ mod tests {
             // `C:\...` on Windows, which the XDG rule rightly refuses as not
             // absolute, and the fixture would fail for a reason that has
             // nothing to do with settings.
-            let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment)
-                .expect("every directory is pinned by an override");
-            ConfigStore::load_with_policy(&directories, None).expect("an empty tree loads")
+            StandardDirectories::resolve(DirectoryConvention::current(), &environment)
+                .expect("every directory is pinned by an override")
         }
     }
 
@@ -3279,6 +3298,87 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_startup_configuration_preserves_durable_recall_until_authoritative_opt_in() {
+        use crikey_app::{QueryHistoryMode, QueryHistoryStore};
+        use std::{fs, time::Duration};
+
+        for failure in ["malformed", "unreadable", "invalid-mode"] {
+            let home = ConfigDir::new(failure);
+            let directories = home.directories();
+            let config = home.root.join("config.toml");
+            let path = home.root.join("query-history.json");
+            let expiry = Duration::from_secs(600);
+            fs::write(&config, "[launcher]\nquery-history = \"persistent\"\n").unwrap();
+            let loaded = ConfigStore::load_with_policy(&directories, None).unwrap();
+            let mut model = LauncherViewModel::new();
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                apply_navigation_preferences(Some(&loaded), &mut model, &mut history);
+                assert_eq!(history.mode(), QueryHistoryMode::Persistent);
+                history.record_submitted("durable private query").unwrap();
+            }
+            let saved = fs::read(&path).unwrap();
+            if failure == "malformed" {
+                fs::write(&config, "[launcher\n").unwrap();
+            } else if failure == "invalid-mode" {
+                fs::write(&config, "[launcher]\nquery-history = \"persisent\"\n").unwrap();
+            } else {
+                // A directory cannot be read as a config file even under root;
+                // chmod-based unreadability would not be a portable regression.
+                fs::remove_file(&config).unwrap();
+                fs::create_dir(&config).unwrap();
+            }
+            let failed = ConfigStore::load_with_policy(&directories, None).ok();
+            assert_eq!(failed.is_some(), failure == "invalid-mode");
+            let mut history = QueryHistoryStore::new(&path, expiry);
+            {
+                apply_navigation_preferences(failed.as_ref(), &mut model, &mut history);
+                assert_eq!(history.mode(), QueryHistoryMode::Session);
+                assert!(
+                    history.snapshot().is_empty(),
+                    "failed load grants no durable read"
+                );
+                history.record_submitted("provisional private query").unwrap();
+                assert_eq!(history.snapshot(), ["provisional private query"]);
+                assert_eq!(fs::read(&path).unwrap(), saved);
+            }
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            if failure == "unreadable" {
+                fs::remove_dir(&config).unwrap();
+            }
+            fs::write(&config, "[launcher]\nquery-history = \"persistent\"\n").unwrap();
+            let recovered = ConfigStore::load_with_policy(&directories, None).unwrap();
+            apply_navigation_preferences(Some(&recovered), &mut model, &mut history);
+            assert_eq!(
+                history.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            drop(history);
+            let mut restarted = QueryHistoryStore::new(&path, expiry);
+            apply_navigation_preferences(Some(&recovered), &mut model, &mut restarted);
+            assert_eq!(
+                restarted.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            let saved = fs::read(&path).unwrap();
+            fs::write(&config, "[launcher]\nquery-history = \"persisent\"\n").unwrap();
+            let invalid = ConfigStore::load_with_policy(&directories, None).unwrap();
+            apply_navigation_preferences(Some(&invalid), &mut model, &mut restarted);
+            assert_eq!(restarted.mode(), QueryHistoryMode::Persistent);
+            assert_eq!(
+                restarted.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            drop(restarted);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                saved,
+                "invalid reload retains last-good behavior"
+            );
+        }
+    }
+
+    #[test]
     fn terminal_invalid_chord_diagnostics_never_include_unknown_or_trailing_components() {
         let directory = ConfigDir::new("navigation-redacted-diagnostics");
         let mut store = directory.store();
@@ -3290,6 +3390,49 @@ mod tests {
             assert!(error.contains("known"), "{error}");
             assert!(!error.contains("PRIVATE_CHORD_CANARY"), "{error}");
             assert_eq!(std::fs::read(store.config_path()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn authoritative_disabled_history_and_explicit_clear_remove_saved_recall() {
+        use crikey_app::{QueryHistoryMode, QueryHistoryStore};
+        use std::{fs, time::Duration};
+
+        for mode in ["session", "off", "default", "clear"] {
+            let home = ConfigDir::new(mode);
+            let config = home.root.join("config.toml");
+            let path = home.root.join("query-history.json");
+            let expiry = Duration::from_secs(600);
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                history.set_mode(QueryHistoryMode::Persistent).unwrap();
+                history.record_submitted("saved private query").unwrap();
+            }
+            let text = if mode == "default" {
+                String::new()
+            } else {
+                format!(
+                    "[launcher]\nquery-history = \"{}\"\n",
+                    if mode == "clear" { "persistent" } else { mode }
+                )
+            };
+            fs::write(&config, text).unwrap();
+            let loaded = ConfigStore::load_with_policy(&home.directories(), None).unwrap();
+            let mut model = LauncherViewModel::new();
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                apply_navigation_preferences(Some(&loaded), &mut model, &mut history);
+                if mode == "clear" {
+                    assert_eq!(history.snapshot(), ["saved private query"]);
+                    history.clear().unwrap();
+                }
+                assert!(history.snapshot().is_empty());
+                assert!(!path.exists());
+                if mode == "off" {
+                    assert!(!history.record_submitted("ignored").unwrap());
+                }
+            }
+            assert!(!path.exists(), "shutdown must not recreate cleared history");
         }
     }
 

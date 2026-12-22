@@ -4136,8 +4136,25 @@ fn wait_group_absent(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
-fn terminate_job_checked(handle: usize) -> bool {
+#[allow(
+    unsafe_code,
+    reason = "signals an owned Windows Job through its retained handle"
+)]
+fn signal_job_termination(handle: usize) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+    }
+    unsafe { TerminateJobObject(handle as *mut c_void, 1) != 0 }
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "single-shot process census on an owned Windows Job handle"
+)]
+fn job_empty(handle: usize) -> Result<bool, String> {
     use std::ffi::c_void;
     #[repr(C)]
     struct Accounting {
@@ -4152,7 +4169,6 @@ fn terminate_job_checked(handle: usize) -> bool {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
         fn QueryInformationJobObject(
             job: *mut c_void,
             class: i32,
@@ -4161,26 +4177,33 @@ fn terminate_job_checked(handle: usize) -> bool {
             returned: *mut u32,
         ) -> i32;
     }
-    if unsafe { TerminateJobObject(handle as *mut c_void, 1) } == 0 {
+    let mut accounting: Accounting = unsafe { std::mem::zeroed() };
+    if unsafe {
+        QueryInformationJobObject(
+            handle as *mut c_void,
+            1,
+            (&mut accounting as *mut Accounting).cast(),
+            std::mem::size_of::<Accounting>() as u32,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err("contained process observation failed".into());
+    }
+    Ok(accounting.active == 0)
+}
+
+#[cfg(windows)]
+fn terminate_job_checked(handle: usize) -> bool {
+    if !signal_job_termination(handle) {
         return false;
     }
     let end = Instant::now() + Duration::from_millis(CHILD_REAP_TIMEOUT_MS);
     loop {
-        let mut accounting: Accounting = unsafe { std::mem::zeroed() };
-        if unsafe {
-            QueryInformationJobObject(
-                handle as *mut c_void,
-                1,
-                (&mut accounting as *mut Accounting).cast(),
-                std::mem::size_of::<Accounting>() as u32,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return false;
-        }
-        if accounting.active == 0 {
-            return true;
+        match job_empty(handle) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
         }
         if Instant::now() >= end {
             return false;
@@ -4808,6 +4831,14 @@ impl ContainedChildJob {
             return Err("contained child exited before resume".into());
         }
         resume_primary_thread(self.pid)
+    }
+
+    /// Requests termination and observes the owned Job once, without sleeping.
+    pub fn poll_terminate(&self) -> Result<bool, String> {
+        if !signal_job_termination(self.job.0) {
+            return Err("contained process termination was not confirmed".into());
+        }
+        job_empty(self.job.0)
     }
 
     pub fn terminate_and_wait(&self) -> Result<(), String> {

@@ -2302,6 +2302,15 @@ where
             return false;
         };
         if let Some(graphics) = self.graphics.as_mut() {
+            if retire_replaced_inline_input(
+                self.frame
+                    .as_ref()
+                    .and_then(|frame| frame.navigation.inline_arguments.as_ref()),
+                frame.navigation.inline_arguments.as_ref(),
+                graphics.egui_state.egui_input_mut(),
+            ) {
+                clear_action_input(&graphics.egui_context);
+            }
             prepare_navigation_focus(&graphics.egui_context, &frame);
             graphics
                 .typed_editor
@@ -6140,6 +6149,31 @@ fn canvas_fill(colors: &theme::Palette, transparent: bool) -> egui::Color32 {
     }
 }
 
+/// Raw events belong to the editor shown when they entered the native queue.
+/// A synchronous host callback can replace it before the next egui pass.
+fn retire_replaced_inline_input(
+    previous: Option<&crate::InlineArguments>,
+    next: Option<&crate::InlineArguments>,
+    input: &mut RawInput,
+) -> bool {
+    let replaced = previous.is_some_and(|previous| {
+        next.is_none_or(|next| {
+            previous.revision != next.revision
+                || previous.view != next.view
+                || previous.generation != next.generation
+                || previous.fingerprint != next.fingerprint
+                || previous.executable != next.executable
+                || previous.source != next.source
+                || previous.view_context != next.view_context
+                || previous.command != next.command
+        })
+    });
+    if replaced {
+        input.events.clear();
+    }
+    replaced
+}
+
 /// Borrows the native editor and its move-only output for one egui pass.
 struct TypedInputPass<'a> {
     editor: &'a mut crate::typed_input::TypedEditor,
@@ -6150,6 +6184,223 @@ struct TypedInputPass<'a> {
 #[cfg(test)]
 mod scope_ingress_tests {
     use super::*;
+
+    #[test]
+    fn queued_password_paste_is_retired_before_replacement_public_command_accepts_input() {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, NonSecretValue, OwnedItem,
+            StructuredValue,
+        };
+        use crikey_core::{CommandRef, Generation, ItemId, PluginId};
+        fn text_position(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, needle)),
+                _ => None,
+            }
+        }
+        let owner = PluginId("typed.shortcuts".into());
+        let schema = |private| {
+            Arc::new(ArgumentSchema {
+                fields: vec![ArgumentField {
+                    id: FieldId("value".into()),
+                    label: "Value".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: if private {
+                        FieldKind::Password {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                        }
+                    } else {
+                        FieldKind::Text {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                            default: None,
+                            multiline: false,
+                        }
+                    },
+                }],
+            })
+        };
+        let executable = |id: &str| ExecutableKey {
+            target: OwnedItem {
+                owner: owner.clone(),
+                item: ItemId(id.into()),
+            },
+            action: None,
+        };
+        let source = crate::PublicationIdentity::Catalog {
+            instance: 1,
+            generation: Generation::ZERO,
+            producer: 7,
+            publication: 1,
+        };
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.begin_generation(Generation::from_raw(1));
+        assert!(state.open_inline_arguments(
+            1,
+            executable("private"),
+            schema(true),
+            source.clone(),
+            Some((
+                CommandRef {
+                    provider_id: owner.clone(),
+                    command_id: "private".into()
+                },
+                1
+            ))
+        ));
+        let old = state.frame().unwrap();
+        let context = create_launcher_context();
+        let mut editor = crate::typed_input::TypedEditor::default();
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 540.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        build_launcher_frame_with_transparency(
+            &context,
+            input(Vec::new()),
+            &old,
+            false,
+            false,
+            &mut editor,
+            &mut Vec::new(),
+        );
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-password", 1u64, "value"))));
+        let canary = "old-password-queued-canary";
+        let mut queued = input(vec![egui::Event::Paste(canary.into())]);
+        // The host drains an actual replacement typed-command transition while
+        // raw paste is still queued, before the next renderer input pass.
+        assert!(state.open_root_input());
+        state.begin_generation(Generation::from_raw(2));
+        assert!(state.open_inline_arguments(
+            2,
+            executable("public"),
+            schema(false),
+            source,
+            Some((
+                CommandRef {
+                    provider_id: owner,
+                    command_id: "public".into()
+                },
+                1
+            ))
+        ));
+        let replacement = state.frame().unwrap();
+        retire_replaced_inline_input(
+            old.navigation.inline_arguments.as_ref(),
+            replacement.navigation.inline_arguments.as_ref(),
+            &mut queued,
+        );
+        editor.retire_unless(replacement.navigation.inline_arguments.as_ref());
+        let mut submissions = Vec::new();
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            queued,
+            &replacement,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(submissions.is_empty());
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert!(state.inline_arguments().unwrap().draft.values.is_empty());
+        // Like NativeApplication, retain the accepted frame until the model
+        // publishes another one. frame() is an edge-triggered drain, not a getter:
+        // retiring a stale paste need not mutate the replacement model.
+        let mut view = state.frame().unwrap_or(replacement);
+        // Fresh input under the new owner still reaches the public draft and Run.
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-text", 2u64, "value"))));
+        let fresh = "fresh public value";
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            input(vec![egui::Event::Text(fresh.into())]),
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert_eq!(
+            state
+                .inline_arguments()
+                .unwrap()
+                .draft
+                .values
+                .get(&FieldId("value".into())),
+            Some(&NonSecretValue::Text(fresh.into()))
+        );
+        let run = frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, "Run command"))
+            .unwrap();
+        let mut enter = input(vec![
+            egui::Event::PointerMoved(run),
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // A newly published draft is the same editor but a different frame.
+        // Its raw Run click must survive the real accepted-frame helper.
+        let current = state.frame().expect("fresh public draft publishes a frame");
+        retire_replaced_inline_input(
+            view.navigation.inline_arguments.as_ref(),
+            current.navigation.inline_arguments.as_ref(),
+            &mut enter,
+        );
+        view = current;
+        build_launcher_frame_with_transparency(
+            &context,
+            enter,
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert_eq!(submissions.len(), 1);
+        assert!(matches!(
+            submissions[0].values.0.get(&FieldId("value".into())),
+            Some(StructuredValue::NonSecret(NonSecretValue::Text(value))) if value.as_str() == fresh
+        ));
+    }
 
     #[test]
     fn native_scoped_password_paste_keeps_batch_start_ownership_when_mouse_opens_scope() {

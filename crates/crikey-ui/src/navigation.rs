@@ -334,6 +334,25 @@ pub(crate) fn row_retained_bytes(
         + row.plugin_name.capacity();
     if let Some(source) = &row.source {
         bytes += source.owner.0.capacity() + source.item.0.capacity();
+        if let crate::ResultSourceKind::Publication(publication) = &source.kind {
+            if let Some(section) = &publication.section {
+                if allocations.insert(Arc::as_ptr(section) as usize) {
+                    bytes += 2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of_val(section.as_ref())
+                        + section.id.0.capacity()
+                        + section.label.capacity();
+                }
+            }
+            if allocations.insert(Arc::as_ptr(&publication.scopes).cast::<()>() as usize) {
+                bytes += 2 * std::mem::size_of::<usize>()
+                    + std::mem::size_of_val(publication.scopes.as_ref())
+                    + publication
+                        .scopes
+                        .iter()
+                        .map(|scope| scope.0.capacity())
+                        .sum::<usize>();
+            }
+        }
     }
     if let Some(state) = &row.command_state {
         bytes += state.unavailable_reason.as_ref().map_or(0, String::capacity)
