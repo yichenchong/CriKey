@@ -1599,8 +1599,10 @@ class Budget(Plugin):
         return Preview(image=PreviewImage(128, 128, bytes(128 * 128 * 4)),
                        values=(PreviewValue("Link", "https://example.com/refused", "link"),))
     def execute(self, item, action_id, argument):
-        Path(__file__).with_name("ordinary-executed").write_text(
-            item.stable_id + ":" + action_id)
+        witness = Path(__file__).with_name("ordinary-executed")
+        pending = witness.with_suffix(".pending")
+        pending.write_text(item.stable_id + ":" + action_id)
+        pending.replace(witness)
 "#,
     );
     let mut pipeline = QueryPipeline::new(PipelineConfig::default());
