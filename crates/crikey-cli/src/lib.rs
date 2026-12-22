@@ -358,8 +358,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
     let mut hotkeys = search.command_hotkeys(move || {
         let _ = hotkey_wake.request_action_completion();
     });
-    let mut hotkey_inputs = None;
-    let mut hotkey_authoritative = true;
+    let mut hotkey_inputs = HotkeyInputs::new(&search);
+    // The first worker completion decides authoritative combined registration
+    // versus launcher-only recovery, so startup asks for approval exactly once.
+    let mut hotkey_authoritative = None;
 
     search
         .complete_stage(StartupStage::WindowAndHotkey)
@@ -860,10 +862,10 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             }
             let mut page_failure_status = None;
             while let Some(completion) = preference_worker.take() {
-                hotkey_authoritative = matches!(
+                hotkey_authoritative = Some(matches!(
                     completion.state,
                     command_preferences::CompletionState::Authoritative
-                );
+                ));
                 if let Some(outcome) = completion.command_edit {
                     view_model.command_edit_completed(outcome);
                 }
@@ -1309,11 +1311,13 @@ fn run_native_launcher(overrides: &[(String, String)]) -> Result<(), String> {
             let registry = search.command_snapshot();
             let preferences = search.command_preferences_snapshot();
             let activation = settings::configured_hotkey(configuration.as_ref().map(|config| &config.store));
-            let inputs = (registry.revision, preferences.revision, activation.clone());
-            if hotkey_authoritative && hotkey_inputs.as_ref() != Some(&inputs) {
-                hotkeys.reconcile(Arc::clone(&registry), Arc::clone(&preferences), Some(activation));
-                hotkey_inputs = Some(inputs);
-            }
+            hotkey_inputs.reconcile(
+                &hotkeys,
+                &registry,
+                &preferences,
+                activation,
+                hotkey_authoritative,
+            );
             // Retain recovery until this turn's native command and residency
             // disposition have settled. A refusal can arrive on CloseRequested
             // itself, while the native session still reports visible.
@@ -2329,6 +2333,43 @@ impl WebPageRuntime {
 
     #[cfg(not(target_os = "linux"))]
     fn close(&mut self, _reason: &str) {}
+}
+
+/// The startup snapshot has no saved command bindings. Retain it solely for
+/// launcher-only recovery when the worker cannot establish configuration authority.
+struct HotkeyInputs {
+    published: Option<(u64, u64, String)>,
+    startup_preferences: Arc<crikey_app::CommandPreferencesSnapshot>,
+}
+
+impl HotkeyInputs {
+    fn new(search: &SearchService) -> Self {
+        Self {
+            published: None,
+            startup_preferences: search.command_preferences_snapshot(),
+        }
+    }
+
+    fn reconcile(
+        &mut self,
+        hotkeys: &crikey_app::CommandHotkeys,
+        registry: &Arc<crikey_app::CommandRegistrySnapshot>,
+        preferences: &Arc<crikey_app::CommandPreferencesSnapshot>,
+        activation: String,
+        authoritative: Option<bool>,
+    ) {
+        let preferences = match authoritative {
+            None => return,
+            Some(true) => preferences,
+            Some(false) if self.published.is_none() => &self.startup_preferences,
+            Some(false) => return,
+        };
+        let inputs = (registry.revision, preferences.revision, activation.clone());
+        if self.published.as_ref() != Some(&inputs) {
+            hotkeys.reconcile(Arc::clone(registry), Arc::clone(preferences), Some(activation));
+            self.published = Some(inputs);
+        }
+    }
 }
 
 /// Registration is process-scoped and can finish after the initial window was
@@ -4163,6 +4204,525 @@ mod tests {
             self.inputs.lock().expect("stub state").push(input);
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct RegisteredHotkeys {
+        held: std::collections::BTreeSet<String>,
+        handler: Option<crikey_platform::HotkeyActivationHandler>,
+    }
+
+    struct SharedRegisteredHotkeys(Arc<std::sync::Mutex<RegisteredHotkeys>>);
+    impl crikey_platform::HotkeyService for SharedRegisteredHotkeys {
+        fn register(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+            self.0.lock().unwrap().held.insert(binding.accelerator.clone());
+            Ok(())
+        }
+        fn unregister(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+            assert!(self.0.lock().unwrap().held.remove(&binding.accelerator));
+            Ok(())
+        }
+        fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
+            self.0.lock().unwrap().handler = handler;
+        }
+    }
+
+    fn emit_registered_hotkey(resources: &std::sync::Mutex<RegisteredHotkeys>, key: &str) {
+        let resources = resources.lock().unwrap();
+        assert!(
+            resources.held.contains(key),
+            "only a physically registered callback is delivered"
+        );
+        resources.handler.as_ref().unwrap()(&crikey_platform::HotkeyBinding {
+            accelerator: key.into(),
+        });
+    }
+
+    fn complete_hotkeys(
+        hotkeys: &crikey_app::CommandHotkeys,
+        wakes: &std::sync::mpsc::Receiver<()>,
+    ) -> crikey_app::ReconcileReport {
+        loop {
+            if let Some(report) = hotkeys.take_report() {
+                return report;
+            }
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+    }
+
+    fn hotkey_test_directories(scratch: &Scratch) -> StandardDirectories {
+        use crikey_platform::{DirectoryConvention, DirectoryEnvironment};
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |environment, key| {
+            environment.set(key, scratch.path.as_os_str())
+        });
+        StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap()
+    }
+
+    #[test]
+    fn failed_preference_worker_startup_keeps_default_launcher_registered_and_reopenable() {
+        use std::sync::{mpsc, Mutex};
+        for unreadable in [false, true] {
+            let scratch = Scratch::new("launcher-config-fault");
+            let directories = hotkey_test_directories(&scratch);
+            let path = scratch.path.join("config.toml");
+            if unreadable {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "[invalid").unwrap();
+            }
+            assert!(LauncherConfiguration::load_store(&directories, &[]).is_err());
+            let mut search = SearchService::new(App::new());
+            let resources = Arc::new(Mutex::new(RegisteredHotkeys::default()));
+            let backend = Arc::clone(&resources);
+            let (wake, wakes) = mpsc::channel();
+            let mut hotkeys = crikey_app::CommandHotkeys::new(
+                move || Ok(Box::new(SharedRegisteredHotkeys(backend))),
+                move || {
+                    let _ = wake.send(());
+                },
+            );
+            let activation = settings::configured_hotkey(None);
+            let mut inputs = HotkeyInputs::new(&search);
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation.clone(),
+                None,
+            );
+            let (preference_wake, preference_wakes) = mpsc::channel();
+            let worker = command_preferences::PreferenceWorker::spawn(
+                search.command_preferences_store(),
+                None,
+                directories,
+                Vec::new(),
+                move || {
+                    let _ = preference_wake.send(());
+                },
+            )
+            .unwrap();
+            // The real worker's failed initial load is already queued before
+            // the first launcher callback, the cold ordering that lost the grab.
+            preference_wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            let failed = worker.take().unwrap();
+            assert_eq!(failed.state, command_preferences::CompletionState::Unavailable);
+            assert!(failed.config.is_none() && failed.preferences.is_none());
+            assert!(failed.report.is_some(), "the fault is not suppressed");
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation.clone(),
+                Some(false),
+            );
+            let report = complete_hotkeys(&hotkeys, &wakes);
+            let key = crikey_platform::Accelerator::parse(&activation)
+                .unwrap()
+                .canonical();
+            assert_eq!(
+                report.bindings[&crikey_app::BindingOwner::Launcher]
+                    .active
+                    .as_deref(),
+                Some(key.as_str())
+            );
+            assert_eq!(
+                resources.lock().unwrap().held,
+                std::collections::BTreeSet::from([key.clone()])
+            );
+
+            let mut model = LauncherViewModel::new();
+            let mut web = web_page_runtime();
+            model.activate();
+            assert_eq!(
+                model.apply(crikey_ui::UiCommand::Dismiss),
+                Some(UiEffect::Dismissed)
+            );
+            emit_registered_hotkey(&resources, &key);
+            let receipt = hotkeys.drain_events().pop().unwrap();
+            assert_eq!(
+                hotkeys.resolve_event(
+                    &receipt,
+                    &search.command_snapshot(),
+                    &search.command_preferences_snapshot()
+                ),
+                Some(crikey_app::HotkeyDispatch::Launcher)
+            );
+            // Consume the production Activated handler after the toggle request;
+            // this is model/registration coverage, not a native-session claim.
+            let mut prepared = false;
+            finish_launcher_activation(&mut search, &mut model, &mut web, &mut prepared);
+            assert!(model.frame().is_some(), "the dismissed launcher can reopen");
+            if unreadable {
+                assert!(path.is_dir(), "startup must not replace the unavailable source");
+            } else {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "[invalid");
+            }
+            assert!(hotkeys.shutdown().is_empty());
+        }
+    }
+
+    #[test]
+    fn healthy_preference_startup_submits_one_unchanged_launcher_approval_and_retains_its_terminal() {
+        use std::sync::{mpsc, Mutex};
+
+        struct InitialApproval {
+            resources: Arc<Mutex<RegisteredHotkeys>>,
+            entered: mpsc::Sender<u64>,
+            release: mpsc::Receiver<()>,
+            cancel: crikey_platform::HotkeyCancellation,
+            refuse: bool,
+        }
+        impl crikey_platform::HotkeyService for InitialApproval {
+            fn register(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                self.entered.send(self.cancel.epoch()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                if self.refuse {
+                    Err(crikey_core::CoreError::Invalid(
+                        "initial approval declined".into(),
+                    ))
+                } else {
+                    self.resources
+                        .lock()
+                        .unwrap()
+                        .held
+                        .insert(binding.accelerator.clone());
+                    Ok(())
+                }
+            }
+            fn unregister(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+                assert!(self.resources.lock().unwrap().held.remove(&binding.accelerator));
+                Ok(())
+            }
+            fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
+                self.resources.lock().unwrap().handler = handler;
+            }
+            fn cancellation_handle(&self) -> Option<crikey_platform::HotkeyCancellation> {
+                Some(self.cancel.clone())
+            }
+        }
+
+        for refuse in [false, true] {
+            let scratch = Scratch::new("launcher-healthy-startup");
+            let directories = hotkey_test_directories(&scratch);
+            let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
+            let activation = settings::configured_hotkey(Some(&config));
+            let key = crikey_platform::Accelerator::parse(&activation)
+                .unwrap()
+                .canonical();
+            let mut search = SearchService::new(App::new());
+            let mut inputs = HotkeyInputs::new(&search);
+            let original_preference_revision = search.command_preferences_snapshot().revision;
+            let resources = Arc::new(Mutex::new(RegisteredHotkeys::default()));
+            let backend = Arc::clone(&resources);
+            let cancel = crikey_platform::HotkeyCancellation::default();
+            let cancellation = cancel.clone();
+            let (entered, entries) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let (wake, wakes) = mpsc::channel();
+            let mut hotkeys = crikey_app::CommandHotkeys::new(
+                move || {
+                    Ok(Box::new(InitialApproval {
+                        resources: backend,
+                        entered,
+                        release: released,
+                        cancel: cancellation,
+                        refuse,
+                    }))
+                },
+                move || {
+                    let _ = wake.send(());
+                },
+            );
+            // An ordinary early launcher turn cannot race an independent
+            // bootstrap approval against the worker's first authoritative load.
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation.clone(),
+                None,
+            );
+            assert!(matches!(entries.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let (preference_wake, preference_wakes) = mpsc::channel();
+            let worker = command_preferences::PreferenceWorker::spawn(
+                search.command_preferences_store(),
+                Some(config),
+                directories,
+                Vec::new(),
+                move || {
+                    let _ = preference_wake.send(());
+                },
+            )
+            .unwrap();
+            preference_wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            let startup = worker.take().unwrap();
+            assert_eq!(startup.state, command_preferences::CompletionState::Authoritative);
+            let preferences = startup.preferences.unwrap();
+            assert_ne!(preferences.revision, original_preference_revision);
+            assert!(preferences.preferences.records.is_empty());
+            search.publish_command_preferences(preferences);
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation.clone(),
+                Some(true),
+            );
+            let epoch = entries.recv_timeout(Duration::from_secs(3)).unwrap();
+            // The first normal authority-backed turn and subsequent unchanged
+            // turns share one physical request, including while approval waits.
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation.clone(),
+                Some(true),
+            );
+            assert!(
+                !cancel.cancelled(epoch),
+                "unchanged startup must not cancel approval"
+            );
+            release.send(()).unwrap();
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Do not consume the terminal until another normal unchanged turn:
+            // a refusal must not be discarded and silently requested again.
+            inputs.reconcile(
+                &hotkeys,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot(),
+                activation,
+                Some(true),
+            );
+            let report = hotkeys
+                .take_report()
+                .expect("the single approval terminal is retained");
+            let status = &report.bindings[&crikey_app::BindingOwner::Launcher];
+            assert_eq!(status.problem.is_some(), refuse);
+            if refuse {
+                assert!(status.active.is_none());
+            } else {
+                assert_eq!(status.active.as_deref(), Some(key.as_str()));
+                emit_registered_hotkey(&resources, &key);
+                let receipt = hotkeys.drain_events().pop().unwrap();
+                assert_eq!(
+                    hotkeys.resolve_event(
+                        &receipt,
+                        &search.command_snapshot(),
+                        &search.command_preferences_snapshot()
+                    ),
+                    Some(crikey_app::HotkeyDispatch::Launcher)
+                );
+            }
+            assert!(matches!(entries.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(
+                !scratch.path.join("config.toml").exists(),
+                "no defaults are persisted"
+            );
+            assert!(hotkeys.shutdown().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_real_preference_reload_and_late_catalog_keep_only_launcher_revision_independent() {
+        use crikey_app::{CatalogBuild, ModernCommandSnapshot, ModernCommandStatus, ModernOwnerCommands};
+        use crikey_config::command_preferences::{CommandPreference, CommandPreferences};
+        use crikey_core::{
+            ArgumentPolicy, CommandAvailability, CommandDeclaration, CommandRef, ExecutableTarget,
+        };
+        use std::{
+            collections::BTreeMap,
+            sync::{mpsc, Mutex},
+        };
+
+        let scratch = Scratch::new("launcher-failed-reload");
+        let directories = hotkey_test_directories(&scratch);
+        let mut search = SearchService::new(App::new());
+        let reference = search.command_snapshot().commands.keys().next().unwrap().clone();
+        let preferences = CommandPreferences {
+            records: vec![CommandPreference {
+                reference: reference.clone(),
+                hidden: false,
+                alias: None,
+                hotkey: Some("Ctrl+A".into()),
+            }],
+            ..Default::default()
+        };
+        let path = scratch.path.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[commands]\npreferences = '''\n{}'''\n",
+                preferences.encode().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = LauncherConfiguration::load_store(&directories, &[]).unwrap();
+        let activation = settings::configured_hotkey(Some(&config));
+        let key = crikey_platform::Accelerator::parse(&activation)
+            .unwrap()
+            .canonical();
+        let resources = Arc::new(Mutex::new(RegisteredHotkeys::default()));
+        let backend = Arc::clone(&resources);
+        let (wake, wakes) = mpsc::channel();
+        let mut hotkeys = crikey_app::CommandHotkeys::new(
+            move || Ok(Box::new(SharedRegisteredHotkeys(backend))),
+            move || {
+                let _ = wake.send(());
+            },
+        );
+        let mut inputs = HotkeyInputs::new(&search);
+        inputs.reconcile(
+            &hotkeys,
+            &search.command_snapshot(),
+            &search.command_preferences_snapshot(),
+            activation.clone(),
+            None,
+        );
+        let (preference_wake, preference_wakes) = mpsc::channel();
+        let worker = command_preferences::PreferenceWorker::spawn(
+            search.command_preferences_store(),
+            Some(config),
+            directories,
+            Vec::new(),
+            move || {
+                let _ = preference_wake.send(());
+            },
+        )
+        .unwrap();
+        preference_wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+        let startup = worker.take().unwrap();
+        assert_eq!(startup.state, command_preferences::CompletionState::Authoritative);
+        search.publish_command_preferences(startup.preferences.unwrap());
+        let registered_registry = search.command_snapshot();
+        inputs.reconcile(
+            &hotkeys,
+            &registered_registry,
+            &search.command_preferences_snapshot(),
+            activation.clone(),
+            Some(true),
+        );
+        complete_hotkeys(&hotkeys, &wakes);
+        emit_registered_hotkey(&resources, "Ctrl+A");
+        let old_command = hotkeys.drain_events().pop().unwrap();
+        assert_eq!(
+            hotkeys.resolve_event(
+                &old_command,
+                &search.command_snapshot(),
+                &search.command_preferences_snapshot()
+            ),
+            Some(crikey_app::HotkeyDispatch::Execute {
+                reference: reference.clone()
+            }),
+        );
+
+        std::fs::write(&path, "[invalid").unwrap();
+        worker.submit(command_preferences::Request::Poll).unwrap();
+        preference_wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+        let failed = worker.take().unwrap();
+        assert_eq!(failed.state, command_preferences::CompletionState::Unavailable);
+        assert!(failed.preferences.is_none() && failed.report.is_some());
+        inputs.reconcile(
+            &hotkeys,
+            &search.command_snapshot(),
+            &search.command_preferences_snapshot(),
+            activation,
+            Some(false),
+        );
+        // No authoritative preference publication or registration reconciliation
+        // follows this completion. A pending owner still finishes real admission.
+        let before = search.command_snapshot().revision;
+        let owner = PluginId("modern.late-hotkey-catalog".into());
+        let item = Item {
+            stable_id: ItemId("late".into()),
+            plugin_id: owner.clone(),
+            category: crikey_core::Category::Command,
+            label: "Late".into(),
+            description: String::new(),
+            target: String::new(),
+            search_terms: Vec::new(),
+            icon_reference: None,
+            argument_policy: ArgumentPolicy::Forbidden,
+            hit_policy: crikey_core::HitPolicy::Recorded,
+            score_hint: 0,
+            metadata: BTreeMap::new(),
+            actions: Vec::new(),
+        };
+        CatalogBuild {
+            plugin: owner.clone(),
+            instance: 1,
+            generation: Generation::ZERO,
+            items: vec![item.clone()],
+            persist: false,
+        }
+        .publish(&mut search)
+        .unwrap();
+        search
+            .intake_modern_commands(&ModernCommandSnapshot {
+                revision: 1,
+                owners: BTreeMap::from([(
+                    owner.clone(),
+                    Arc::new(ModernOwnerCommands {
+                        request_id: 1,
+                        instance: 1,
+                        generation: Generation::ZERO,
+                        incarnation: 1,
+                        status: ModernCommandStatus::Ready,
+                        declarations: vec![CommandDeclaration {
+                            reference: CommandRef {
+                                provider_id: owner,
+                                command_id: "late".into(),
+                            },
+                            label: item.label,
+                            executable_target: ExecutableTarget::Item {
+                                item_id: item.stable_id,
+                                action_id: None,
+                            },
+                            availability: CommandAvailability::Available,
+                            argument_policy: ArgumentPolicy::Forbidden,
+                        }],
+                    }),
+                )]),
+            })
+            .unwrap();
+        let registry = search.command_snapshot();
+        let preferences = search.command_preferences_snapshot();
+        assert_ne!(
+            registry.revision, before,
+            "the admitted catalog changed executable authority"
+        );
+        assert!(hotkeys
+            .resolve_event(&old_command, &registry, &preferences)
+            .is_none());
+        emit_registered_hotkey(&resources, "Ctrl+A");
+        assert!(hotkeys
+            .resolve_event(&hotkeys.drain_events().pop().unwrap(), &registry, &preferences)
+            .is_none());
+        emit_registered_hotkey(&resources, &key);
+        let launcher = hotkeys.drain_events().pop().unwrap();
+        assert_eq!(
+            hotkeys.resolve_event(&launcher, &registry, &preferences),
+            Some(crikey_app::HotkeyDispatch::Launcher)
+        );
+
+        // A distinct current preference revision also cannot authorize an old
+        // command receipt, even with its original registry revision.
+        let mut changed_preferences = (*preferences).clone();
+        changed_preferences.revision += 1;
+        assert!(hotkeys
+            .resolve_event(&old_command, &registered_registry, &changed_preferences)
+            .is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[invalid");
+        assert!(hotkeys.shutdown().is_empty());
     }
 
     fn refused_launcher_binding() -> crikey_app::BindingStatus {
