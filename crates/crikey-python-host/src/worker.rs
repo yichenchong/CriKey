@@ -2756,6 +2756,7 @@ mod tests {
                 reaped: None,
                 hard_stopped: false,
                 preview_supported: false,
+                preview_call: false,
                 commands_supported: false,
                 typed_supported: true,
                 presentation_supported: false,

@@ -8214,7 +8214,7 @@ from pathlib import Path
 from crikey_sdk import Command, Item, Plugin
 class Fallback(Plugin):
     def build_catalog(self):
-        return [Item("required", "Fallback", argument_policy="required")]
+        return [Item("required", "Fallback", target="required", argument_policy="required")]
     def commands(self):
         return [Command("required", "Fallback", "required", argument_policy="required")]
     def suggest(self, query, context):

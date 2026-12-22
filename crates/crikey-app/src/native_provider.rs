@@ -2451,7 +2451,7 @@ impl NativeProvider {
                     // cannot restore declarations after All cleared capture.
                     if generation.get() != self.pool.cancellation.newest_job.load(Ordering::Acquire) {
                         output.insert(plugin, Vec::new());
-                        return false;
+                        return BatchState::Cancelled;
                     }
                     let publication = ledger.publish(
                         plugin.clone(),
@@ -2465,7 +2465,7 @@ impl NativeProvider {
                     drop(ledger);
                     if publication.is_err() {
                         output.insert(plugin, Vec::new());
-                        return true;
+                        return BatchState::Failed;
                     }
                     for item in &items {
                         self.action_items
