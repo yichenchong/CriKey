@@ -4,6 +4,18 @@ use crikey_core::structured_arguments::{
     SubmissionOutcome,
 };
 use std::sync::Arc;
+static NEXT_INPUT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// UI editor identity only; descriptor authority remains the exact view context.
+pub fn next_inline_input_revision() -> Option<u64> {
+    NEXT_INPUT_REVISION
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |revision| revision.checked_add(1),
+        )
+        .ok()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineArguments {
@@ -18,6 +30,7 @@ pub struct InlineArguments {
     pub fingerprint: [u8; 32],
     pub view: crate::ViewId,
     pub generation: crikey_core::Generation,
+    pub view_context: Option<crikey_core::structured_view::ViewExecutionContext>,
     pub command: Option<(crikey_core::CommandRef, u64)>,
 }
 
@@ -83,8 +96,19 @@ pub(crate) struct TypedEditor {
     // Last painted hit targets, bounded by the admitted schema's field count.
     // Input ownership is resolved before any TextEdit can take pointer focus.
     fields: Vec<(egui::Id, egui::Rect)>,
-    input_focus: Option<Option<egui::Id>>,
-    input_popup: Option<bool>,
+    prepared: Option<TypedInputBatch>,
+}
+
+#[derive(Debug, Default)]
+struct TypedInputBatch {
+    fresh: bool,
+    ime_batch: bool,
+    enter_submit: bool,
+    cancel: bool,
+    changed: bool,
+    public_events: Vec<(egui::Id, Vec<egui::Event>)>,
+    owner: Option<usize>,
+    external_focus: Option<egui::Id>,
 }
 
 /// egui indexes characters; the schema and retained-value budget bound UTF-8 bytes.
@@ -152,10 +176,209 @@ impl egui::TextBuffer for BoundedTextBuffer<'_> {
 }
 
 impl TypedEditor {
-    pub(crate) fn capture_input_focus(&mut self, context: &egui::Context) {
-        let (focus, popup) = context.memory(|memory| (memory.focused(), memory.any_popup_open()));
-        self.input_focus = Some(focus);
-        self.input_popup = Some(popup);
+    /// Resolve ownership and cut submission tails before egui derives pointer,
+    /// hit-test, focus and widget interaction state from the raw batch.
+    pub(crate) fn prepare_input(
+        &mut self,
+        context: &egui::Context,
+        raw: &mut egui::RawInput,
+        input: Option<&InlineArguments>,
+        outer_popup_target: Option<egui::Rect>,
+    ) {
+        let Some(input) = input else {
+            self.clear();
+            return;
+        };
+        let (focus, input_popup) = context.memory(|memory| (memory.focused(), memory.any_popup_open()));
+        let fresh = self
+            .revision
+            .as_ref()
+            .is_none_or(|identity| !identity.matches(input));
+        if fresh {
+            self.clear();
+            self.revision = Some(TypedInputIdentity::of(input));
+            self.draft_revision = input.draft_revision;
+            self.values = input.schema.default_values().expect("admitted schema defaults");
+            for (id, value) in &input.draft.values {
+                self.values
+                    .0
+                    .insert(id.clone(), StructuredValue::NonSecret(value.clone()));
+            }
+        }
+        let mut batch = TypedInputBatch {
+            fresh,
+            ime_batch: raw
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_))),
+            owner: if input_popup {
+                None
+            } else if fresh {
+                (!input.schema.fields.is_empty()).then_some(0)
+            } else {
+                self.fields.iter().position(|(id, _)| Some(*id) == focus)
+            },
+            external_focus: focus.filter(|id| !self.fields.iter().any(|(field, _)| field == id)),
+            ..Default::default()
+        };
+        let mut popup_owned = input_popup;
+        // This is the only event-time owner scan. Private edits are applied
+        // directly, public edits move to their owner's stream, and all pointer
+        // events in the admitted prefix remain in raw input for real egui.
+        raw.events.retain_mut(|event| {
+            if batch.enter_submit {
+                return false;
+            }
+            match event {
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !popup_owned => {
+                    if let Some(index) = batch.owner {
+                        batch.owner = if modifiers.shift {
+                            index.checked_sub(1)
+                        } else {
+                            index
+                                .checked_add(1)
+                                .filter(|index| *index < input.schema.fields.len())
+                        };
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if !popup_owned => {
+                    batch.owner = self.fields.iter().position(|(_, rect)| rect.contains(*pos));
+                    popup_owned = outer_popup_target.is_some_and(|rect| rect.contains(*pos))
+                        || batch.owner.is_some_and(|index| {
+                            matches!(input.schema.fields[index].kind, FieldKind::Dropdown { .. })
+                        });
+                }
+                egui::Event::Ime(egui::ImeEvent::Enabled) => self.composing = true,
+                egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                    self.composing = !text.is_empty();
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                    self.composing = false;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !self.composing
+                    && !popup_owned
+                    && modifiers.is_none()
+                    && batch.owner.is_some_and(|index| {
+                        matches!(input.schema.fields[index].kind, FieldKind::Dropdown { .. })
+                    }) =>
+                {
+                    popup_owned = true;
+                }
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if self.composing {
+                        return false;
+                    }
+                    let singleline = batch.owner.is_some_and(|index| {
+                        matches!(
+                            input.schema.fields[index].kind,
+                            FieldKind::Password { .. } | FieldKind::Text { multiline: false, .. }
+                        )
+                    });
+                    if !popup_owned
+                        && (modifiers.matches_logically(egui::Modifiers::COMMAND)
+                            || singleline && modifiers.is_none())
+                    {
+                        batch.enter_submit = true;
+                        return false;
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !popup_owned && !self.composing && !batch.ime_batch && modifiers.is_none() => {
+                    batch.cancel = true;
+                    return false;
+                }
+                _ => {}
+            }
+            let edit = match event {
+                egui::Event::Key {
+                    key: egui::Key::Tab, ..
+                } => false,
+                egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Ime(_)
+                | egui::Event::Copy
+                | egui::Event::Cut => true,
+                _ => false,
+            };
+            if !edit || popup_owned {
+                return true;
+            }
+            let Some(field) = batch.owner.map(|index| &input.schema.fields[index]) else {
+                return true;
+            };
+            match &field.kind {
+                FieldKind::Text { .. } => {
+                    let id = egui::Id::new(("inline-text", input.revision, &field.id.0));
+                    let event = std::mem::replace(event, egui::Event::Copy);
+                    if let Some((_, events)) = batch.public_events.iter_mut().find(|(owner, _)| *owner == id)
+                    {
+                        events.push(event);
+                    } else {
+                        batch.public_events.push((id, vec![event]));
+                    }
+                    false
+                }
+                FieldKind::Password { max_bytes, .. } => {
+                    let entry = self.values.0.entry(field.id.clone()).or_insert_with(|| {
+                        StructuredValue::Password(Password::new(String::new()).expect("empty password"))
+                    });
+                    let StructuredValue::Password(password) = entry else {
+                        unreachable!("schema-owned password value");
+                    };
+                    match event {
+                        egui::Event::Text(text)
+                        | egui::Event::Paste(text)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                            let end = password.expose_plaintext().len();
+                            if text.len() <= max_bytes.saturating_sub(end) {
+                                batch.changed |= password.replace_range(end..end, text).is_ok();
+                            }
+                            false
+                        }
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            pressed: true,
+                            ..
+                        } => {
+                            let text = password.expose_plaintext();
+                            let end = text.len();
+                            let start = text.char_indices().last().map_or(0, |(at, _)| at);
+                            batch.changed |= password.replace_range(start..end, "").is_ok();
+                            false
+                        }
+                        egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut => false,
+                        _ => true,
+                    }
+                }
+                FieldKind::Dropdown { .. } => true,
+            }
+        });
+        self.prepared = Some(batch);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -182,194 +405,29 @@ impl TypedEditor {
             self.clear();
             return None;
         };
-        let input_focus = self
-            .input_focus
-            .take()
-            .unwrap_or_else(|| ui.memory(|memory| memory.focused()));
-        let input_popup = self
-            .input_popup
-            .take()
-            .unwrap_or_else(|| ui.memory(|memory| memory.any_popup_open()));
-        let fresh = self
-            .revision
-            .as_ref()
-            .is_none_or(|identity| !identity.matches(input));
-        if fresh {
-            self.clear();
-            self.revision = Some(TypedInputIdentity::of(input));
-            self.draft_revision = input.draft_revision;
-            self.values = input.schema.default_values().ok()?;
-            for (id, value) in &input.draft.values {
-                self.values
-                    .0
-                    .insert(id.clone(), StructuredValue::NonSecret(value.clone()));
-            }
-        }
-        if admit_input {
-            ui.input(|state| {
-                for event in &state.events {
-                    match event {
-                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
-                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
-                            self.composing = false
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
-        let ime_batch = ui.input(|state| {
-            state
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Ime(_)))
-        });
-        let cancel = admit_input
-            && !input_popup
-            && !ui.memory(|memory| memory.any_popup_open())
-            && !self.composing
-            && !ime_batch
-            && ui.input_mut(|state| state.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let mut changed = false;
-        let mut public_events: Vec<(egui::Id, Vec<egui::Event>)> = Vec::new();
-        let external_focus = ui
-            .memory(|memory| memory.focused())
-            .filter(|id| !self.fields.iter().any(|(field, _)| field == id));
-        let mut owner = if input_popup { None } else { input_focus };
-        let ui_id = ui.id();
-        let field_id = |index: usize| {
-            let field = &input.schema.fields[index];
-            match &field.kind {
-                FieldKind::Text { .. } => egui::Id::new(("inline-text", input.revision, &field.id.0)),
-                FieldKind::Password { .. } => egui::Id::new(("inline-password", input.revision, &field.id.0)),
-                FieldKind::Dropdown { .. } => ui_id.with(egui::Id::new((&field.id.0, input.revision))),
+        let batch = if admit_input {
+            self.prepared
+                .take()
+                .expect("typed input prepared before egui pass")
+        } else {
+            TypedInputBatch {
+                owner: self
+                    .fields
+                    .iter()
+                    .position(|(id, _)| ui.memory(|memory| memory.has_focus(*id))),
+                ..Default::default()
             }
         };
-        if admit_input {
-            if fresh && !input.schema.fields.is_empty() && !input_popup {
-                owner = Some(field_id(0));
-            }
-            // egui resolves focus before TextEdit handles its batch. Partition
-            // edits by their event-time owner, before drawing any field, using
-            // the screen geometry the user actually saw. Public events move
-            // only into their owner's TextEdit; private events never enter one.
-            ui.input_mut(|state| {
-                state.events.retain_mut(|event| {
-                    if matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Tab,
-                            pressed: true,
-                            ..
-                        }
-                    ) && !input_popup
-                    {
-                        if let Some(index) =
-                            (0..input.schema.fields.len()).find(|index| Some(field_id(*index)) == owner)
-                        {
-                            let previous =
-                                matches!(event, egui::Event::Key { modifiers, .. } if modifiers.shift);
-                            let next = if previous {
-                                index.checked_sub(1)
-                            } else {
-                                index.checked_add(1)
-                            };
-                            owner = next
-                                .filter(|index| *index < input.schema.fields.len())
-                                .map(field_id);
-                        }
-                    }
-                    if let egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    } = event
-                    {
-                        owner = if input_popup {
-                            None
-                        } else {
-                            self.fields
-                                .iter()
-                                .find(|(_, rect)| rect.contains(*pos))
-                                .map(|(id, _)| *id)
-                        };
-                    }
-                    // Tab has already crossed the focus boundary above, and
-                    // host-owned keys were consumed before routing. Leave all
-                    // other editor keys intact, including selection and undo.
-                    let edit = match event {
-                        egui::Event::Key {
-                            key: egui::Key::Tab, ..
-                        } => false,
-                        egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Paste(_)
-                        | egui::Event::Ime(_)
-                        | egui::Event::Copy
-                        | egui::Event::Cut => true,
-                        _ => false,
-                    };
-                    if !edit {
-                        return true;
-                    }
-                    if let Some(id) = owner.filter(|id| {
-                        input.schema.fields.iter().any(|field| {
-                            matches!(field.kind, FieldKind::Text { .. })
-                                && *id == egui::Id::new(("inline-text", input.revision, &field.id.0))
-                        })
-                    }) {
-                        if let Some((_, events)) = public_events.iter_mut().find(|(owner, _)| *owner == id) {
-                            events.push(std::mem::replace(event, egui::Event::Copy));
-                        } else {
-                            public_events.push((id, vec![std::mem::replace(event, egui::Event::Copy)]));
-                        }
-                        return false;
-                    }
-                    let Some(field) = input.schema.fields.iter().find(|field| {
-                        matches!(field.kind, FieldKind::Password { .. })
-                            && owner == Some(egui::Id::new(("inline-password", input.revision, &field.id.0)))
-                    }) else {
-                        // Popup keyboard input remains available to the popup,
-                        // never to an underlying TextEdit.
-                        return true;
-                    };
-                    let FieldKind::Password { max_bytes, .. } = field.kind else {
-                        unreachable!();
-                    };
-                    let entry = self.values.0.entry(field.id.clone()).or_insert_with(|| {
-                        StructuredValue::Password(Password::new(String::new()).expect("empty password"))
-                    });
-                    let StructuredValue::Password(password) = entry else {
-                        return true;
-                    };
-                    match event {
-                        egui::Event::Text(text)
-                        | egui::Event::Paste(text)
-                        | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                            let end = password.expose_plaintext().len();
-                            if text.len() <= max_bytes.saturating_sub(end) {
-                                changed |= password.replace_range(end..end, text).is_ok();
-                            }
-                            false
-                        }
-                        egui::Event::Key {
-                            key: egui::Key::Backspace,
-                            pressed: true,
-                            ..
-                        } => {
-                            let text = password.expose_plaintext();
-                            let end = text.len();
-                            let start = text.char_indices().last().map_or(0, |(at, _)| at);
-                            changed |= password.replace_range(start..end, "").is_ok();
-                            false
-                        }
-                        egui::Event::Ime(_) | egui::Event::Copy | egui::Event::Cut => false,
-                        _ => true,
-                    }
-                });
-            });
-        }
+        let TypedInputBatch {
+            fresh,
+            ime_batch,
+            enter_submit,
+            cancel,
+            mut changed,
+            mut public_events,
+            owner: owner_index,
+            external_focus,
+        } = batch;
         self.fields.clear();
         ui.separator();
         for (index, field) in input.schema.fields.iter().enumerate() {
@@ -403,10 +461,10 @@ impl TypedEditor {
                             .map(|(_, events)| std::mem::take(events))
                             .unwrap_or_default();
                         let has_events = !events.is_empty();
-                        let temporary_focus = has_events && owner != Some(id);
+                        let temporary_focus = has_events && owner_index != Some(index);
                         let previous_ime =
                             temporary_focus.then(|| ui.ctx().output_mut(|output| output.ime.take()));
-                        if has_events || owner == Some(id) {
+                        if has_events || owner_index == Some(index) {
                             ui.memory_mut(|memory| {
                                 // Raw Tab already set egui's traversal direction
                                 // before this draw. Pre-register this real field
@@ -418,12 +476,11 @@ impl TypedEditor {
                             });
                         }
                         let (remaining, pointer) = ui.input_mut(|state| {
-                            // A later click in another field must not surrender
-                            // this prefix owner's temporary editing focus inside
-                            // TextEdit::interact. Its real target still receives
-                            // the original pointer state after this widget.
-                            let pointer =
-                                (has_events && owner != Some(id)).then(|| std::mem::take(&mut state.pointer));
+                            // Later owners must not move this prefix owner's
+                            // temporary editing caret. Submission tails were
+                            // already removed before egui derived interactions.
+                            let pointer = (has_events && owner_index != Some(index))
+                                .then(|| std::mem::take(&mut state.pointer));
                             (std::mem::replace(&mut state.events, events), pointer)
                         });
                         let response =
@@ -474,7 +531,7 @@ impl TypedEditor {
                                 ui.visuals().selection.stroke,
                             );
                         }
-                        if owner == Some(id) && !ui.memory(|memory| memory.any_popup_open()) {
+                        if owner_index == Some(index) && !ui.memory(|memory| memory.any_popup_open()) {
                             // Keyboard transfer can establish this owner only
                             // after its widget interaction has already run.
                             ui.ctx().output_mut(|output| {
@@ -544,8 +601,8 @@ impl TypedEditor {
             }
         } else if admit_input {
             ui.memory_mut(|memory| {
-                if let Some(owner) = owner {
-                    memory.request_focus(owner);
+                if let Some((owner, _)) = owner_index.and_then(|index| self.fields.get(index)) {
+                    memory.request_focus(*owner);
                 } else if let Some(focused) = external_focus {
                     memory.request_focus(focused);
                 } else if let Some(focused) = memory
@@ -581,7 +638,11 @@ impl TypedEditor {
         if matches!(input.outcome, Some(SubmissionOutcome::Completed)) {
             ui.label("Command completed");
         }
-        if ui.button("Run command").clicked() && admit_input {
+        if (ui.button("Run command").clicked() || enter_submit)
+            && admit_input
+            && !self.composing
+            && (enter_submit || !ime_batch)
+        {
             match input.schema.validate_values(&self.values) {
                 Ok(()) => {
                     let draft = input.schema.snapshot_values(&self.values).unwrap_or_default();

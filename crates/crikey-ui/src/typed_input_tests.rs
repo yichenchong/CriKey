@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LauncherViewModel, NavigationRestoration, PublicationIdentity, UiCommand};
+use crate::{LauncherViewModel, NavigationRestoration, PublicationIdentity, RootInputScope, UiCommand};
 use crikey_core::structured_arguments::{
     ArgumentField, DropdownOption, ExecutableKey, FieldId, OptionId, OwnedItem, SubmissionFailureCode,
     SubmissionFieldCode, SubmissionFieldFailure, ValidationCode, MAX_TEXT_BYTES,
@@ -64,26 +64,24 @@ fn paint(
     let mut commands = Vec::new();
     let mut submission = None;
     let mut first = true;
-    editor.capture_input_focus(context);
-    let output = context.run(
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(720.0, 520.0),
-            )),
-            focused: true,
-            events,
-            ..Default::default()
-        },
-        |context| {
-            egui::CentralPanel::default().show(context, |ui| {
-                if let Some(value) = editor.draw(ui, Some(input), &mut commands, first) {
-                    submission = Some(value);
-                }
-            });
-            first = false;
-        },
-    );
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(720.0, 520.0),
+        )),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+    editor.prepare_input(context, &mut raw, Some(input), None);
+    let output = context.run(raw, |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            if let Some(value) = editor.draw(ui, Some(input), &mut commands, first) {
+                submission = Some(value);
+            }
+        });
+        first = false;
+    });
     (output, commands, submission)
 }
 fn text_position(output: &egui::FullOutput, needle: &str) -> egui::Pos2 {
@@ -638,6 +636,303 @@ fn typed_dropdown_escape_closes_only_popup_and_popup_click_does_not_edit_underne
 }
 
 #[test]
+fn enter_fences_same_field_suffix_click_before_applying_prefix_text() {
+    for (before, after, outside) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut schema = (*mixed_schema()).clone();
+        schema
+            .fields
+            .retain(|field| matches!(field.kind, FieldKind::Text { .. }));
+        let model = model(Arc::new(schema));
+        let input = model.inline_arguments().unwrap();
+        let context = crate::create_launcher_context();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut editor = TypedEditor::default();
+        paint(&context, &mut editor, input, vec![]);
+        paint(
+            &context,
+            &mut editor,
+            input,
+            vec![
+                egui::Event::Text("old".into()),
+                key(egui::Key::End, egui::Modifiers::NONE),
+            ],
+        );
+        let rect = editor.fields[0].1;
+        let start = egui::pos2(rect.left() + 1.0, rect.center().y);
+        let end = egui::pos2(rect.right() - 1.0, rect.center().y);
+        let mut events = Vec::new();
+        if before {
+            events.extend(click(start));
+        }
+        events.extend([
+            egui::Event::Text("x".into()),
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+        ]);
+        if after {
+            events.extend(click(if before { end } else { start }));
+        }
+        if outside {
+            events.push(egui::Event::PointerMoved(egui::pos2(710.0, 510.0)));
+        }
+        let (_, _, submission) = paint(&context, &mut editor, input, events);
+        let submission = submission.expect("Enter submits only the genuine pointer/edit prefix");
+        let expected = if before { "xold" } else { "oldx" };
+        assert!(
+            matches!(submission.values.0.get(&FieldId("text".into())),
+            Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == expected),
+            "before={before}, after={after}, outside={outside}"
+        );
+    }
+}
+
+#[test]
+fn keyboard_opened_dropdown_owns_same_batch_command_enter() {
+    let mut schema = (*mixed_schema()).clone();
+    schema
+        .fields
+        .retain(|field| matches!(field.kind, FieldKind::Text { .. }));
+    schema.fields.push(ArgumentField {
+        id: FieldId("choice".into()),
+        label: "Choice".into(),
+        required: true,
+        placeholder: None,
+        validation_message: None,
+        kind: FieldKind::Dropdown {
+            options: vec![DropdownOption {
+                id: OptionId("one".into()),
+                label: "One".into(),
+            }],
+            default: Some(OptionId("one".into())),
+        },
+    });
+    let model = model(Arc::new(schema));
+    let input = model.inline_arguments().unwrap();
+    let context = crate::create_launcher_context();
+    context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let mut editor = TypedEditor::default();
+    paint(&context, &mut editor, input, vec![]);
+    paint(
+        &context,
+        &mut editor,
+        input,
+        vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+    );
+    assert_eq!(
+        context.memory(|memory| memory.focused()),
+        Some(editor.fields[1].0),
+    );
+    assert!(!context.memory(|memory| memory.any_popup_open()));
+    assert!(input.schema.validate_values(&editor.values).is_ok());
+    let (_, commands, submission) = paint(
+        &context,
+        &mut editor,
+        input,
+        vec![
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+            key(egui::Key::Enter, egui::Modifiers::COMMAND),
+        ],
+    );
+    assert!(
+        submission.is_none(),
+        "the first Enter transferred ownership to the popup"
+    );
+    assert!(context.memory(|memory| memory.any_popup_open()));
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::Cancel)));
+}
+
+#[test]
+fn enter_submits_event_owner_prefix_before_partition_and_retires_all_later_edits() {
+    for private_first in [false, true] {
+        for keyboard in [false, true] {
+            for ime in [false, true] {
+                let mut schema = (*mixed_schema()).clone();
+                if private_first {
+                    schema.fields.reverse();
+                }
+                let mut model = model(Arc::new(schema));
+                let input = model.inline_arguments().unwrap().clone();
+                let context = crate::create_launcher_context();
+                context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                let mut editor = TypedEditor::default();
+                paint(&context, &mut editor, &input, vec![]);
+                let mut events = vec![if private_first {
+                    egui::Event::Paste("secret".into())
+                } else {
+                    egui::Event::Text("public".into())
+                }];
+                if keyboard {
+                    events.push(key(egui::Key::Tab, egui::Modifiers::NONE));
+                } else {
+                    events.extend(click(editor.fields[1].1.center()));
+                }
+                let destination = if private_first { "public" } else { "secret" };
+                if ime {
+                    events.extend([
+                        egui::Event::Ime(egui::ImeEvent::Enabled),
+                        egui::Event::Ime(egui::ImeEvent::Preedit(destination.into())),
+                        // Composition-owned Enter is not a submission boundary.
+                        key(egui::Key::Enter, egui::Modifiers::NONE),
+                        egui::Event::Ime(egui::ImeEvent::Commit(destination.into())),
+                    ]);
+                } else {
+                    events.push(egui::Event::Paste(destination.into()));
+                }
+                events.push(key(egui::Key::Enter, egui::Modifiers::NONE));
+                // Even a later owner transfer and private commit must be retired.
+                events.extend(click(editor.fields[0].1.center()));
+                events.push(egui::Event::Paste("tail".into()));
+                events.push(egui::Event::Ime(egui::ImeEvent::Commit("tail".into())));
+                events.push(key(egui::Key::Escape, egui::Modifiers::NONE));
+                let (output, commands, submission) = paint(&context, &mut editor, &input, events);
+                assert!(!contains_text(&output, "secret"));
+                assert!(!contains_text(&output, "tail"));
+                assert!(!format!("{commands:?}").contains("secret"));
+                assert!(!commands
+                    .iter()
+                    .any(|command| matches!(command, UiCommand::Cancel)));
+                for command in commands {
+                    model.apply(command);
+                }
+                let submission = submission.expect("distinct Enter submits both owners' prefixes");
+                assert!(model.accepts_typed_draft(
+                    submission.revision,
+                    submission.draft_revision,
+                    submission.view,
+                    submission.generation,
+                ));
+                assert!(matches!(submission.values.0.get(&FieldId("text".into())),
+                    Some(StructuredValue::NonSecret(NonSecretValue::Text(text))) if text == "public"));
+                assert!(matches!(submission.values.0.get(&FieldId("password".into())),
+                    Some(StructuredValue::Password(password)) if password.expose_plaintext() == "secret"));
+                assert!(input.schema.validate_values(&submission.values).is_ok());
+                assert_eq!(
+                    model
+                        .inline_arguments()
+                        .unwrap()
+                        .draft
+                        .values
+                        .get(&FieldId("text".into())),
+                    Some(&NonSecretValue::Text("public".into())),
+                );
+                assert!(!model
+                    .inline_arguments()
+                    .unwrap()
+                    .draft
+                    .values
+                    .contains_key(&FieldId("password".into())));
+                assert!(!editor.values.0.contains_key(&FieldId("password".into())));
+            }
+        }
+    }
+}
+
+#[test]
+fn enter_follows_pointer_and_tab_transfers_to_multiline_and_dropdown_fields() {
+    for dropdown in [false, true] {
+        for pointer in [false, true] {
+            let mut schema = (*password_schema()).clone();
+            schema.fields[0].kind = FieldKind::Password {
+                min_bytes: 1,
+                max_bytes: 8,
+            };
+            schema.fields.push(ArgumentField {
+                id: FieldId("next".into()),
+                label: "Next".into(),
+                required: false,
+                placeholder: None,
+                validation_message: None,
+                kind: if dropdown {
+                    FieldKind::Dropdown {
+                        options: vec![DropdownOption {
+                            id: OptionId("first".into()),
+                            label: "First choice".into(),
+                        }],
+                        default: Some(OptionId("first".into())),
+                    }
+                } else {
+                    FieldKind::Text {
+                        min_bytes: 0,
+                        max_bytes: 8,
+                        default: None,
+                        multiline: true,
+                    }
+                },
+            });
+            let mut model = model(Arc::new(schema));
+            let input = model.inline_arguments().unwrap().clone();
+            let context = crate::create_launcher_context();
+            let mut editor = TypedEditor::default();
+            paint(&context, &mut editor, &input, vec![]);
+            paint(&context, &mut editor, &input, vec![egui::Event::Text("a".into())]);
+            let mut events = if pointer {
+                click(editor.fields[1].1.center())
+            } else {
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let (_, commands, submission) = paint(&context, &mut editor, &input, events);
+            assert!(submission.is_none(), "Enter belongs to the new field");
+            for command in commands {
+                model.apply(command);
+            }
+            assert!(model.inline_arguments().is_some());
+            if dropdown {
+                assert!(context.memory(|memory| memory.any_popup_open()));
+                let (_, commands, submission) = paint(
+                    &context,
+                    &mut editor,
+                    &input,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                assert!(submission.is_none(), "open popup retains Enter ownership");
+                for command in commands {
+                    model.apply(command);
+                }
+                assert!(model.inline_arguments().is_some());
+            } else {
+                assert!(matches!(
+                    editor.values.0.get(&FieldId("next".into())),
+                    Some(StructuredValue::NonSecret(NonSecretValue::Text(value))) if value == "\n"
+                ));
+                assert!(matches!(
+                    model.inline_arguments().unwrap().draft.values.get(&FieldId("next".into())),
+                    Some(NonSecretValue::Text(value)) if value == "\n"
+                ));
+            }
+            assert!(matches!(
+                editor.values.0.get(&FieldId("password".into())),
+                Some(StructuredValue::Password(value)) if value.expose_plaintext() == "a"
+            ));
+        }
+    }
+}
+
+#[test]
 fn native_password_input_is_fixed_masked_move_only_and_excluded_from_drafts() {
     let model = model(password_schema());
     let input = model.inline_arguments().unwrap();
@@ -1009,6 +1304,13 @@ fn mixed_p3_budget_charges_shared_drafts_once_and_native_editor_separately() {
         .map(|_| crate::navigation::Entry {
             route: crate::NavigationRoute::Root,
             rows: Arc::default(),
+            descriptor: None,
+            admitted_descriptor: None,
+            gesture_descriptor: None,
+            transient_bytes: 0,
+            transient_pixels: 0,
+            panel: None,
+            render_standard: false,
             state: state.clone(),
         })
         .collect();
@@ -1138,7 +1440,7 @@ fn shortcut_root_uses_the_existing_p3_stack_and_restores_a_nonsecret_draft() {
         draft: [(FieldId("text".into()), NonSecretValue::Text("draft".into()))].into(),
     });
     let original = model.inline_arguments().unwrap().clone();
-    assert!(model.open_root_input());
+    assert!(model.open_root_input(RootInputScope::Clear));
     assert!(model.inline_arguments().is_none());
     assert!(model.selected_scope().is_none());
     model.apply(UiCommand::SetQuery("second command".into()));
@@ -1154,7 +1456,12 @@ fn shortcut_root_uses_the_existing_p3_stack_and_restores_a_nonsecret_draft() {
 
 #[test]
 fn blank_scoped_roots_survive_shortcut_input_including_unavailable_scopes() {
-    for available in [true, false] {
+    for (available, policy) in [
+        (true, RootInputScope::Clear),
+        (false, RootInputScope::Clear),
+        (true, RootInputScope::PreserveIfRoot),
+        (false, RootInputScope::PreserveIfRoot),
+    ] {
         let mut model = LauncherViewModel::new();
         model.activate();
         let scope = crate::ScopeIdentity {
@@ -1185,8 +1492,11 @@ fn blank_scoped_roots_survive_shortcut_input_including_unavailable_scopes() {
             Vec::new(),
             Vec::new(),
         );
-        assert!(model.open_root_input());
-        assert!(model.selected_scope().is_none());
+        assert!(model.open_root_input(policy));
+        assert_eq!(
+            model.selected_scope(),
+            (policy == RootInputScope::PreserveIfRoot).then_some(&scope)
+        );
         assert!(model.frame().unwrap().navigation.can_go_back);
         model.apply(UiCommand::Back);
         assert_eq!(model.selected_scope(), Some(&scope));
@@ -1281,7 +1591,7 @@ fn back_source_refusal_retires_only_its_notice_when_current_typed_input_complete
     for unrelated_notice in [None, Some("Unrelated provider failure")] {
         let mut model = model(password_schema());
         let original = model.inline_arguments().unwrap().clone();
-        assert!(model.open_root_input());
+        assert!(model.open_root_input(RootInputScope::Clear));
         model.apply(UiCommand::SetQuery("another command".into()));
         model.begin_generation(Generation::from_raw(2));
         model.apply(UiCommand::Back);
