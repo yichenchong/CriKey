@@ -29,6 +29,7 @@ pub struct CommandSourceLedger {
     modern_revision: u64,
     modern_owners: BTreeMap<PluginId, Arc<ModernOwnerCommands>>,
     disabled: BTreeSet<PluginId>,
+    refused: BTreeMap<PluginId, RegistryError>,
 }
 #[derive(Debug)]
 struct AcceptedCatalog {
@@ -534,6 +535,7 @@ impl SearchService {
     /// publication that may have arrived before its matching catalog.
     pub fn retire_command_catalog_binding(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
         self.command_sources.accepted.remove(owner);
+        self.command_sources.refused.remove(owner);
         self.command_registry.revoke_owner(owner)?;
         Ok(())
     }
@@ -554,17 +556,25 @@ impl SearchService {
                 return Ok(());
             }
             self.command_sources.disabled.insert(owner.clone());
-            self.withdraw_command_catalog(owner)
+            // Policy suspension is reversible. Keep the current catalog and
+            // declaration evidence, but retire all executable/source authority.
+            if let Some(accepted) = self.command_sources.accepted.get_mut(owner) {
+                accepted.source = None;
+            }
+            self.command_registry.revoke_owner(owner)?;
+            Ok(())
         }
     }
     pub fn withdraw_command_catalog(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
         self.command_sources.accepted.remove(owner);
         self.command_sources.ready.remove(owner);
+        self.command_sources.refused.remove(owner);
         self.command_registry.revoke_owner(owner)?;
         Ok(())
     }
     fn revoke_command_source(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
         self.command_sources.ready.remove(owner);
+        self.command_sources.refused.remove(owner);
         if let Some(accepted) = self.command_sources.accepted.get_mut(owner) {
             accepted.source = None;
         }
@@ -572,6 +582,7 @@ impl SearchService {
         Ok(())
     }
     fn reconcile_command_owner(&mut self, owner: &PluginId) -> Result<(), RegistryError> {
+        self.command_sources.refused.remove(owner);
         if self.command_sources.disabled.contains(owner) {
             return Ok(());
         }
@@ -596,13 +607,28 @@ impl SearchService {
         }) {
             return self.revoke_command_source(owner);
         }
-        self.command_registry
-            .publish_owner(owner, ready.declarations.clone())?;
+        let source = ready.source.clone();
+        if let Err(error) = self
+            .command_registry
+            .publish_owner(owner, ready.declarations.clone())
+        {
+            // A refused replacement cannot leave the old registry executable
+            // against a different Ready publication. Retain evidence for an
+            // explicit future reconciliation, not dispatch authority.
+            self.command_sources
+                .accepted
+                .get_mut(owner)
+                .expect("accepted catalog remains present")
+                .source = None;
+            self.command_sources.refused.insert(owner.clone(), error.clone());
+            self.command_registry.revoke_owner(owner)?;
+            return Err(error);
+        }
         self.command_sources
             .accepted
             .get_mut(owner)
             .expect("accepted catalog remains present")
-            .source = Some(ready.source.clone());
+            .source = Some(source);
         Ok(())
     }
     pub fn intake_native_commands(&mut self, snapshot: &NativeCommandSnapshot) -> Result<(), RegistryError> {
@@ -646,8 +672,11 @@ impl SearchService {
             .filter(|owner| !snapshot.owners.contains_key(*owner))
             .cloned()
             .collect();
+        let mut first_error = None;
         for owner in removed {
-            self.revoke_command_source(&owner)?;
+            if let Err(error) = self.revoke_command_source(&owner) {
+                first_error.get_or_insert(error);
+            }
         }
         for (owner, record) in &snapshot.owners {
             if self
@@ -658,8 +687,8 @@ impl SearchService {
             {
                 continue;
             }
-            match &record.status {
-                ModernCommandStatus::Pending => {}
+            let result = match &record.status {
+                ModernCommandStatus::Pending => Ok(()),
                 ModernCommandStatus::Ready => {
                     self.command_sources.ready.insert(
                         owner.clone(),
@@ -673,14 +702,19 @@ impl SearchService {
                             declarations: record.declarations.clone(),
                         },
                     );
-                    self.reconcile_command_owner(owner)?;
+                    self.reconcile_command_owner(owner)
                 }
-                _ => self.revoke_command_source(owner)?,
+                _ => self.revoke_command_source(owner),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
             }
         }
+        // Consume every exact owner outcome, including refusals. Seeing this
+        // complete snapshot again must not republish accepted siblings.
         self.command_sources.modern_owners = snapshot.owners.clone();
         self.command_sources.modern_revision = snapshot.revision;
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
     fn check_command_revision(&self, expected: u64) -> Result<(), CommandInvokeError> {
         let current = self.command_snapshot().revision;
@@ -1085,7 +1119,18 @@ impl SearchService {
                 preference_revision: preferences.revision,
                 available,
                 unavailable_reason: (!available).then(|| {
-                    "Command is unavailable; its installed catalog or declaration is not current".into()
+                    self.command_sources
+                        .refused
+                        .get(&reference.provider_id)
+                        .map_or_else(
+                            || {
+                                "Command is unavailable; its installed catalog or declaration is not current"
+                                    .into()
+                            },
+                            |error| {
+                                format!("Command owner {} was refused: {error:?}", reference.provider_id.0)
+                            },
+                        )
                 }),
                 favorite: preferences
                     .preferences

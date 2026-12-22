@@ -14,34 +14,58 @@ use std::{
     time::{Duration, Instant},
 };
 
+include!("support/command_fallback_evidence.rs");
+
 struct Fixture {
     root: PathBuf,
 }
 impl Fixture {
     fn load(commands: &str) -> (Self, ModernProvider, QueryPipeline) {
+        Self::load_packages(&[("fixture", commands)])
+    }
+    fn load_packages(packages: &[(&str, &str)]) -> (Self, ModernProvider, QueryPipeline) {
+        Self::load_packages_with_policy(packages, &DisabledPlugins::default())
+    }
+    fn load_packages_with_policy(
+        packages: &[(&str, &str)],
+        disabled: &DisabledPlugins,
+    ) -> (Self, ModernProvider, QueryPipeline) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "crikey-modern-commands-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let package = root.join("plugins/fixture");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("crikey.toml"), "manifest-version = 1\n[plugin]\nid = \"fixture\"\nname = \"Fixture\"\nversion = \"1.0.0\"\nruntime = \"python\"\nentrypoint = \"commands_plugin:Fixture\"\n[python]\nrequires-python = \">=3.12\"\n").unwrap();
-        fs::write(
-            package.join("commands_plugin.py"),
-            format!("{SOURCE}\n{commands}\n"),
-        )
-        .unwrap();
+        for (id, commands) in packages {
+            let package = root.join("plugins").join(id);
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("crikey.toml"), format!("manifest-version = 1\n[plugin]\nid = \"{id}\"\nname = \"Fixture\"\nversion = \"1.0.0\"\nruntime = \"python\"\nentrypoint = \"commands_plugin:Fixture\"\n[python]\nrequires-python = \">=3.12\"\n")).unwrap();
+            fs::write(
+                package.join("commands_plugin.py"),
+                format!("{SOURCE}\n{commands}\n"),
+            )
+            .unwrap();
+        }
         let mut pipeline = QueryPipeline::new(PipelineConfig::default());
         let provider = ModernProvider::load(
             &mut pipeline,
             &[root.join("plugins")],
             None,
             root.join("cache"),
-            &DisabledPlugins::default(),
+            disabled,
         );
-        assert_eq!(provider.plugins(), &[owner()], "{:?}", provider.unavailable());
+        let mut expected: Vec<_> = packages
+            .iter()
+            .map(|(id, _)| PluginId(format!("modern.{id}")))
+            .filter(|owner| !disabled.blocks(owner))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            provider.plugins(),
+            expected.as_slice(),
+            "{:?}",
+            provider.unavailable()
+        );
         (Self { root }, provider, pipeline)
     }
     fn marker(&self, name: &str) -> PathBuf {
@@ -113,12 +137,579 @@ class Fixture(Plugin):
     def stop(self):
         record('stop')
 "#;
+// Reuse the supervised Native fixture to establish legal mixed-runtime
+// capacity pressure; the Modern owners below still traverse real catalog,
+// declaration, router, admission and execution paths.
+mod native_capacity {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crikey_app::{
+        CatalogBuildResult, DisabledPlugins, NativeCommandSnapshot, NativeProvider, PipelineConfig,
+        QueryPipeline, SearchService,
+    };
+    use crikey_core::{Generation, PluginId};
+
+    include!("support/native_command_fixture.rs");
+
+    pub(super) fn fill(search: &mut SearchService) {
+        let (_scratch, _pipeline, mut provider, owner) = setup("capacity");
+        provider
+            .request_catalog_build(&owner, 1, Generation::ZERO)
+            .unwrap();
+        let CatalogBuildResult::Complete(catalog) = complete(&mut provider) else {
+            panic!("native capacity catalog must complete");
+        };
+        catalog.publish(search).unwrap();
+        let commands = snapshot(&provider, &owner);
+        assert_eq!(commands.declarations.len(), 6000);
+        search.intake_native_commands(&commands).unwrap();
+    }
+}
+
+fn action_search(
+    driver: &ModernDriver,
+    search: &mut crikey_app::SearchService,
+) -> std::sync::Arc<dyn crikey_app::PluginActionExecutor> {
+    let endpoint = driver.action_executor();
+    let mut router = crikey_app::PluginActionRouter::default();
+    router.register(driver.plugins(), endpoint.clone()).unwrap();
+    search.set_plugin_action_router(std::sync::Arc::new(router));
+    endpoint
+}
+
+fn invoke_and_complete(
+    search: &crikey_app::SearchService,
+    endpoint: &dyn crikey_app::PluginActionExecutor,
+    reference: &crikey_core::command::CommandRef,
+    argument: Option<&str>,
+) {
+    let crikey_app::CommandSubmission::Action { receipt, .. } = search
+        .invoke_command(reference, argument, search.command_snapshot().revision)
+        .unwrap()
+    else {
+        panic!("plugin command must enter real action admission");
+    };
+    let crikey_app::ActionSubmission::Pending(request_id) = receipt.submission else {
+        panic!("plugin action must be queued");
+    };
+    let mut completions = Vec::new();
+    wait_for(|| {
+        completions.extend(endpoint.poll_plugin_actions());
+        !completions.is_empty()
+    });
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].request_id, request_id);
+    assert_eq!(
+        completions[0].outcome.as_ref().unwrap(),
+        &crikey_app::ActionEffect::Completed
+    );
+}
+
+const EXECUTE: &str = r#"
+    def execute(self, item, action_id, argument):
+        assert item.stable_id == 'installed' and item.target == 'target'
+        assert action_id == 'run' and argument is None
+        record('execute-canonical')
+"#;
+
 const READY: &str = r#"
     def commands(self):
         assert self.catalog_built, 'must use the actual catalog producer'
         record('commands')
         return [Command(command_id='durable', label='Explicit label', item_id='installed', action_id='run')]
 "#;
+
+const FALLBACK_PROVIDER: &str = r#"
+    def build_catalog(self):
+        record('catalog')
+        return [Item(stable_id='installed', label='Literal fallback', target='target',
+                     argument_policy='required',
+                     actions=[Action(action_id='run', label='Run', execution_policy='plugin')])]
+
+    def commands(self):
+        record('commands')
+        return [Command(command_id='fallback', label='Literal fallback', item_id='installed',
+                        action_id='run', argument_policy='required')]
+
+    def suggest(self, query, context):
+        pass
+
+    def execute(self, item, action_id, argument):
+        assert item.stable_id == 'installed' and item.target == 'target'
+        assert action_id == 'run' and argument is not None
+        record('execute-fallback:' + argument)
+"#;
+
+fn fallback_search() -> crikey_app::SearchService {
+    let mut search = crikey_app::SearchService::new(crikey_app::App::new());
+    for stage in [
+        crikey_app::StartupStage::WindowAndHotkey,
+        crikey_app::StartupStage::PersistedCatalog,
+        crikey_app::StartupStage::AcceptQueries,
+    ] {
+        search.complete_stage(stage).unwrap();
+    }
+    search
+}
+
+fn publish_fallback(
+    provider: &mut ModernProvider,
+    search: &mut crikey_app::SearchService,
+) -> crikey_core::command::CommandRef {
+    let owner = PluginId("modern.a".into());
+    provider
+        .request_catalog_build(&owner, 1, Generation::ZERO)
+        .unwrap();
+    let CatalogBuildResult::Complete(catalog) = drain(provider) else {
+        panic!("fallback command catalog must complete");
+    };
+    catalog.publish(search).unwrap();
+    let commands = provider.command_snapshot();
+    let reference = commands.owners[&owner].declarations[0].reference.clone();
+    search.intake_modern_commands(&commands).unwrap();
+    let mut preferences = (*search.command_preferences_snapshot()).clone();
+    preferences.revision += 1;
+    preferences.preferences.fallbacks = vec![reference.clone()];
+    search.publish_command_preferences(std::sync::Arc::new(preferences));
+    reference
+}
+
+#[test]
+fn modern_guest_failure_blocks_fallback_and_same_worker_can_successfully_answer_empty() {
+    use crikey_app::{CommandCompositionContext, OrdinaryProviderState};
+    use crikey_ui::ActionTarget;
+
+    let failing = r#"
+    def suggest(self, query, context):
+        record('query:' + query.text)
+        if query.text == 'failed-request':
+            raise RuntimeError('recoverable guest suggestion failure')
+"#;
+    let (fixture, mut provider, pipeline) =
+        Fixture::load_packages(&[("a", FALLBACK_PROVIDER), ("b", failing)]);
+    let mut search = fallback_search();
+    let reference = publish_fallback(&mut provider, &mut search);
+    let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+    let endpoint = action_search(&driver, &mut search);
+    let mut absent_pipeline = QueryPipeline::new(PipelineConfig::default());
+    let mut absent = crikey_app::NativeProvider::load(&mut absent_pipeline, &[], &DisabledPlugins::default());
+    for (now, query, expected) in [
+        (0, "failed-request", OrdinaryProviderState::Failed),
+        (1000, "empty-request", OrdinaryProviderState::Empty),
+    ] {
+        let generation = search.submit_query(query).unwrap();
+        assert!(search.results().is_empty());
+        driver.submit(generation, query, now, Vec::new(), false, 0);
+        let mut summary = None;
+        wait_for(|| {
+            summary = driver.ordinary_search_summary(1).filter(|summary| {
+                summary.generation == generation
+                    && summary
+                        .providers
+                        .iter()
+                        .all(|provider| provider.state != OrdinaryProviderState::Pending)
+            });
+            summary.is_some()
+        });
+        let summary = summary.unwrap();
+        assert_eq!(summary.providers.len(), 2);
+        assert_eq!(
+            summary
+                .providers
+                .iter()
+                .find(|provider| provider.plugin.0 == "modern.b")
+                .unwrap()
+                .state,
+            expected
+        );
+        let _ = absent.drive_query(&mut absent_pipeline, query, now);
+        let absent_summary = absent_pipeline.ordinary_search_summary(1);
+        assert!(absent_summary.providers.is_empty());
+        let fallback = fallback_from_search(&search, query, &[summary, absent_summary]);
+        let mut context = CommandCompositionContext::root(generation, query);
+        context.fallback = Some(&fallback);
+        let rows = search.compose_command_rows(context);
+        if expected == OrdinaryProviderState::Failed {
+            assert!(!fallback.eligible());
+            assert!(rows.is_empty());
+        } else {
+            assert!(fallback.eligible());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].target, ActionTarget::Command(reference.clone()));
+            invoke_and_complete(&search, endpoint.as_ref(), &reference, Some(query));
+        }
+    }
+    let events = fs::read_to_string(fixture.root.join("plugins/b/events")).unwrap();
+    let queries: Vec<_> = events.lines().filter(|line| line.starts_with("query:")).collect();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].rsplit(':').next(), queries[1].rsplit(':').next());
+}
+
+#[test]
+fn applicable_catalog_busy_owner_blocks_fallback_until_a_successful_fresh_query() {
+    use crikey_app::{CommandCompositionContext, OrdinaryProviderState};
+    use crikey_ui::ActionTarget;
+
+    let gated = r#"
+    def build_catalog(self):
+        (ROOT / 'catalog-entered').touch()
+        deadline = time.monotonic() + 20
+        while not (ROOT / 'catalog-release').exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError('test release not delivered')
+            time.sleep(0.001)
+        return []
+
+    def suggest(self, query, context):
+        record('suggest')
+"#;
+    let (fixture, mut provider, mut pipeline) =
+        Fixture::load_packages(&[("a", FALLBACK_PROVIDER), ("b", gated)]);
+    let mut search = fallback_search();
+    let reference = publish_fallback(&mut provider, &mut search);
+    let busy = PluginId("modern.b".into());
+    provider
+        .request_catalog_build(&busy, 1, Generation::ZERO)
+        .unwrap();
+    let busy_root = fixture.root.join("plugins/b");
+    wait_for(|| busy_root.join("catalog-entered").exists());
+
+    let query = "busy-request";
+    let generation = search.submit_query(query).unwrap();
+    assert!(search.results().is_empty());
+    provider.drive_query(&mut pipeline, query, 0).unwrap();
+    let summary = pipeline.ordinary_search_summary(1);
+    assert_eq!(summary.generation, generation);
+    assert_eq!(
+        summary
+            .providers
+            .iter()
+            .find(|provider| provider.plugin == busy)
+            .unwrap()
+            .state,
+        OrdinaryProviderState::Failed
+    );
+    let fallback = fallback_from_search(&search, query, &[summary]);
+    assert!(!fallback.eligible());
+    let mut context = CommandCompositionContext::root(generation, query);
+    context.fallback = Some(&fallback);
+    assert!(search.compose_command_rows(context).is_empty());
+    let events = fs::read_to_string(busy_root.join("events")).unwrap();
+    assert!(!events.lines().any(|line| line.starts_with("suggest:")));
+
+    fs::write(busy_root.join("catalog-release"), "").unwrap();
+    let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+        panic!("released catalog must complete");
+    };
+    catalog.publish(&mut search).unwrap();
+    search
+        .intake_modern_commands(&provider.command_snapshot())
+        .unwrap();
+    // Catalog completion cannot turn the refused query into successful Empty.
+    let still_failed = fallback_from_search(&search, query, &[pipeline.ordinary_search_summary(1)]);
+    assert!(!still_failed.eligible());
+
+    let generation = search.submit_query(query).unwrap();
+    provider.drive_query(&mut pipeline, query, 1000).unwrap();
+    let summary = pipeline.ordinary_search_summary(1);
+    assert_eq!(summary.generation, generation);
+    assert!(summary
+        .providers
+        .iter()
+        .all(|provider| provider.state == OrdinaryProviderState::Empty));
+    let fallback = fallback_from_search(&search, query, &[summary]);
+    assert!(fallback.eligible());
+    let mut context = CommandCompositionContext::root(generation, query);
+    context.fallback = Some(&fallback);
+    let rows = search.compose_command_rows(context);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target, ActionTarget::Command(reference));
+    let events = fs::read_to_string(busy_root.join("events")).unwrap();
+    assert_eq!(
+        events.lines().filter(|line| line.starts_with("suggest:")).count(),
+        1
+    );
+}
+
+#[test]
+fn mixed_runtime_capacity_refuses_only_exact_owner_and_does_not_republish_siblings() {
+    use crikey_app::{App, CommandCompositionContext, ModernCommandSnapshot, RegistryError, SearchService};
+    use crikey_core::command::CommandRef;
+    use std::sync::Arc;
+
+    let large = r#"
+    def commands(self):
+        return [Command(command_id='c' + str(index), label='C', item_id='installed',
+                        action_id='run') for index in range(4000)]
+"#;
+    let sibling = format!("{READY}\n{EXECUTE}");
+    let (fixture, mut provider, pipeline) =
+        Fixture::load_packages(&[("a", large), ("b", &sibling), ("c", &sibling)]);
+    let a = PluginId("modern.a".into());
+    let b = PluginId("modern.b".into());
+    let c = PluginId("modern.c".into());
+    let mut search = SearchService::new(App::new());
+    native_capacity::fill(&mut search);
+    // Establish a sibling before the rejected owner, so both retention and
+    // admission after the failure are observable in the same complete snapshot.
+    for owner in [&c, &a, &b] {
+        provider
+            .request_catalog_build(owner, 1, Generation::ZERO)
+            .unwrap();
+        let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+            panic!("ordinary catalogs remain valid under command capacity pressure");
+        };
+        catalog.publish(&mut search).unwrap();
+        if owner == &c {
+            search
+                .intake_modern_commands(&provider.command_snapshot())
+                .unwrap();
+        }
+    }
+    let installed = provider.command_snapshot();
+    assert_eq!(installed.owners[&a].declarations.len(), 4000);
+    let sibling_ref = installed.owners[&b].declarations[0].reference.clone();
+    let retained_ref = installed.owners[&c].declarations[0].reference.clone();
+    let retained_epoch = search.command_snapshot().commands[&retained_ref].incarnation;
+    assert_eq!(
+        search.intake_modern_commands(&installed),
+        Err(RegistryError::Limit)
+    );
+    let refused = CommandRef {
+        provider_id: a.clone(),
+        command_id: "c0".into(),
+    };
+    assert!(!search.command_snapshot().commands.contains_key(&refused));
+    assert_eq!(search.command_snapshot().commands.len(), 6003);
+    assert_eq!(
+        search.command_snapshot().commands[&retained_ref].incarnation,
+        retained_epoch
+    );
+
+    let mut preferences = (*search.command_preferences_snapshot()).clone();
+    preferences.revision += 1;
+    preferences.preferences.favorites = vec![refused.clone()];
+    search.publish_command_preferences(Arc::new(preferences));
+    let mut home = CommandCompositionContext::root(Generation::ZERO, "");
+    home.compact = false;
+    let rows = search.compose_command_rows(home);
+    let state = rows[0].command_state.as_ref().unwrap();
+    assert!(!state.available);
+    assert!(rows[0].source.is_none());
+    let reason = state.unavailable_reason.as_deref().unwrap();
+    assert!(reason.contains("modern.a") && reason.contains("Limit"));
+
+    let revision = search.command_snapshot().revision;
+    search.intake_modern_commands(&installed).unwrap();
+    let next = ModernCommandSnapshot {
+        revision: installed.revision + 1,
+        owners: installed.owners.clone(),
+    };
+    search.intake_modern_commands(&next).unwrap();
+    assert_eq!(search.command_snapshot().revision, revision);
+    let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+    let endpoint = action_search(&driver, &mut search);
+    assert!(matches!(
+        search.invoke_command(&refused, None, revision),
+        Err(crikey_app::CommandInvokeError::Unavailable)
+    ));
+    invoke_and_complete(&search, endpoint.as_ref(), &sibling_ref, None);
+    invoke_and_complete(&search, endpoint.as_ref(), &retained_ref, None);
+    for id in ["b", "c"] {
+        let events = fs::read_to_string(fixture.root.join("plugins").join(id).join("events")).unwrap();
+        assert_eq!(
+            events
+                .lines()
+                .filter(|line| line.starts_with("execute-canonical:"))
+                .count(),
+            1
+        );
+    }
+
+    // Revocations later in key order must also survive the same refusal.
+    let mut withdrawn = next;
+    withdrawn.revision += 1;
+    let mut retry = (*withdrawn.owners[&a]).clone();
+    retry.request_id += 1;
+    withdrawn.owners.insert(a, Arc::new(retry));
+    let mut terminal = (*withdrawn.owners[&c]).clone();
+    terminal.status = crikey_app::ModernCommandStatus::Unavailable;
+    terminal.declarations.clear();
+    withdrawn.owners.insert(c, Arc::new(terminal));
+    assert_eq!(
+        search.intake_modern_commands(&withdrawn),
+        Err(RegistryError::Limit)
+    );
+    assert!(matches!(
+        search.invoke_command(&retained_ref, None, search.command_snapshot().revision),
+        Err(crikey_app::CommandInvokeError::Unavailable)
+    ));
+    invoke_and_complete(&search, endpoint.as_ref(), &sibling_ref, None);
+}
+
+#[test]
+fn live_policy_resume_restores_exact_source_without_new_provider_publication() {
+    use crikey_app::{App, CommandInvokeError, SearchService};
+
+    let callback = format!("{READY}\n{EXECUTE}");
+    let (fixture, mut provider, pipeline) = Fixture::load(&callback);
+    provider
+        .request_catalog_build(&owner(), 9, Generation::ZERO)
+        .unwrap();
+    let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+        panic!("catalog must complete");
+    };
+    let mut search = SearchService::new(App::new());
+    catalog.publish(&mut search).unwrap();
+    let installed = provider.command_snapshot();
+    search.intake_modern_commands(&installed).unwrap();
+    let reference = installed.owners[&owner()].declarations[0].reference.clone();
+    let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+    let endpoint = action_search(&driver, &mut search);
+    let queued_revision = search.command_snapshot().revision;
+    search.set_command_owner_enabled(&owner(), false).unwrap();
+    let disabled_revision = search.command_snapshot().revision;
+    search.set_command_owner_enabled(&owner(), false).unwrap();
+    assert_eq!(search.command_snapshot().revision, disabled_revision);
+    assert!(matches!(
+        search.invoke_command(&reference, None, queued_revision),
+        Err(CommandInvokeError::Stale { .. })
+    ));
+    assert!(matches!(
+        search.invoke_command(&reference, None, disabled_revision),
+        Err(CommandInvokeError::Unavailable)
+    ));
+    assert!(!fixture
+        .events()
+        .lines()
+        .any(|line| line.starts_with("execute-canonical:")));
+
+    // This is the live reload edge, not another catalog build or hot-load.
+    search.set_command_owner_enabled(&owner(), true).unwrap();
+    assert!(driver.command_changes_since(installed.revision).is_none());
+    search.intake_modern_commands(&installed).unwrap();
+    assert!(matches!(
+        search.invoke_command(&reference, None, queued_revision),
+        Err(CommandInvokeError::Stale { .. })
+    ));
+    invoke_and_complete(&search, endpoint.as_ref(), &reference, None);
+    let events = fixture.events();
+    assert_eq!(
+        events.lines().filter(|line| line.starts_with("catalog:")).count(),
+        1
+    );
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.starts_with("commands:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.starts_with("execute-canonical:"))
+            .count(),
+        1
+    );
+
+    // Package-offline withdrawal is irreversible without fresh admission.
+    search.withdraw_command_catalog(&owner()).unwrap();
+    search.set_command_owner_enabled(&owner(), false).unwrap();
+    search.set_command_owner_enabled(&owner(), true).unwrap();
+    search.intake_modern_commands(&installed).unwrap();
+    let mut unrelated_revision = (*installed).clone();
+    unrelated_revision.revision += 1;
+    search.intake_modern_commands(&unrelated_revision).unwrap();
+    assert!(matches!(
+        search.invoke_command(&reference, None, search.command_snapshot().revision),
+        Err(CommandInvokeError::Unavailable)
+    ));
+}
+
+#[test]
+fn policy_resume_revalidates_canonical_items_and_observes_source_invalidation() {
+    use crikey_app::{App, CommandInvokeError, SearchService};
+
+    let callback = format!("{READY}\n{EXECUTE}");
+    let (fixture, mut provider, pipeline) = Fixture::load(&callback);
+    provider
+        .request_catalog_build(&owner(), 1, Generation::ZERO)
+        .unwrap();
+    let CatalogBuildResult::Complete(catalog) = drain(&mut provider) else {
+        panic!("catalog must complete");
+    };
+    let installed = provider.command_snapshot();
+    let source = &installed.owners[&owner()];
+    let reference = source.declarations[0].reference.clone();
+    let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+    for invalidate_source in [false, true] {
+        let mut search = SearchService::new(App::new());
+        search
+            .replace_catalog(&owner(), 1, catalog.items.clone())
+            .unwrap();
+        search
+            .accept_command_catalog(&owner(), 1, Generation::ZERO)
+            .unwrap();
+        search.intake_modern_commands(&installed).unwrap();
+        let _endpoint = action_search(&driver, &mut search);
+        search.set_command_owner_enabled(&owner(), false).unwrap();
+        if invalidate_source {
+            assert!(driver.invalidate_command_source(&owner(), source.request_id));
+            search.intake_modern_commands(&driver.command_snapshot()).unwrap();
+        } else {
+            // A current catalog can no longer contain the declared action.
+            // Re-enabling policy is not permission to reuse the frozen old item.
+            let mut changed = catalog.items.clone();
+            changed[0].actions.retain(|action| action.action_id.0 != "run");
+            search.replace_catalog(&owner(), 1, changed).unwrap();
+            search
+                .accept_command_catalog(&owner(), 1, Generation::ZERO)
+                .unwrap();
+        }
+        search.set_command_owner_enabled(&owner(), true).unwrap();
+        assert!(matches!(
+            search.invoke_command(&reference, None, search.command_snapshot().revision),
+            Err(CommandInvokeError::Unavailable)
+        ));
+    }
+    assert!(!fixture
+        .events()
+        .lines()
+        .any(|line| line.starts_with("execute-canonical:")));
+}
+
+#[test]
+fn policy_enable_cannot_hotload_an_owner_excluded_at_startup() {
+    use crikey_app::{App, CommandInvokeError, SearchService};
+    use crikey_core::command::CommandRef;
+
+    let disabled = DisabledPlugins::from_ids([owner().0]);
+    let (fixture, provider, pipeline) = Fixture::load_packages_with_policy(&[("fixture", READY)], &disabled);
+    assert!(!fixture.marker("events").exists());
+    let driver = ModernDriver::spawn(provider, pipeline, |_| {});
+    let mut search = SearchService::new(App::new());
+    search.set_command_owner_enabled(&owner(), false).unwrap();
+    search.set_command_owner_enabled(&owner(), true).unwrap();
+    search.intake_modern_commands(&driver.command_snapshot()).unwrap();
+    let reference = CommandRef {
+        provider_id: owner(),
+        command_id: "durable".into(),
+    };
+    assert!(matches!(
+        search.invoke_command(&reference, None, search.command_snapshot().revision),
+        Err(CommandInvokeError::Unavailable)
+    ));
+    assert!(driver.plugins().is_empty());
+    assert!(driver.command_snapshot().owners.is_empty());
+    assert!(!fixture.marker("events").exists());
+}
 
 #[test]
 fn negotiated_declarations_use_catalog_producer_and_survive_healthy_static_release() {

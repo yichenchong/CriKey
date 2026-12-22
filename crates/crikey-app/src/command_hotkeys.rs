@@ -136,12 +136,25 @@ impl RegistrationState {
     /// fresh desired-only conflicts but never steals actual cross-owner grabs.
     /// Replacements acquire the new key before releasing the old one. A failed
     /// release becomes an unrouted cleanup obligation, never fictional success.
+    #[cfg(test)]
     pub fn reconcile(
         &mut self,
         service: &mut dyn HotkeyService,
         registry: &CommandRegistrySnapshot,
         preferences: &CommandPreferencesSnapshot,
         activation: Option<&str>,
+    ) -> ReconcileReport {
+        self.reconcile_progress(service, registry, preferences, activation, |_| true, |_| {})
+    }
+
+    fn reconcile_progress(
+        &mut self,
+        service: &mut dyn HotkeyService,
+        registry: &CommandRegistrySnapshot,
+        preferences: &CommandPreferencesSnapshot,
+        activation: Option<&str>,
+        mut commit: impl FnMut(&BindingOwner) -> bool,
+        mut publish: impl FnMut(&Self),
     ) -> ReconcileReport {
         let mut report = ReconcileReport {
             registry_revision: registry.revision,
@@ -223,15 +236,20 @@ impl RegistrationState {
             })
             .cloned()
             .collect();
-        for owner in removed {
-            if let Some(old) = self.active.remove(&owner) {
-                if let Err(error) = service.unregister(&binding(&old.accelerator)) {
-                    self.cleanup.insert(old.accelerator.clone());
-                    report
-                        .cleanup_failures
-                        .push(failure(&old.accelerator, "remove", error));
-                }
+        let retired: Vec<_> = removed
+            .iter()
+            .filter_map(|owner| self.active.remove(owner))
+            .collect();
+        publish(self);
+        for old in retired {
+            if let Err(error) = service.unregister(&binding(&old.accelerator)) {
+                self.cleanup.insert(old.accelerator.clone());
+                report
+                    .cleanup_failures
+                    .push(failure(&old.accelerator, "remove", error));
             }
+        }
+        for owner in removed {
             report
                 .bindings
                 .entry(owner)
@@ -273,6 +291,9 @@ impl RegistrationState {
                     }]));
             }
         }
+        // Refresh surviving physical routes before any independent approval can
+        // block this worker. New bindings publish at their own ownership commit.
+        publish(self);
         for (owner, key) in canonical {
             if self
                 .cancellation
@@ -305,12 +326,25 @@ impl RegistrationState {
                 );
                 continue;
             }
-            if let Some(old) = self.active.get(&owner).cloned() {
+            // Approval can succeed concurrently with cancellation/supersession.
+            // Commit ownership against the current desired publication before
+            // risking a still-working old grab. Obsolete new grabs only retire.
+            if !commit(&owner) {
+                if let Err(error) = service.unregister(&binding(&key)) {
+                    self.cleanup.insert(key.clone());
+                    report
+                        .cleanup_failures
+                        .push(failure(&key, "release superseded", error));
+                }
+                break;
+            }
+            if let Some(old) = self.active.remove(&owner) {
+                // Retire the old route before releasing its physical ownership.
+                publish(self);
                 if let Err(error) = service.unregister(&binding(&old.accelerator)) {
                     let mut errors = vec![failure(&old.accelerator, "release previous", error)];
                     // Release refusal leaves physical ownership unresolved. Do not
                     // claim re-registering an idempotent backend proves it live.
-                    self.active.remove(&owner);
                     self.cleanup.insert(old.accelerator);
                     if let Err(error) = service.unregister(&binding(&key)) {
                         errors.push(failure(&key, "rollback replacement", error));
@@ -329,6 +363,7 @@ impl RegistrationState {
                     incarnation,
                 },
             );
+            publish(self);
         }
         self.revision = revision;
         let mut routes = self.routes.lock().unwrap_or_else(|error| error.into_inner());
@@ -591,11 +626,53 @@ impl CommandHotkeys {
                         .map(|cancel| (cancel.clone(), cancel.epoch()));
                     state.latest.take().expect("desired snapshot")
                 };
-                let report = registrations.reconcile(
+                let report = registrations.reconcile_progress(
                     service.as_mut(),
                     &desired.registry,
                     &desired.preferences,
                     desired.activation.as_deref(),
+                    |owner| {
+                        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.stop || state.publication != desired.publication {
+                            return false;
+                        }
+                        // This mutex is also desired-admission's lock: removal
+                        // of the old route is the serialized ownership commit.
+                        // Never hold it over native operations/callbacks.
+                        state.routes.retain(|_, event| &event.owner != owner);
+                        true
+                    },
+                    |registrations| {
+                        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        // Even superseded work must retire a route before releasing
+                        // it. It may never admit a route for an obsolete desired set.
+                        state.routes.retain(|key, event| {
+                            registrations.active.get(&event.owner).is_some_and(|active| {
+                                active.accelerator == *key && active.incarnation == event.incarnation
+                            })
+                        });
+                        if !state.stop && state.publication == desired.publication {
+                            for (owner, active) in &registrations.active {
+                                if let Some(receipt) = state.routes.get_mut(&active.accelerator) {
+                                    receipt.binding_revision = desired.publication;
+                                    receipt.registry_revision = desired.registry.revision;
+                                    receipt.preference_revision = desired.preferences.revision;
+                                } else {
+                                    state.routes.insert(
+                                        active.accelerator.clone(),
+                                        QueuedHotkey {
+                                            owner: owner.clone(),
+                                            accelerator: active.accelerator.clone(),
+                                            binding_revision: desired.publication,
+                                            incarnation: active.incarnation,
+                                            registry_revision: desired.registry.revision,
+                                            preference_revision: desired.preferences.revision,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    },
                 );
                 let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 // Superseded work can still have changed physical ownership.
@@ -746,12 +823,16 @@ impl CommandHotkeys {
         {
             return None;
         }
-        if registry.revision != event.registry_revision || preferences.revision != event.preference_revision {
-            return None;
-        }
         match &event.owner {
+            // Launcher authority is its current publication and exact physical
+            // route, not unrelated command registry/configuration availability.
             BindingOwner::Launcher => Some(HotkeyDispatch::Launcher),
             BindingOwner::Command(reference) => {
+                if registry.revision != event.registry_revision
+                    || preferences.revision != event.preference_revision
+                {
+                    return None;
+                }
                 // Desired presence is authority to keep a preserved old chord,
                 // not a requirement that it equal the newly requested chord.
                 if !preferences
@@ -1382,6 +1463,256 @@ mod tests {
         assert!(runtime.shutdown().is_empty());
         assert!(resources.lock().unwrap().held.is_empty());
         assert!(resources.lock().unwrap().handler.is_none());
+    }
+
+    #[test]
+    fn launcher_routes_publish_before_independent_approval_initially_and_after_replacement() {
+        use std::{sync::mpsc, time::Duration};
+
+        struct GatedService {
+            resources: Arc<Mutex<RecordingService>>,
+            entered: mpsc::Sender<String>,
+            release: mpsc::Receiver<()>,
+        }
+        impl HotkeyService for GatedService {
+            fn register(&mut self, binding: &HotkeyBinding) -> crikey_core::Result<()> {
+                if matches!(binding.accelerator.as_str(), "Ctrl+A" | "Ctrl+B") {
+                    self.entered.send(binding.accelerator.clone()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                self.resources.lock().unwrap().register(binding)
+            }
+            fn unregister(&mut self, binding: &HotkeyBinding) -> crikey_core::Result<()> {
+                self.resources.lock().unwrap().unregister(binding)
+            }
+            fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
+                self.resources.lock().unwrap().set_activation_handler(handler);
+            }
+        }
+
+        let resources = Arc::new(Mutex::new(RecordingService::default()));
+        let backend = Arc::clone(&resources);
+        let (entered, entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let mut runtime = CommandHotkeys::new(
+            move || {
+                Ok(Box::new(GatedService {
+                    resources: backend,
+                    entered,
+                    release: released,
+                }))
+            },
+            move || {
+                let _ = wake.send(());
+            },
+        );
+        let complete = |runtime: &CommandHotkeys| loop {
+            if let Some(report) = runtime.take_report() {
+                break report;
+            }
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+        };
+        let emit = |key: &str| resources.lock().unwrap().handler.as_ref().unwrap()(&binding(key));
+        let (registry, mut preferences) = snapshots("Ctrl+A");
+        let mut previous = None;
+        for (launcher, command) in [("Ctrl+C", "Ctrl+A"), ("Ctrl+D", "Ctrl+B")] {
+            if command == "Ctrl+B" {
+                replacement(&mut preferences, command);
+            }
+            runtime.reconcile(
+                Arc::new(registry.clone()),
+                Arc::new(preferences.clone()),
+                Some(launcher.into()),
+            );
+            assert_eq!(entries.recv_timeout(Duration::from_secs(3)).unwrap(), command);
+            assert!(
+                runtime.take_report().is_none(),
+                "the second approval is still held"
+            );
+            assert_eq!(
+                runtime.active_binding(&BindingOwner::Launcher).as_deref(),
+                Some(launcher)
+            );
+            if let Some(stale) = previous.as_ref() {
+                assert!(runtime.resolve_event(stale, &registry, &preferences).is_none());
+                emit("Ctrl+C");
+                assert!(
+                    runtime.drain_events().is_empty(),
+                    "released launcher must not route"
+                );
+            }
+            emit(launcher);
+            let receipt = runtime
+                .drain_events()
+                .pop()
+                .expect("registered callback must enqueue");
+            assert_eq!(
+                runtime.resolve_event(&receipt, &registry, &preferences),
+                Some(HotkeyDispatch::Launcher),
+            );
+            previous = Some(receipt);
+            assert!(resources.lock().unwrap().held.contains(launcher));
+            assert!(!resources.lock().unwrap().held.contains(command));
+            if command == "Ctrl+B" {
+                // Supersede the held approval with removal. This backend can
+                // still return success late; neither callback may regain a route.
+                preferences.revision += 1;
+                preferences.preferences.records.clear();
+                runtime.reconcile(Arc::new(registry.clone()), Arc::new(preferences.clone()), None);
+                emit(launcher);
+                assert!(runtime.drain_events().is_empty());
+                assert!(runtime
+                    .resolve_event(previous.as_ref().unwrap(), &registry, &preferences)
+                    .is_none());
+                release.send(()).unwrap();
+                complete(&runtime);
+                emit(launcher);
+                emit(command);
+                assert!(runtime.drain_events().is_empty());
+                assert!(resources.lock().unwrap().held.is_empty());
+            } else {
+                release.send(()).unwrap();
+                let report = complete(&runtime);
+                assert_eq!(
+                    report.bindings[&BindingOwner::Launcher].active.as_deref(),
+                    Some(launcher)
+                );
+                assert_eq!(
+                    report.bindings[&BindingOwner::Command(reference())]
+                        .active
+                        .as_deref(),
+                    Some(command),
+                );
+            }
+        }
+        assert!(runtime.shutdown().is_empty());
+        assert!(resources.lock().unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn late_successful_launcher_replacement_cannot_release_newer_desired_held_chord() {
+        use std::{sync::mpsc, time::Duration};
+
+        struct LateSuccess {
+            resources: Arc<Mutex<RecordingService>>,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl HotkeyService for LateSuccess {
+            fn register(&mut self, binding: &HotkeyBinding) -> crikey_core::Result<()> {
+                if binding.accelerator == "Ctrl+D" {
+                    self.entered.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                self.resources.lock().unwrap().register(binding)
+            }
+            fn unregister(&mut self, binding: &HotkeyBinding) -> crikey_core::Result<()> {
+                self.resources.lock().unwrap().unregister(binding)
+            }
+            fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
+                self.resources.lock().unwrap().set_activation_handler(handler);
+            }
+        }
+
+        for rollback_refused in [false, true] {
+            let resources = Arc::new(Mutex::new(RecordingService::default()));
+            let backend = Arc::clone(&resources);
+            let (entered, entries) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let (wake, wakes) = mpsc::channel();
+            let mut runtime = CommandHotkeys::new(
+                move || {
+                    Ok(Box::new(LateSuccess {
+                        resources: backend,
+                        entered,
+                        release: released,
+                    }))
+                },
+                move || {
+                    let _ = wake.send(());
+                },
+            );
+            let complete = |runtime: &CommandHotkeys| loop {
+                if let Some(report) = runtime.take_report() {
+                    break report;
+                }
+                wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            };
+            let emit = |key: &str| resources.lock().unwrap().handler.as_ref().unwrap()(&binding(key));
+            let (registry, mut preferences) = snapshots("Ctrl+A");
+            preferences.preferences.records.clear();
+            runtime.reconcile(
+                Arc::new(registry.clone()),
+                Arc::new(preferences.clone()),
+                Some("Ctrl+C".into()),
+            );
+            complete(&runtime);
+            // Any unnecessary re-approval of the existing chord would fail.
+            resources.lock().unwrap().refusals.insert((true, "Ctrl+C".into()));
+            if rollback_refused {
+                resources
+                    .lock()
+                    .unwrap()
+                    .refusals
+                    .insert((false, "Ctrl+D".into()));
+            }
+            runtime.reconcile(
+                Arc::new(registry.clone()),
+                Arc::new(preferences.clone()),
+                Some("Ctrl+D".into()),
+            );
+            entries.recv_timeout(Duration::from_secs(3)).unwrap();
+            runtime.reconcile(
+                Arc::new(registry.clone()),
+                Arc::new(preferences.clone()),
+                Some("Ctrl+C".into()),
+            );
+            emit("Ctrl+C");
+            let held = runtime.drain_events().pop().unwrap();
+            assert_eq!(
+                runtime.resolve_event(&held, &registry, &preferences),
+                Some(HotkeyDispatch::Launcher)
+            );
+            release.send(()).unwrap();
+            let report = complete(&runtime);
+            assert_eq!(
+                report.bindings[&BindingOwner::Launcher].active.as_deref(),
+                Some("Ctrl+C")
+            );
+            assert_eq!(
+                runtime.resolve_event(&held, &registry, &preferences),
+                Some(HotkeyDispatch::Launcher)
+            );
+            emit("Ctrl+D");
+            assert!(
+                runtime.drain_events().is_empty(),
+                "obsolete approval must never route"
+            );
+            emit("Ctrl+C");
+            assert_eq!(
+                runtime.resolve_event(&runtime.drain_events().pop().unwrap(), &registry, &preferences),
+                Some(HotkeyDispatch::Launcher),
+            );
+            {
+                let physical = resources.lock().unwrap();
+                assert!(!physical.calls.contains(&(false, "Ctrl+C".into())));
+                assert_eq!(
+                    physical
+                        .calls
+                        .iter()
+                        .filter(|(register, key)| *register && key == "Ctrl+C")
+                        .count(),
+                    1
+                );
+                assert!(physical.held.contains("Ctrl+C"));
+                assert_eq!(physical.held.contains("Ctrl+D"), rollback_refused);
+            }
+            assert_eq!(!report.cleanup_failures.is_empty(), rollback_refused);
+            resources.lock().unwrap().refusals.clear();
+            assert!(runtime.shutdown().is_empty());
+            assert!(resources.lock().unwrap().held.is_empty());
+        }
     }
 
     struct ApprovalService {
