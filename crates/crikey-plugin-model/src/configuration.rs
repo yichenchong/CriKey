@@ -311,7 +311,14 @@ impl ConfigurationField {
     /// secret: an error message is a diagnostic, and a diagnostic that echoed an
     /// API token would leak it into every log that captured it (spec 21.3).
     pub fn validate(&self, value: &str) -> Result<(), FieldViolation> {
-        let quoted = self.quote(value);
+        self.validate_with_privacy(value, false)
+    }
+
+    /// Retained-value provenance can strengthen, never weaken, declaration
+    /// privacy. Applies to both the rejected value and allowed-value details.
+    pub fn validate_with_privacy(&self, value: &str, retained_private: bool) -> Result<(), FieldViolation> {
+        let secret = self.secret || retained_private;
+        let quoted = Self::quote(value, secret);
         let numeric = match self.kind {
             ConfigurationKind::String | ConfigurationKind::Path => None,
             ConfigurationKind::Integer => {
@@ -383,7 +390,7 @@ impl ConfigurationField {
             // listing them would hand out the secret set that redacting the
             // submitted value just protected (spec 21.3). The COUNT is safe to
             // state; the values are not.
-            let choices = if self.secret {
+            let choices = if secret {
                 format!("one of the {} declared values", self.allowed.len())
             } else {
                 format!("one of the declared values: {}", self.allowed.join(", "))
@@ -401,8 +408,8 @@ impl ConfigurationField {
     ///
     /// The single choke point through which any of this module's messages may
     /// mention a value, so the secret rule cannot be forgotten in one branch.
-    fn quote(&self, value: &str) -> String {
-        if self.secret {
+    fn quote(value: &str, secret: bool) -> String {
+        if secret {
             REDACTED.to_owned()
         } else {
             format!("`{value}`")

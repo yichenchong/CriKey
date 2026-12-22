@@ -202,6 +202,7 @@ mod native_preview;
 #[derive(Debug, Clone)]
 struct LoadedPlugin {
     plugin: PluginId,
+    configuration: Option<crikey_config::PackageSchemaSource>,
     key: WorkerKey,
     launch: LaunchSpec,
     worker_options: WorkerOptions,
@@ -1463,6 +1464,11 @@ impl NativeProvider {
         self.plugins.push(plugin.clone());
         self.loaded.push(LoadedPlugin {
             plugin,
+            configuration: Some(crikey_config::PackageSchemaSource {
+                package: directory.to_owned(),
+                manifest: text,
+                configuration: (runtime == Runtime::Native).then_some(manifest.configuration),
+            }),
             key,
             launch,
             worker_options: options,
@@ -1544,6 +1550,22 @@ impl NativeProvider {
             .map(|loaded| (loaded.plugin.clone(), loaded.permissions.clone()))
             .collect()
     }
+    /// Transfers exact admitted manifest provenance once, before driver startup.
+    pub fn take_configuration_packages(&mut self) -> BTreeMap<PluginId, crikey_config::PackageSchemaSource> {
+        self.loaded
+            .iter_mut()
+            .map(|loaded| {
+                (
+                    loaded.plugin.clone(),
+                    loaded
+                        .configuration
+                        .take()
+                        .expect("configuration provenance transferred once"),
+                )
+            })
+            .collect()
+    }
+
     /// The namespaced native plugins that loaded successfully.
     pub fn plugins(&self) -> &[PluginId] {
         &self.plugins

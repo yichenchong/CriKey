@@ -7,6 +7,9 @@
 //! `CRIKEY_*_DIR` directories, so no test can see another's configuration and
 //! none touches the developer's real one.
 
+#[path = "../src/native_fixture.rs"]
+mod native_fixture;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -610,6 +613,99 @@ fn installing_a_source_that_is_not_a_plugin_fails_with_a_named_reason() {
         run.stdout.is_empty(),
         "a failed install must print no success report; {run}"
     );
+}
+
+#[test]
+fn standalone_package_mutations_preserve_private_values_across_public_reinstall() {
+    for id in ["dev.settings.demo", "tools+notes"] {
+        let host = Host::new(&format!("privacy-reinstall-{id}"));
+        let plugin = format!("native.{id}");
+        let key = format!("plugins.{plugin}.settings.token");
+        let source = buildable_native_plugin(&host.subdir("source"), id);
+        let entrypoint = native_fixture::write_native_payload(&source);
+        // This regression installs an actual SDK binary, not the unrelated
+        // packaging-only helper's opaque placeholder payload.
+        fs::remove_file(source.join("bin").join(id)).unwrap();
+        let original = fs::read_to_string(source.join("crikey.toml"))
+            .unwrap()
+            .replace(&format!("bin/{id}"), &entrypoint);
+        let schema = |secret: bool| {
+            format!(
+            "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = {secret}\n[[configuration.field]]\nname = \"fresh\"\ntype = \"boolean\"\ndefault = false\n"
+        )
+        };
+        fs::write(source.join("crikey.toml"), format!("{original}{}", schema(true))).unwrap();
+        assert_completed(
+            &host.run(&[
+                "plugin",
+                "install",
+                "--unsigned-policy",
+                "allow",
+                source.to_str().unwrap(),
+            ]),
+            EX_OK,
+        );
+        let config = host.subdir("config");
+        fs::write(
+            config.join("config.toml"),
+            format!("[plugins.\"{plugin}\".settings]\ntoken = \"standalone-private-canary\"\n"),
+        )
+        .unwrap();
+        // No earlier config read establishes history: Remove must preserve the
+        // actual accepted declaration under the real lock before its rename.
+        assert_completed(&host.run(&["plugin", "remove", plugin.as_str()]), EX_OK);
+        let privacy = config.join(".configuration-privacy.json");
+        let metadata = fs::read_to_string(&privacy).unwrap();
+        assert!(metadata.contains(key.as_str()));
+        assert!(!metadata.contains("standalone-private-canary"));
+        let public = original.replace("version = \"0.4.0\"", "version = \"0.5.0\"");
+        fs::write(source.join("crikey.toml"), format!("{public}{}", schema(false))).unwrap();
+        assert_completed(
+            &host.run(&[
+                "plugin",
+                "install",
+                "--unsigned-policy",
+                "allow",
+                source.to_str().unwrap(),
+            ]),
+            EX_OK,
+        );
+        let retained = host.run(&["config", "get", key.as_str()]);
+        assert_completed(&retained, EX_OK);
+        let rows = parse(&retained);
+        assert_eq!(rows[0].field("secret", &retained), "true");
+        assert_eq!(rows[0].field("value", &retained), "<redacted>");
+        assert!(!retained.stderr.contains("standalone-private-canary"));
+        let fresh_key = format!("plugins.{plugin}.settings.fresh");
+        let fresh = host.run(&["config", "get", fresh_key.as_str()]);
+        assert_completed(&fresh, EX_OK);
+        let rows = parse(&fresh);
+        assert_eq!(rows[0].field("secret", &fresh), "false");
+        assert_eq!(rows[0].field("value", &fresh), "false");
+        assert!(fs::read_to_string(config.join("config.toml"))
+            .unwrap()
+            .contains("standalone-private-canary"));
+
+        fs::write(&privacy, r#"{"version":"standalone-private-canary"}"#).unwrap();
+        let refused = host.run(&[
+            "plugin",
+            "install",
+            "--unsigned-policy",
+            "allow",
+            source.to_str().unwrap(),
+        ]);
+        assert_completed(&refused, EX_INVALID);
+        assert!(refused.stdout.is_empty());
+        assert!(!refused.stderr.contains("standalone-private-canary"));
+        let managed = host.path.join(format!("data/plugins/native/{id}/crikey.toml"));
+        assert!(fs::read_to_string(managed)
+            .unwrap()
+            .contains("version = \"0.5.0\""));
+        assert_eq!(
+            fs::read_to_string(privacy).unwrap(),
+            r#"{"version":"standalone-private-canary"}"#
+        );
+    }
 }
 
 /// `plugin install` enforces the operator's unsigned-package policy (ADR-0012).

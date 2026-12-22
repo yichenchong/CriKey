@@ -340,6 +340,7 @@ pub(crate) struct Management {
     refresh_pending: bool,
     focus: Option<(crikey_ui::ViewId, Option<String>)>,
     pending_category: Option<crikey_ui::settings_management::Category>,
+    package_unavailable: bool,
 }
 impl Management {
     pub fn new() -> Self {
@@ -354,7 +355,19 @@ impl Management {
             refresh_pending: false,
             focus: None,
             pending_category: None,
+            package_unavailable: false,
         }
+    }
+    pub(crate) fn package_worker(
+        &mut self,
+        result: Result<crikey_app::package_jobs::PackageJobs, std::io::Error>,
+    ) -> Option<crikey_app::package_jobs::PackageJobs> {
+        result.map_err(|_| {
+            let message = "Package management unavailable: configured roots exceed worker bounds or the worker could not start";
+            eprintln!("crikey: {message}");
+            self.package_unavailable = true;
+            self.panel.notice = message.into();
+        }).ok()
     }
     pub(crate) fn observe_runtime_state(&mut self, state: PluginAdmission) {
         use crikey_ui::settings_management::RuntimeState;
@@ -377,6 +390,17 @@ impl Management {
                 self.refresh(view, worker);
             }
         }
+    }
+    pub(crate) fn observe_configuration_authority(
+        &mut self,
+        state: super::command_preferences::CompletionState,
+    ) -> bool {
+        use super::command_preferences::CompletionState;
+        let authoritative = state == CompletionState::Authoritative;
+        if !authoritative {
+            self.configuration_unavailable(state == CompletionState::SchemaUnavailable);
+        }
+        authoritative
     }
     pub fn configuration_unavailable(&mut self, schema_rejected: bool) {
         self.panel.notice =
@@ -554,7 +578,7 @@ impl Management {
         request: crikey_ui::settings_management::Request,
         view: crikey_ui::ViewId,
         worker: &super::command_preferences::PreferenceWorker,
-        packages: &crikey_app::package_jobs::PackageJobs,
+        packages: Option<&crikey_app::package_jobs::PackageJobs>,
     ) {
         use super::command_preferences::{SettingsOperation as S, SettingsTarget};
         use crikey_app::package_jobs::{PackageOperation as P, PackageShowTarget};
@@ -647,7 +671,11 @@ impl Management {
             R::Diagnose(id) => P::Doctor(id),
             R::Cancel(id) => {
                 use crikey_app::package_jobs::CancellationStatus;
-                self.panel.notice = match self.ids.get(&id).map(|id| packages.cancel(*id)) {
+                self.panel.notice = match self
+                    .ids
+                    .get(&id)
+                    .and_then(|id| packages.map(|packages| packages.cancel(*id)))
+                {
                     Some(CancellationStatus::Requested) => {
                         "Cancellation requested; waiting for the actual terminal result"
                     }
@@ -661,15 +689,11 @@ impl Management {
                 return;
             }
         };
-        // Explicit bounded history policy: evict only already delivered terminals.
-        if self.ids.len() >= 128 {
-            if let Some(id) = self.jobs.iter().find(|(_, job)| job.terminal).map(|(id, _)| *id) {
-                if self.ids.get(&id).is_some_and(|job| packages.forget(*job)) {
-                    self.ids.remove(&id);
-                    self.jobs.remove(&id);
-                }
-            }
-        }
+        let Some(packages) = packages else {
+            self.panel.notice = "Package management unavailable; launcher settings remain available".into();
+            return;
+        };
+        self.make_package_history_room(packages);
         match packages.submit(operation) {
             Ok(id) => {
                 self.ids.insert(crikey_ui::next_setting_edit_id(), id);
@@ -677,6 +701,18 @@ impl Management {
             }
             Err(_) => {
                 self.panel.notice = "Package job refused: input, capacity or ownership unavailable".into()
+            }
+        }
+    }
+    fn make_package_history_room(&mut self, packages: &crikey_app::package_jobs::PackageJobs) {
+        // Both explicit requests and mutation-triggered inventory use the same
+        // bounded policy; never evict a running or undelivered terminal job.
+        if self.ids.len() >= 128 {
+            if let Some(id) = self.jobs.iter().find(|(_, job)| job.terminal).map(|(id, _)| *id) {
+                if self.ids.get(&id).is_some_and(|job| packages.forget(*job)) {
+                    self.ids.remove(&id);
+                    self.jobs.remove(&id);
+                }
             }
         }
     }
@@ -762,7 +798,9 @@ impl Management {
                         })
                         .collect::<Vec<_>>()
                         .into();
-                    self.panel.notice = if results.truncated {
+                    self.panel.notice = if self.package_unavailable {
+                        "Package management unavailable; launcher settings remain available"
+                    } else if results.truncated {
                         "Results truncated; narrow the search"
                     } else {
                         ""
@@ -812,6 +850,19 @@ impl Management {
                 }
                 Err(failure) => {
                     self.edit = None;
+                    if matches!(
+                        failure,
+                        SettingsFailure::Unsupported | SettingsFailure::Projection
+                    ) {
+                        // A successful reload can refuse metadata without losing
+                        // authority. Publish no fields, not another owner's or
+                        // a retired schema's last public/private projection.
+                        self.panel.authoritative = true;
+                        self.panel.schema_rejected = false;
+                        self.panel.fields = Default::default();
+                        self.panel.projection_config = response.config_revision;
+                        self.panel.projection_schema = response.schema_revision;
+                    }
                     if failure == SettingsFailure::StaleSchema {
                         // The typed refusal itself revokes private editor state,
                         // even when a failed reload retains the last schema revision.
@@ -830,7 +881,10 @@ impl Management {
                         SettingsFailure::Conflict => "Configuration changed. Draft retained; refresh settings and explicitly rebase before saving",
                         SettingsFailure::StaleSchema => "Setting declaration changed. Secret drafts were cleared; refresh before editing. Nonsecret drafts are retained",
                         SettingsFailure::Unavailable => "Configuration authority unavailable; no edit accepted",
+                        SettingsFailure::Unsupported => "This package has no supported settings declaration",
+                        SettingsFailure::Projection => "Settings metadata exceeds display limits; configuration authority remains available",
                         SettingsFailure::Invalid => "Edit rejected by the setting declaration; draft retained",
+                        SettingsFailure::Write => "Setting could not be written to disk; draft retained",
                         SettingsFailure::PersistedReload => "Setting was saved, but effective reload failed. Do not assume the old value remains on disk",
                     }.into();
                 }
@@ -897,7 +951,8 @@ impl Management {
                 },
             );
         }
-        if refresh_inventory && self.ids.len() < 128 {
+        if refresh_inventory {
+            self.make_package_history_room(packages);
             if let Ok(id) = packages.submit(crikey_app::package_jobs::PackageOperation::List) {
                 self.ids.insert(crikey_ui::next_setting_edit_id(), id);
             }
@@ -1045,6 +1100,46 @@ impl ExpectedRuntime {
         }
         let stopped: std::collections::BTreeSet<_> = proof.owners().iter().collect();
         stopped.len() == self.declared && self.owners.iter().eq(stopped)
+    }
+}
+
+pub(crate) fn retire_package_commands(
+    search: &mut crikey_app::SearchService,
+    configuration: &super::command_preferences::PreferenceWorker,
+    hotkeys: &crikey_app::CommandHotkeys,
+    owners: &[crikey_core::PluginId],
+) -> Result<(), crikey_app::RegistryError> {
+    configuration.retire_runtime_packages();
+    hotkeys.revoke_owners(owners);
+    search.revoke_runtime_owners(owners)
+}
+
+pub(crate) fn spawn_package_shutdown(
+    jobs: Option<crikey_app::package_jobs::PackageJobs>,
+    bundle: StopBundle,
+    lock: Arc<crikey_package_manager::LauncherLock>,
+    done: mpsc::SyncSender<Result<(), ()>>,
+    wake: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let result = settle_package_shutdown(jobs, bundle);
+        drop(lock);
+        let _ = done.send(result);
+        wake();
+    })
+}
+
+pub(crate) fn settle_package_shutdown(
+    mut jobs: Option<crikey_app::package_jobs::PackageJobs>,
+    bundle: StopBundle,
+) -> Result<(), ()> {
+    let jobs_result = jobs.as_mut().map_or(Ok(()), |jobs| jobs.shutdown());
+    let stop_result = bundle.settle();
+    drop(jobs);
+    if jobs_result.is_ok() && stop_result.is_ok() {
+        Ok(())
+    } else {
+        Err(())
     }
 }
 
@@ -1249,6 +1344,707 @@ mod tests {
     use crikey_platform::{DirectoryConvention, DirectoryEnvironment, StandardDirectories};
     use crikey_ui::{build_launcher_frame, create_launcher_context, egui, UiCommand};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn package_bounds_do_not_disable_settings_and_full_history_refreshes_mutations() {
+        use crate::command_preferences::CompletionState;
+        use crikey_app::package_jobs::PackageJobs;
+        use crikey_app::CommandPreferencesStore;
+        use crikey_platform::PluginKind;
+        use crikey_ui::settings_management::Request;
+
+        let directory = ConfigDir::new("bounded-history-refresh");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let package = directories
+            .plugin_dir(PluginKind::Native)
+            .join("dev.example.repositories");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("crikey.toml"),
+            include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+        )
+        .unwrap();
+        let (wake, wakes) = mpsc::channel();
+        let config_wake = wake.clone();
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            crate::resident_schema_roots(&directories, &[], &[]),
+            move || {
+                let _ = config_wake.send(());
+            },
+        )
+        .unwrap();
+        let mut management = Management::new();
+        let oversized = (0..33)
+            .map(|id| (PluginKind::Native, directory.root.join(format!("root-{id}"))))
+            .collect();
+        assert!(management
+            .package_worker(PackageJobs::new(
+                directories.clone(),
+                oversized,
+                None,
+                worker.package_configuration(),
+                Arc::new(|| {}),
+            ))
+            .is_none());
+        assert!(management
+            .panel
+            .notice
+            .starts_with("Package management unavailable"));
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        management.request(Request::Search(String::new()), view, &worker, None);
+        receive(&mut management, &worker, view, &wakes);
+        assert!(management.panel.authoritative);
+        assert!(management
+            .panel
+            .notice
+            .starts_with("Package management unavailable"));
+        let jobs = PackageJobs::new(
+            directories,
+            Vec::new(),
+            None,
+            worker.package_configuration(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        for _ in 0..127 {
+            management.request(Request::Packages, view, &worker, Some(&jobs));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                while worker.take().is_some() {}
+                management.drain(Some((view, crikey_ui::ViewKind::Settings)), &worker, Some(&jobs));
+                if management.ids.len() == management.jobs.len()
+                    && management.jobs.values().all(|job| job.terminal)
+                {
+                    break;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+        }
+        let revision = management.panel.packages_revision;
+        let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+        management.request(
+            Request::Enable {
+                plugin: plugin.clone(),
+                enabled: false,
+            },
+            view,
+            &worker,
+            Some(&jobs),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            while let Some(completion) = worker.take() {
+                assert_eq!(completion.state, CompletionState::Authoritative);
+            }
+            management.drain(Some((view, crikey_ui::ViewKind::Settings)), &worker, Some(&jobs));
+            if management.panel.packages_revision > revision {
+                break;
+            }
+            wakes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+        assert_eq!(management.ids.len(), 128);
+        assert_eq!(
+            management
+                .panel
+                .packages
+                .iter()
+                .find(|row| row.plugin.as_ref() == Some(&plugin))
+                .unwrap()
+                .enabled,
+            Some(false)
+        );
+        assert_eq!(
+            directory
+                .store()
+                .get("plugins.native.dev.example.repositories.enabled"),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn unsupported_package_projection_does_not_retry_authority_recovery() {
+        use crate::command_preferences::{CompletionState, SettingsOperation};
+        use crikey_app::CommandPreferencesStore;
+        let directory = ConfigDir::new("unsupported-settings");
+        let environment = ["HOME", "APPDATA", "LOCALAPPDATA", "CRIKEY_CONFIG_DIR"]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |env, key| {
+                env.set(key, directory.root.as_os_str())
+            });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let root = directories.plugin_dir(crikey_platform::PluginKind::Native);
+        std::fs::create_dir_all(root.join("wasm")).unwrap();
+        let manifest = include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml")
+            .replace("runtime = \"native\"", "runtime = \"wasm\"");
+        std::fs::write(root.join("wasm/crikey.toml"), manifest).unwrap();
+        std::fs::create_dir_all(root.join("sibling")).unwrap();
+        std::fs::write(
+            root.join("sibling/crikey.toml"),
+            concat!(
+                include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+                "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\n",
+            ),
+        )
+        .unwrap();
+        let plugin = crikey_core::PluginId("native.dev.example.repositories".into());
+        let overrides = vec![(
+            "plugins.native.dev.example.repositories.settings.token".into(),
+            "unsupported-private-canary".into(),
+        )];
+        let admitted = std::collections::BTreeMap::from([(
+            plugin,
+            crikey_config::PackageSchemaSource {
+                package: root.join("wasm"),
+                manifest: std::fs::read_to_string(root.join("wasm/crikey.toml")).unwrap(),
+                configuration: None,
+            },
+        )]);
+        let (wake, wakes) = mpsc::channel();
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap()),
+            directories,
+            overrides,
+            None,
+            (vec![(crikey_platform::PluginKind::Native, root)], admitted),
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.search(
+            view,
+            SettingsOperation::Search { text: String::new() },
+            &worker,
+            None,
+        );
+        receive(&mut management, &worker, view, &wakes);
+        management.configuration_unavailable(false);
+        management.search(
+            view,
+            SettingsOperation::BrowsePlugin {
+                plugin: crikey_core::PluginId("native.dev.example.repositories".into()),
+            },
+            &worker,
+            None,
+        );
+        receive(&mut management, &worker, view, &wakes);
+        assert!(management.panel.authoritative);
+        assert!(management
+            .panel
+            .edit_notice
+            .contains("no supported settings declaration"));
+        assert!(management.panel.fields.iter().all(
+            |field| !field.key.ends_with(".token") && !field.value.contains("unsupported-private-canary")
+        ));
+        management.configuration_loaded(false, true, Some((view, crikey_ui::ViewKind::Settings)), &worker);
+        assert!(
+            !management.panel.loading,
+            "projection refusal must not enqueue another Browse"
+        );
+        while let Some(completion) = worker.take() {
+            assert_eq!(completion.state, CompletionState::Authoritative);
+        }
+    }
+
+    #[test]
+    fn metadata_budget_refusal_does_not_retry_a_successful_authority_reload() {
+        use crate::command_preferences::SettingsOperation;
+        use crikey_app::CommandPreferencesStore;
+        let directory = ConfigDir::new("settings-metadata-budget");
+        let environment = ["HOME", "APPDATA", "LOCALAPPDATA", "CRIKEY_CONFIG_DIR"]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |env, key| {
+                env.set(key, directory.root.as_os_str())
+            });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let root = directory.root.join("packages");
+        for id in 0..16 {
+            let package = root.join(format!("large-{id}"));
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("crikey.toml"), format!(
+                "manifest-version = 1\n[plugin]\nid = \"metadata-budget-{id}\"\nname = \"Metadata\"\nversion = \"1.0.0\"\nruntime = \"native\"\n[[configuration.field]]\nname = \"visible\"\ntype = \"string\"\ndescription = \"{}\"\n", "x".repeat(80_000)
+            )).unwrap();
+        }
+        let (wake, wakes) = mpsc::channel();
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories,
+            Vec::new(),
+            None,
+            vec![(crikey_platform::PluginKind::Native, root)],
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+        let mut model = LauncherViewModel::new();
+        model.activate();
+        model.open_settings(None);
+        let view = model.view().unwrap().0;
+        let mut management = Management::new();
+        management.search(
+            view,
+            SettingsOperation::Search { text: String::new() },
+            &worker,
+            None,
+        );
+        receive(&mut management, &worker, view, &wakes);
+        assert!(management.panel.authoritative);
+        assert!(management.panel.edit_notice.contains("exceeds display limits"));
+        management.configuration_loaded(false, true, Some((view, crikey_ui::ViewKind::Settings)), &worker);
+        assert!(!management.panel.loading);
+    }
+
+    struct RecordingHotkeys {
+        held: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        handler: Arc<Mutex<Option<crikey_platform::HotkeyActivationHandler>>>,
+        releases: mpsc::Sender<String>,
+    }
+    impl crikey_platform::HotkeyService for RecordingHotkeys {
+        fn register(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+            self.held.lock().unwrap().insert(binding.accelerator.clone());
+            Ok(())
+        }
+        fn unregister(&mut self, binding: &crikey_platform::HotkeyBinding) -> crikey_core::Result<()> {
+            self.held.lock().unwrap().remove(&binding.accelerator);
+            self.releases.send(binding.accelerator.clone()).unwrap();
+            Ok(())
+        }
+        fn set_activation_handler(&mut self, handler: Option<crikey_platform::HotkeyActivationHandler>) {
+            *self.handler.lock().unwrap() = handler;
+        }
+    }
+
+    #[test]
+    fn accepted_package_mutation_revokes_actual_command_grabs_after_configuration_fault() {
+        use crate::command_preferences::{CompletionState, Request};
+        use crikey_app::package_jobs::{
+            PackageConfiguration, PackageJobs, PackageOperation, ResidentPackageAccess,
+        };
+        use crikey_app::{
+            CommandPreferencesSnapshot, CommandPreferencesStore, DisabledPlugins, NativeDriver,
+            NativeProvider, PipelineConfig, QueryPipeline,
+        };
+        use crikey_config::command_preferences::{CommandPreference, CommandPreferences};
+        use crikey_core::{command::CommandRef, Generation, PluginId};
+        use crikey_platform::{HotkeyBinding, PluginKind};
+
+        for failed_stop in [false, true] {
+            struct GatedConfiguration {
+                inner: Arc<dyn PackageConfiguration>,
+                gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+            }
+            impl PackageConfiguration for GatedConfiguration {
+                fn load(&self) -> Result<ConfigStore, JobError> {
+                    let config = self.inner.load()?;
+                    if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                        entered.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    Ok(config)
+                }
+                fn set_plugin_enabled(
+                    &self,
+                    plugin: &PluginId,
+                    enabled: bool,
+                ) -> Result<ConfigStore, JobError> {
+                    self.inner.set_plugin_enabled(plugin, enabled)
+                }
+                fn reconcile_package(
+                    &self,
+                    package: &crikey_package_manager::InstalledPlugin,
+                    installed: bool,
+                ) -> Result<ConfigStore, JobError> {
+                    self.inner.reconcile_package(package, installed)
+                }
+            }
+            let directory = ConfigDir::new("accepted-package-configuration-fault");
+            let environment = [
+                "HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "CRIKEY_CONFIG_DIR",
+                "CRIKEY_DATA_DIR",
+                "CRIKEY_CACHE_DIR",
+                "CRIKEY_STATE_DIR",
+            ]
+            .into_iter()
+            .fold(DirectoryEnvironment::new(), |env, key| {
+                env.set(key, directory.root.as_os_str())
+            });
+            let directories =
+                StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+            let package = directories.plugin_dir(PluginKind::Native).join("package-revoke");
+            std::fs::create_dir_all(&package).unwrap();
+            let executable = crate::native_fixture::write_native_payload(&package);
+            std::fs::write(package.join("crikey.toml"), format!(
+            "manifest-version = 1\n[plugin]\nid = \"package-revoke\"\nname = \"Package revoke\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n"
+        )).unwrap();
+            // Negotiate commands_v1 through the existing SDK conformance mode;
+            // both declarations and their executable catalog must be real.
+            std::fs::write(package.join("conformance-mode"), "acceptance").unwrap();
+            let plugin = PluginId("native.package-revoke".into());
+            let schema_plugin = PluginId("native.schema-owner".into());
+            let first = directory.root.join("first-native");
+            let managed = directories.plugin_dir(PluginKind::Native);
+            let schema_entrypoint =
+                crate::native_fixture::write_native_payload(&managed.join("schema-owner"));
+            for (root, entrypoint, secret) in [
+                // A deliberately lacks its selected file, preserving the real
+                // provider-admission guard exercised by this regression.
+                (&first, "bin/missing-native-entrypoint".to_owned(), false),
+                (&managed, schema_entrypoint, true),
+            ] {
+                std::fs::create_dir_all(root.join("schema-owner")).unwrap();
+                std::fs::write(root.join("schema-owner/crikey.toml"), format!(
+                "manifest-version = 1\n[plugin]\nid = \"schema-owner\"\nname = \"Schema owner\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{entrypoint}\"\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = {secret}\n"
+            )).unwrap();
+            }
+            let private_key = "plugins.native.schema-owner.settings.token";
+            let overrides = vec![(private_key.to_owned(), "unrelated-private-canary".to_owned())];
+            let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+            let mut provider = NativeProvider::load(
+                &mut pipeline,
+                &[first.clone(), managed],
+                &DisabledPlugins::default(),
+            );
+            assert!(provider.plugins().contains(&plugin) && provider.plugins().contains(&schema_plugin));
+            let admitted = provider.take_configuration_packages();
+            provider
+                .request_catalog_build(&plugin, 1, Generation::ZERO)
+                .unwrap();
+            let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
+            let (catalog_wake, catalog_wakes) = mpsc::channel();
+            driver.set_wake(move || {
+                let _ = catalog_wake.send(());
+            });
+            let control = driver.control();
+            let (wake, wakes) = mpsc::channel();
+            let mut worker = PreferenceWorker::spawn(
+                Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+                Some(ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap()),
+                directories.clone(),
+                overrides,
+                None,
+                (
+                    crate::resident_schema_roots(&directories, &[], &[first]),
+                    admitted,
+                ),
+                move || {
+                    let _ = wake.send(());
+                },
+            )
+            .unwrap();
+            let mut management = Management::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(completion) = worker.take() {
+                    assert!(management.observe_configuration_authority(completion.state));
+                    break;
+                }
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            let mut search = crikey_app::SearchService::new(crikey_app::App::new());
+            let reference = CommandRef {
+                provider_id: plugin.clone(),
+                command_id: "conformance-one".into(),
+            };
+            let mut catalog_state = crikey_app::OrdinaryProviderState::Pending;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let results = driver.take_catalog_results();
+                if !results.is_empty() {
+                    assert_eq!(results.len(), 1);
+                    let crikey_app::CatalogBuildResult::Complete(build) = results.into_iter().next().unwrap()
+                    else {
+                        panic!("real native catalog did not complete")
+                    };
+                    assert_eq!(build.plugin, plugin);
+                    assert_eq!(build.instance, 1);
+                    assert_eq!(build.generation, Generation::ZERO);
+                    assert!(build
+                        .items
+                        .iter()
+                        .any(|item| item.plugin_id == plugin && item.stable_id.0 == "catalog-1"));
+                    crate::accept_catalog_build(&mut search, build, &mut catalog_state).unwrap();
+                    break;
+                }
+                catalog_wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            // The public snapshot carries the driver's actual originating
+            // worker/release evidence; never manufacture that private proof.
+            let snapshot = driver
+                .command_snapshot(&plugin)
+                .expect("catalog command publication");
+            assert_eq!(snapshot.status, crikey_app::NativeCommandStatus::Ready);
+            assert_eq!(snapshot.instance, 1);
+            assert_eq!(snapshot.generation, Generation::ZERO);
+            assert!(snapshot
+                .declarations
+                .iter()
+                .any(|declaration| declaration.reference == reference));
+            search.intake_native_commands(&snapshot).unwrap();
+            assert!(search.command_snapshot().commands.contains_key(&reference));
+            let preferences = Arc::new(CommandPreferencesSnapshot {
+                revision: 1,
+                layer: None,
+                preferences: CommandPreferences {
+                    records: vec![CommandPreference {
+                        reference: reference.clone(),
+                        hidden: false,
+                        alias: None,
+                        hotkey: Some("Ctrl+A".into()),
+                    }],
+                    ..Default::default()
+                },
+            });
+            let held = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+            let handler = Arc::new(Mutex::new(None));
+            let (releases, released) = mpsc::channel();
+            let (hotkey_wake, hotkey_wakes) = mpsc::channel();
+            let mut hotkeys = crikey_app::CommandHotkeys::new(
+                {
+                    let held = Arc::clone(&held);
+                    let handler = Arc::clone(&handler);
+                    move || {
+                        Ok(Box::new(RecordingHotkeys {
+                            held,
+                            handler,
+                            releases,
+                        }))
+                    }
+                },
+                move || {
+                    let _ = hotkey_wake.send(());
+                },
+            );
+            hotkeys.reconcile(
+                search.command_snapshot(),
+                Arc::clone(&preferences),
+                Some("Ctrl+C".into()),
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while hotkeys
+                .active_binding(&crikey_app::BindingOwner::Command(reference.clone()))
+                .is_none()
+                || hotkeys
+                    .active_binding(&crikey_app::BindingOwner::Launcher)
+                    .is_none()
+            {
+                hotkey_wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            let _ = hotkeys.take_report();
+            handler.lock().unwrap().as_ref().unwrap()(&HotkeyBinding {
+                accelerator: "Ctrl+A".into(),
+            });
+            let stale = hotkeys.drain_events().pop().unwrap();
+
+            let (owner, requests) = ResidentOwner::new(vec![control.clone()], Arc::new(|| {}));
+            let lock = Arc::new(crikey_package_manager::LauncherLock::acquire(&directories).unwrap());
+            let (loaded, loads) = mpsc::channel();
+            let (release, releases) = mpsc::channel();
+            let configuration = Arc::new(GatedConfiguration {
+                inner: worker.package_configuration(),
+                gate: Mutex::new(Some((loaded, releases))),
+            });
+            let (package_wake, package_wakes) = mpsc::channel();
+            let mut jobs = PackageJobs::new(
+                directories.clone(),
+                Vec::new(),
+                Some(ResidentPackageAccess::new(lock, owner.clone())),
+                configuration,
+                Arc::new(move || {
+                    let _ = package_wake.send(());
+                }),
+            )
+            .unwrap();
+            let job = jobs
+                .submit(PackageOperation::Remove {
+                    kind: PluginKind::Native,
+                    id: "package-revoke".into(),
+                })
+                .unwrap();
+            loads.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Drain the successful admission load before introducing the external fault.
+            loop {
+                if worker.take().is_some() {
+                    break;
+                }
+                wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            std::fs::write(directories.config_dir().join("config.toml"), "[invalid").unwrap();
+            worker.submit(Request::Poll).unwrap();
+            loop {
+                if let Some(completion) = worker.take() {
+                    assert_eq!(completion.state, CompletionState::Unavailable);
+                    assert!(!management.observe_configuration_authority(completion.state));
+                    break;
+                }
+                wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            release.send(()).unwrap();
+            let request = requests.recv_timeout(Duration::from_secs(10)).unwrap();
+            let epoch = NonZeroU64::new(1).unwrap();
+            owner.gate.close(epoch).unwrap();
+            control.admission().close(epoch).unwrap();
+            retire_package_commands(
+                &mut search,
+                &worker,
+                &hotkeys,
+                &[plugin.clone(), schema_plugin.clone()],
+            )
+            .unwrap();
+            let mut bundle = owner.request_stop(epoch, Ok(WebSettlement::NoOwner));
+            bundle.failed |= failed_stop;
+            assert!(request.reply.send(Ok(bundle)).is_ok());
+            assert_eq!(released.recv_timeout(Duration::from_secs(3)).unwrap(), "Ctrl+A");
+            assert_eq!(
+                *held.lock().unwrap(),
+                std::collections::BTreeSet::from(["Ctrl+C".into()])
+            );
+            handler.lock().unwrap().as_ref().unwrap()(&HotkeyBinding {
+                accelerator: "Ctrl+A".into(),
+            });
+            handler.lock().unwrap().as_ref().unwrap()(&HotkeyBinding {
+                accelerator: "Ctrl+C".into(),
+            });
+            let events = hotkeys.drain_events();
+            assert_eq!(events.len(), 1);
+            assert!(hotkeys
+                .resolve_event(&stale, &search.command_snapshot(), &preferences)
+                .is_none());
+            assert_eq!(
+                hotkeys.resolve_event(&events[0], &search.command_snapshot(), &preferences),
+                Some(crikey_app::HotkeyDispatch::Launcher)
+            );
+            search.set_command_owner_enabled(&plugin, true).unwrap();
+            search.intake_native_commands(&snapshot).unwrap();
+            assert!(
+                !search.command_snapshot().commands.contains_key(&reference),
+                "permanent package withdrawal cannot revive retained Ready facts"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while jobs.snapshot(job).unwrap().outcome.is_none() {
+                package_wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            assert_eq!(package.exists(), failed_stop);
+            // Neither successful unrelated mutation nor failed quiescence may
+            // change the unchanged schema-owner from admitted B to skipped A.
+            std::fs::write(directories.config_dir().join("config.toml"), "").unwrap();
+            let mut model = LauncherViewModel::new();
+            model.activate();
+            model.open_settings(None);
+            let view = model.view().unwrap().0;
+            management.search(
+                view,
+                crate::command_preferences::SettingsOperation::BrowsePlugin {
+                    plugin: schema_plugin,
+                },
+                &worker,
+                None,
+            );
+            receive(&mut management, &worker, view, &wakes);
+            let field = management
+                .panel
+                .fields
+                .iter()
+                .find(|field| field.key == private_key)
+                .unwrap();
+            assert!(field.secret && field.value.is_empty());
+            assert!(management
+                .panel
+                .fields
+                .iter()
+                .all(|field| !field.value.contains("unrelated-private-canary")));
+            jobs.shutdown().unwrap();
+            worker.take_shutdown().unwrap().join().unwrap();
+            assert!(hotkeys.shutdown().is_empty());
+        }
+    }
+
+    #[test]
+    fn quit_without_package_worker_settles_real_driver_and_signals_completion() {
+        use crikey_app::{DisabledPlugins, NativeDriver, NativeProvider, PipelineConfig, QueryPipeline};
+        let directory = ConfigDir::new("quit-without-package-worker");
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, directory.root.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let lock = Arc::new(crikey_package_manager::LauncherLock::acquire(&directories).unwrap());
+        let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+        let provider = NativeProvider::load(&mut pipeline, &[], &DisabledPlugins::default());
+        let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
+        let control = driver.control();
+        let (owner, _) = ResidentOwner::new(vec![control.clone()], Arc::new(|| {}));
+        assert!(matches!(residency(&UiEffect::Quit), Some(Residency::Exit)));
+        let epoch = NonZeroU64::new(1).unwrap();
+        owner.gate.close(epoch).unwrap();
+        let bundle = owner.request_stop(epoch, Ok(WebSettlement::NoOwner));
+        let (done, result) = mpsc::sync_channel(1);
+        let (wake, wakes) = mpsc::channel();
+        let shutdown = spawn_package_shutdown(None, bundle, lock, done, move || {
+            wake.send(()).unwrap();
+        });
+        assert_eq!(result.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+        shutdown.join().unwrap();
+        assert!(matches!(
+            control.admission().state(),
+            PluginAdmission::Offline { .. }
+        ));
+    }
 
     #[test]
     fn package_failure_notice_requires_evidence_of_a_persisted_write() {
@@ -1642,7 +2438,7 @@ mod tests {
             directories,
             Vec::new(),
             None,
-            vec![root],
+            vec![(crikey_platform::PluginKind::Native, root)],
             move || {
                 let _ = wake.send(());
             },
@@ -1782,7 +2578,7 @@ mod tests {
             jobs: &crikey_app::package_jobs::PackageJobs,
         ) {
             for request in self.requests.drain(..) {
-                management.request(request, view, worker, jobs);
+                management.request(request, view, worker, Some(jobs));
             }
             // The real host enqueues all effects before acknowledging the
             // renderer's continuation; persistence receipts remain separate.
@@ -2081,7 +2877,7 @@ mod tests {
             directories.clone(),
             Vec::new(),
             None,
-            vec![root],
+            vec![(crikey_platform::PluginKind::Native, root)],
             move || {
                 let _ = wake.send(());
             },
@@ -2311,7 +3107,7 @@ mod tests {
                 directories.clone(),
                 Vec::new(),
                 None,
-                vec![root],
+                vec![(crikey_platform::PluginKind::Native, root)],
                 move || {
                     let _ = wake.send(());
                 },
@@ -2612,7 +3408,7 @@ mod tests {
                 directories.clone(),
                 Vec::new(),
                 None,
-                vec![root],
+                vec![(crikey_platform::PluginKind::Native, root)],
                 move || {
                     let _ = wake.send(());
                 },
@@ -3029,7 +3825,7 @@ mod tests {
             },
             view,
             &worker,
-            &jobs,
+            Some(&jobs),
         );
         let backend = *management.ids.values().next().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3136,7 +3932,7 @@ mod tests {
         model.open_settings(None);
         let view = model.view().unwrap().0;
         let mut management = Management::new();
-        management.request(Request::Search(String::new()), view, &worker, &jobs);
+        management.request(Request::Search(String::new()), view, &worker, Some(&jobs));
         receive(&mut management, &worker, view, &wakes);
 
         let edit = |management: &Management, request_id, draft: &str| Request::Edit {
@@ -3151,11 +3947,11 @@ mod tests {
             (801, "17", Request::Search("max-results".into())),
             (802, "18", Request::Category(Category::Launcher)),
         ] {
-            management.request(edit(&management, request_id, value), view, &worker, &jobs);
+            management.request(edit(&management, request_id, value), view, &worker, Some(&jobs));
             let accepted = management.panel.request;
-            management.request(navigation, view, &worker, &jobs);
-            management.request(Request::Search("appearance".into()), view, &worker, &jobs);
-            management.request(Request::Search("max-results".into()), view, &worker, &jobs);
+            management.request(navigation, view, &worker, Some(&jobs));
+            management.request(Request::Search("appearance".into()), view, &worker, Some(&jobs));
+            management.request(Request::Search("max-results".into()), view, &worker, Some(&jobs));
             assert_eq!(
                 management.panel.request, accepted,
                 "metadata cannot retire an accepted save"
@@ -3175,15 +3971,15 @@ mod tests {
             assert_eq!(management.panel.projection_config, management.panel.config);
         }
 
-        management.request(edit(&management, 803, "invalid"), view, &worker, &jobs);
-        management.request(Request::Search("max-results".into()), view, &worker, &jobs);
+        management.request(edit(&management, 803, "invalid"), view, &worker, Some(&jobs));
+        management.request(Request::Search("max-results".into()), view, &worker, Some(&jobs));
         receive(&mut management, &worker, view, &wakes);
         assert!(management.panel.edit_notice.starts_with("Edit rejected"));
         assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some("18"));
         assert_eq!(management.panel.acknowledged, Some((KEY_MAX_RESULTS.into(), 802)));
 
-        management.request(edit(&management, 804, "19"), view, &worker, &jobs);
-        management.request(Request::Search("appearance".into()), view, &worker, &jobs);
+        management.request(edit(&management, 804, "19"), view, &worker, Some(&jobs));
+        management.request(Request::Search("appearance".into()), view, &worker, Some(&jobs));
         model.close_settings();
         management.drain(None, &worker, None);
         assert!(!management.panel.loading);
@@ -3192,7 +3988,12 @@ mod tests {
         model.open_settings(None);
         let replacement = model.view().unwrap().0;
         assert_ne!(view, replacement);
-        management.request(Request::Search("max-results".into()), replacement, &worker, &jobs);
+        management.request(
+            Request::Search("max-results".into()),
+            replacement,
+            &worker,
+            Some(&jobs),
+        );
         receive(&mut management, &worker, replacement, &wakes);
         assert_eq!(directory.store().get(KEY_MAX_RESULTS), Some("19"));
         assert_eq!(management.panel.view, Some(replacement));

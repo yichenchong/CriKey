@@ -1675,7 +1675,18 @@ impl ModernWorker {
         identity: &Value,
         cancelled: &AtomicBool,
     ) -> Result<Value, HostError> {
-        self.preview_inner(item, identity, cancelled)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.preview_inner(item, identity, cancelled)
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                // Retain unknown callback responsibility for the caller's
+                // nonblocking full-tree/pipe settlement path.
+                self.alive = false;
+                self.link.close_stdin();
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     fn preview_inner(
@@ -1803,12 +1814,12 @@ impl ModernWorker {
             }
         };
         loop {
+            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.fail_and_reap();
                 return Err(HostError::Timeout);
             }
-            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
             let wait = if cancelled.is_some() {
                 remaining.min(Duration::from_millis(2))
             } else {
@@ -1826,7 +1837,8 @@ impl ModernWorker {
     }
 
     fn forward_preview_cancel(&self, cancelled: Option<&AtomicBool>, sent: &mut bool, deadline: Instant) {
-        if !*sent && cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+        if !*sent && cancelled.is_some_and(|token| token.load(Ordering::Acquire)) && Instant::now() < deadline
+        {
             // Ordered after reset and request. Retry only queue admission on a
             // later bounded receive tick; never block waiting on this control.
             *sent = self
@@ -1836,9 +1848,8 @@ impl ModernWorker {
         }
     }
 
-    /// Nonblocking settlement proof for an unsuccessful preview. Until this
-    /// returns true the owner must retain its worker, permit and terminal.
-    /// A wait error is not proof of death and must quarantine the owner.
+    /// Advances checked tree/pipe settlement without sleeping or joining an
+    /// unfinished thread. A live producer is Pending, never settlement proof.
     pub fn poll_preview_settled(&mut self) -> io::Result<bool> {
         let result = self.poll_preview_settled_inner();
         if result.is_err() {
@@ -2693,13 +2704,13 @@ impl ModernWorker {
         cancel_sent: &mut bool,
     ) -> Result<Arc<Map<String, Value>>, HostError> {
         loop {
+            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.fail_and_reap();
                 return Err(HostError::Timeout);
             }
 
-            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
             let wait = if cancelled.is_some() {
                 remaining.min(Duration::from_millis(2))
             } else {
@@ -2911,17 +2922,22 @@ impl ModernWorker {
         self.alive = false;
         if self.child.is_some() && self.reaped.is_none() {
             let id = self.link.next_id();
-            let _ = self.link.queue_frame(&encode_shutdown(id));
+            let shutdown_queued = self.link.queue_frame(&encode_shutdown(id)).is_ok();
             self.link.close_stdin();
-            let deadline = Instant::now() + Duration::from_millis(self.options.shutdown_timeout_ms);
-            while self
-                .child
-                .as_ref()
-                .is_some_and(|child| matches!(child_exited(child), Ok(false)))
-                && Instant::now() < deadline
-            {
-                while self.frames.try_recv().is_ok() {}
-                thread::sleep(REAP_POLL_INTERVAL);
+            // An unsent shutdown cannot earn a cooperative-response grace.
+            // Failed previews already closed stdin; terminate their owned
+            // tree promptly, then retain the existing checked pipe joins.
+            if shutdown_queued {
+                let deadline = Instant::now() + Duration::from_millis(self.options.shutdown_timeout_ms);
+                while self
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| matches!(child_exited(child), Ok(false)))
+                    && Instant::now() < deadline
+                {
+                    while self.frames.try_recv().is_ok() {}
+                    thread::sleep(REAP_POLL_INTERVAL);
+                }
             }
         }
         self.reap();

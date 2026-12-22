@@ -63,7 +63,10 @@ pub(crate) enum SettingsFailure {
     Conflict,
     StaleSchema,
     Unavailable,
+    Unsupported,
+    Projection,
     Invalid,
+    Write,
     PersistedReload,
 }
 pub(crate) struct SettingsResponse {
@@ -74,8 +77,40 @@ pub(crate) struct SettingsResponse {
     pub result: Result<SettingsPayload, SettingsFailure>,
 }
 #[derive(Default)]
+pub(crate) struct SchemaSources {
+    roots: Vec<(crikey_platform::PluginKind, PathBuf)>,
+    admitted: std::collections::BTreeMap<PluginId, crikey_config::PackageSchemaSource>,
+}
+impl From<Vec<(crikey_platform::PluginKind, PathBuf)>> for SchemaSources {
+    fn from(roots: Vec<(crikey_platform::PluginKind, PathBuf)>) -> Self {
+        Self {
+            roots,
+            ..Default::default()
+        }
+    }
+}
+impl
+    From<(
+        Vec<(crikey_platform::PluginKind, PathBuf)>,
+        std::collections::BTreeMap<PluginId, crikey_config::PackageSchemaSource>,
+    )> for SchemaSources
+{
+    fn from(
+        (roots, admitted): (
+            Vec<(crikey_platform::PluginKind, PathBuf)>,
+            std::collections::BTreeMap<PluginId, crikey_config::PackageSchemaSource>,
+        ),
+    ) -> Self {
+        Self { roots, admitted }
+    }
+}
+
+#[derive(Default)]
 struct SettingsAuthority {
-    roots: Vec<PathBuf>,
+    roots: Vec<(crikey_platform::PluginKind, PathBuf)>,
+    admitted: std::collections::BTreeMap<PluginId, crikey_config::PackageSchemaSource>,
+    runtime_retired: Arc<std::sync::atomic::AtomicBool>,
+    tombstones: std::collections::BTreeSet<PluginId>,
     policy: Option<PathBuf>,
     schemas: Vec<DiscoveredSchema>,
     config_revision: u64,
@@ -84,11 +119,16 @@ struct SettingsAuthority {
     schema_rejected: bool,
 }
 
+pub(crate) enum PackageChange {
+    Enabled(PluginId, bool),
+    Reconciled(crikey_package_manager::InstalledPlugin, bool),
+}
+
 struct PackageConfigurationClient {
     sender: mpsc::SyncSender<Request>,
 }
 impl PackageConfigurationClient {
-    fn request(&self, change: Option<(PluginId, bool)>) -> Result<ConfigStore, JobError> {
+    fn request(&self, change: Option<PackageChange>) -> Result<ConfigStore, JobError> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
             .try_send(Request::Package { change, reply })
@@ -108,7 +148,14 @@ impl PackageConfiguration for PackageConfigurationClient {
         self.request(None)
     }
     fn set_plugin_enabled(&self, plugin: &PluginId, enabled: bool) -> Result<ConfigStore, JobError> {
-        self.request(Some((plugin.clone(), enabled)))
+        self.request(Some(PackageChange::Enabled(plugin.clone(), enabled)))
+    }
+    fn reconcile_package(
+        &self,
+        package: &crikey_package_manager::InstalledPlugin,
+        installed: bool,
+    ) -> Result<ConfigStore, JobError> {
+        self.request(Some(PackageChange::Reconciled(package.clone(), installed)))
     }
 }
 use std::sync::{mpsc, Arc, Mutex};
@@ -128,7 +175,7 @@ pub(crate) enum Request {
     Poll,
     Settings(SettingsRequest),
     Package {
-        change: Option<(PluginId, bool)>,
+        change: Option<PackageChange>,
         reply: mpsc::SyncSender<Result<ConfigStore, JobError>>,
     },
     Mutate(MutationRequest),
@@ -161,6 +208,7 @@ pub(crate) struct PreferenceWorker {
     worker: Option<JoinHandle<()>>,
     settings: Option<mpsc::Receiver<SettingsResponse>>,
     closing: Arc<std::sync::atomic::AtomicBool>,
+    runtime_retired: Arc<std::sync::atomic::AtomicBool>,
 }
 impl PreferenceWorker {
     pub fn spawn(
@@ -169,9 +217,12 @@ impl PreferenceWorker {
         directories: StandardDirectories,
         session_overrides: Vec<(String, String)>,
         policy: Option<PathBuf>,
-        roots: Vec<PathBuf>,
+        sources: impl Into<SchemaSources>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
+        let SchemaSources { roots, admitted } = sources.into();
+        let runtime_retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_retired = Arc::clone(&runtime_retired);
         let (sender, requests) = mpsc::sync_channel(16);
         let (results, receiver) = mpsc::sync_channel(32);
         let (settings_results, settings) = mpsc::sync_channel(16);
@@ -186,7 +237,7 @@ impl PreferenceWorker {
                     authoritative: false,
                     directories,
                     session_overrides,
-                    settings: SettingsAuthority { policy, roots, ..Default::default() },
+                    settings: SettingsAuthority { policy, roots, admitted, runtime_retired: worker_retired, ..Default::default() },
                 };
                 let startup = state.reload(&store);
                 if results.send(startup).is_err() {
@@ -229,9 +280,22 @@ impl PreferenceWorker {
                             completion
                         }
                         Request::Package { change, reply } => {
-                            let mut completion = state.reload(&store);
-                            let result = if state.authoritative && state.settings.config_revision < u64::MAX {
-                                if let Some((plugin, enabled)) = change {
+                            let receipt = match &change {
+                                Some(PackageChange::Reconciled(package, installed)) =>
+                                    state.reconcile_package_source(package, *installed),
+                                _ => Ok(()),
+                            };
+                            let mut completion = if receipt.is_ok() {
+                                state.reload(&store)
+                            } else {
+                                state.authoritative = false;
+                                state.settings.schema_rejected = true;
+                                state.completion(state.revision(), None, Some("Package configuration declaration could not be reconciled".into()))
+                            };
+                            let result = if let Err(error) = receipt {
+                                Err(error)
+                            } else if state.authoritative && state.settings.config_revision < u64::MAX {
+                                if let Some(PackageChange::Enabled(plugin, enabled)) = change {
                                     let based_on = completion.based_on.clone();
                                     match state.config.as_mut().expect("authoritative store").commit_plugin_enabled(&plugin, enabled) {
                                         Ok(()) => {
@@ -391,6 +455,7 @@ impl PreferenceWorker {
             worker: Some(worker),
             settings: Some(settings),
             closing,
+            runtime_retired,
         })
     }
     /// Transfer settlement off the UI thread; continue draining both reply
@@ -405,6 +470,11 @@ impl PreferenceWorker {
             sender: self.sender.as_ref().expect("live worker").clone(),
         })
     }
+    pub fn retire_runtime_packages(&self) {
+        self.runtime_retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn submit_settings(&self, request: SettingsRequest) -> Result<(), String> {
         let bounded = match &request.operation {
             SettingsOperation::Search { text } => text.len() <= 4096,
@@ -538,6 +608,47 @@ struct WorkerConfiguration {
     settings: SettingsAuthority,
 }
 impl WorkerConfiguration {
+    fn reconcile_package_source(
+        &mut self,
+        package: &crikey_package_manager::InstalledPlugin,
+        installed: bool,
+    ) -> Result<(), JobError> {
+        let plugin = PluginId(format!("{}.{}", package.kind.directory_name(), package.id));
+        let Some(owner) = self.settings.admitted.get_mut(&plugin) else {
+            // New/nonactive IDs continue through the ordinary typed-root scan.
+            return Ok(());
+        };
+        if owner.package != package.root {
+            // A managed copy does not replace an unchanged admitted operator copy.
+            return Ok(());
+        }
+        if !self
+            .settings
+            .runtime_retired
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(JobError::new(
+                "configuration-owner-live",
+                "Package configuration owner is still live",
+            ));
+        }
+        if installed {
+            *owner = match crikey_config::read_package_schema_source(&package.root) {
+                Ok(Some((identity, source))) if identity == plugin => source,
+                _ => {
+                    return Err(JobError::new(
+                        "configuration-schema",
+                        "Installed package configuration identity is unavailable",
+                    ))
+                }
+            };
+            self.settings.tombstones.remove(&plugin);
+        } else {
+            self.settings.tombstones.insert(plugin);
+        }
+        Ok(())
+    }
+
     fn settings_row(
         &self,
         key: &str,
@@ -545,6 +656,7 @@ impl WorkerConfiguration {
         secret: bool,
     ) -> Result<SettingsRow, SettingsFailure> {
         let config = self.config.as_ref().ok_or(SettingsFailure::Unavailable)?;
+        let secret = secret || config.is_secret(key);
         let value = if secret {
             ""
         } else {
@@ -598,10 +710,12 @@ impl WorkerConfiguration {
                     &self.settings.schemas,
                     std::env::consts::OS,
                 )
-                .map_err(|_| SettingsFailure::Unavailable)?;
+                .map_err(|_| SettingsFailure::Projection)?;
                 let mut results = index
                     .search_owned(text, self.settings.schema_revision)
                     .map_err(|_| SettingsFailure::Invalid)?;
+                let config = self.config.as_ref().ok_or(SettingsFailure::Unavailable)?;
+                results.hits.retain(|hit| !config.is_secret(&hit.key));
                 let mut rows = Vec::with_capacity(results.hits.len());
                 let mut bytes = 1024
                     + results.hits.capacity()
@@ -635,7 +749,7 @@ impl WorkerConfiguration {
                     .schemas
                     .iter()
                     .find(|owner| &owner.plugin == plugin)
-                    .ok_or(SettingsFailure::Unavailable)?;
+                    .ok_or(SettingsFailure::Unsupported)?;
                 let capacity = owner.section.fields.len().min(128);
                 let mut results = SettingsSearchResults {
                     schema_revision: self.settings.schema_revision,
@@ -695,7 +809,7 @@ impl WorkerConfiguration {
                 if request.expected_config != self.settings.config_revision {
                     return Err(SettingsFailure::Conflict);
                 }
-                if self.settings.config_revision == u64::MAX {
+                if self.settings.config_revision == u64::MAX || self.settings.schema_revision == u64::MAX {
                     return Err(SettingsFailure::Unavailable);
                 }
                 let config = self.config.as_mut().ok_or(SettingsFailure::Unavailable)?;
@@ -721,7 +835,7 @@ impl WorkerConfiguration {
                             .schemas
                             .iter()
                             .find(|owner| &owner.plugin == plugin)
-                            .ok_or(SettingsFailure::Unavailable)?;
+                            .ok_or(SettingsFailure::Unsupported)?;
                         let prefix = format!("plugins.{}.settings.", plugin.0);
                         let name = key.strip_prefix(&prefix).ok_or(SettingsFailure::Invalid)?;
                         let field = owner
@@ -729,7 +843,7 @@ impl WorkerConfiguration {
                             .fields
                             .iter()
                             .find(|field| field.name == name && field.applies_to(std::env::consts::OS))
-                            .ok_or(SettingsFailure::Unavailable)?;
+                            .ok_or(SettingsFailure::Invalid)?;
                         (
                             config.commit_plugin_user(owner, name, draft, &expected),
                             field.requires_restart,
@@ -740,6 +854,9 @@ impl WorkerConfiguration {
                 match result {
                     Ok(()) => {
                         let config = self.config.take().ok_or(SettingsFailure::Unavailable)?;
+                        if config.privacy_changed_since(&expected) {
+                            self.settings.schema_revision += 1;
+                        }
                         self.replace(config);
                         if !self.authoritative {
                             return Err(SettingsFailure::Unavailable);
@@ -749,6 +866,16 @@ impl WorkerConfiguration {
                         })
                     }
                     Err(ConfigError::Conflict) => Err(SettingsFailure::Conflict),
+                    Err(ConfigError::Write { .. }) => Err(SettingsFailure::Write),
+                    Err(
+                        ConfigError::Privacy { .. }
+                        | ConfigError::Read { .. }
+                        | ConfigError::Parse { .. }
+                        | ConfigError::Profile { .. },
+                    ) => {
+                        self.authoritative = false;
+                        Err(SettingsFailure::Unavailable)
+                    }
                     Err(ConfigError::PersistedReload) => {
                         self.authoritative = false;
                         Err(SettingsFailure::PersistedReload)
@@ -850,7 +977,60 @@ impl WorkerConfiguration {
                 return self.completion(based_on, None, Some("Configuration could not be reloaded".into()))
             }
         };
-        let (schemas, problems) = crikey_config::discover_plugin_schemas(&self.settings.roots);
+        // Inventory accepts mixed compatibility roots. Configuration ownership
+        // instead follows the active providers' exact runtime/root pairing.
+        let mut schemas = Vec::new();
+        let mut problems = Vec::new();
+        let active = !self
+            .settings
+            .runtime_retired
+            .load(std::sync::atomic::Ordering::Acquire);
+        for (plugin, owner) in &self.settings.admitted {
+            if self.settings.tombstones.contains(plugin) {
+                continue;
+            }
+            match std::fs::read_to_string(owner.package.join("crikey.toml")) {
+                Ok(manifest) if manifest == owner.manifest => {}
+                Err(error) if !active && error.kind() == std::io::ErrorKind::NotFound => {
+                    self.settings.tombstones.insert(plugin.clone());
+                    continue;
+                }
+                _ => {
+                    self.settings.schema_rejected = true;
+                    return self.completion(
+                        based_on,
+                        None,
+                        Some("Active plugin configuration declaration changed or is unavailable".into()),
+                    );
+                }
+            }
+            if let Some(section) = &owner.configuration {
+                schemas.push(DiscoveredSchema {
+                    plugin: plugin.clone(),
+                    package: owner.package.clone(),
+                    section: section.clone(),
+                });
+            }
+        }
+        for (kind, root) in &self.settings.roots {
+            let namespace = match kind {
+                crikey_platform::PluginKind::Modern => "modern.",
+                crikey_platform::PluginKind::Native => "native.",
+                crikey_platform::PluginKind::Legacy => continue,
+            };
+            let (found, errors) = crikey_config::discover_plugin_schemas(std::slice::from_ref(root));
+            problems.extend(errors);
+            for schema in found {
+                if schema.plugin.0.starts_with(namespace)
+                    && !self.settings.admitted.contains_key(&schema.plugin)
+                    && !schemas
+                        .iter()
+                        .any(|old: &DiscoveredSchema| old.plugin == schema.plugin)
+                {
+                    schemas.push(schema);
+                }
+            }
+        }
         if !problems.is_empty() {
             self.settings.schema_rejected = true;
             return self.completion(
@@ -1422,7 +1602,7 @@ mod authority_tests {
             directories.clone(),
             overrides,
             None,
-            vec![root],
+            vec![(crikey_platform::PluginKind::Native, root)],
             || {},
         )
         .unwrap();
@@ -1598,6 +1778,919 @@ mod authority_tests {
             panic!("draft")
         };
         assert_eq!(draft, "new-private-canary");
+    }
+
+    #[test]
+    fn resident_schema_roots_keep_active_secrets_and_discover_later_installs() {
+        use crikey_platform::PluginKind;
+        use std::time::Duration;
+        let scratch = Scratch::new();
+        let directories = StandardDirectories::resolve(
+            DirectoryConvention::current(),
+            &DirectoryEnvironment::new()
+                .set("HOME", &scratch.0)
+                .set("APPDATA", &scratch.0)
+                .set("LOCALAPPDATA", &scratch.0)
+                .set("CRIKEY_CONFIG_DIR", &scratch.0),
+        )
+        .unwrap();
+        let compatibility = scratch.0.join("compatibility");
+        let modern = scratch.0.join("modern");
+        for root in [&compatibility, &modern] {
+            std::fs::create_dir_all(root.join("copy")).unwrap();
+            std::fs::write(
+                root.join("copy/crikey.toml"),
+                concat!(
+                    include_str!("../../crikey-plugin-model/tests/data/spec-example.crikey.toml"),
+                    "\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\n",
+                ),
+            )
+            .unwrap();
+        }
+        let native = directories.plugin_dir(PluginKind::Native);
+        assert!(!native.exists());
+        let mut roots = crate::resident_schema_roots(&directories, &[modern], &[]);
+        roots.insert(0, (PluginKind::Legacy, compatibility));
+        let key = "plugins.native.dev.example.repositories.settings.token";
+        let overrides = vec![(key.into(), "effective-private-canary".into())];
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap()),
+            directories.clone(),
+            overrides,
+            None,
+            roots,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        // A genuine install after startup creates the previously absent root;
+        // the authority consumes the same exact installer receipt as PackageJobs.
+        let source = scratch.0.join("install-source");
+        std::fs::create_dir_all(&source).unwrap();
+        let executable = crate::native_fixture::write_native_payload(&source);
+        std::fs::write(source.join("crikey.toml"), format!(
+            "manifest-version = 1\n[plugin]\nid = \"dev.example.repositories\"\nname = \"Installed schema\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = true\n",
+        )).unwrap();
+        let installed = crikey_package_manager::PluginInstaller::new(&directories)
+            .with_signature_policy(crikey_package_manager::SignaturePolicy::unchecked())
+            .install(
+                &crikey_package_manager::InstallSource::Directory(source),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(installed.root.parent(), Some(native.as_path()));
+        worker
+            .package_configuration()
+            .reconcile_package(&installed, true)
+            .unwrap();
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        let mut model = crikey_ui::LauncherViewModel::new();
+        model.activate();
+        let view = model.view().unwrap().0;
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 1,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: PluginId("native.dev.example.repositories".into()),
+                },
+            })
+            .unwrap();
+        let response = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = response.result.unwrap() else {
+            panic!("browse")
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].secret);
+        assert_ne!(rows[0].value, "effective-private-canary");
+        assert!(rows[0].value.is_empty());
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+    }
+
+    #[test]
+    fn active_schema_uses_admitted_native_package_and_fails_closed_if_it_disappears() {
+        use crikey_app::{DisabledPlugins, NativeProvider, PipelineConfig, QueryPipeline};
+        use crikey_platform::PluginKind;
+        use std::time::Duration;
+        let scratch = Scratch::new();
+        let directories = StandardDirectories::resolve(
+            DirectoryConvention::current(),
+            &DirectoryEnvironment::new()
+                .set("HOME", &scratch.0)
+                .set("APPDATA", &scratch.0)
+                .set("LOCALAPPDATA", &scratch.0)
+                .set("CRIKEY_CONFIG_DIR", &scratch.0),
+        )
+        .unwrap();
+        let binary = crate::native_fixture::native_conformance_binary();
+        assert!(binary.is_file());
+        let a = scratch.0.join("first");
+        let b = scratch.0.join("second");
+        for (root, executable, secret) in [
+            (&a, scratch.0.join("missing-executable"), false),
+            (&b, binary, true),
+        ] {
+            std::fs::create_dir_all(root.join("fixture")).unwrap();
+            let executable = executable
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            std::fs::write(root.join("fixture/crikey.toml"), format!(
+                "manifest-version = 1\n[plugin]\nid = \"schema-owner\"\nname = \"Schema owner\"\nversion = \"1.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = {secret}\n"
+            )).unwrap();
+            std::fs::write(root.join("fixture/conformance-mode"), "echo").unwrap();
+        }
+        let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut provider = NativeProvider::load_with_collection_window(
+            &mut pipeline,
+            &[a.clone(), b.clone()],
+            Duration::from_secs(5),
+            &DisabledPlugins::default(),
+        );
+        let plugin = PluginId("native.schema-owner".into());
+        assert_eq!(provider.plugins(), &[plugin.clone()]);
+        let answer = provider.drive_query(&mut pipeline, "report", 17).unwrap();
+        assert!(answer
+            .rows
+            .iter()
+            .any(|row| row.plugin_name == plugin.0 && row.label.contains("report")));
+        let admitted = provider.take_configuration_packages();
+        assert_eq!(admitted.get(&plugin).unwrap().package, b.join("fixture"));
+        assert!(admitted.get(&plugin).unwrap().configuration.is_some());
+        let key = "plugins.native.schema-owner.settings.token";
+        let overrides = vec![(key.into(), "admitted-private-canary".into())];
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap()),
+            directories,
+            overrides,
+            None,
+            (
+                vec![(PluginKind::Native, a), (PluginKind::Native, b.clone())],
+                admitted,
+            ),
+            || {},
+        )
+        .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut model = crikey_ui::LauncherViewModel::new();
+        model.activate();
+        let view = model.view().unwrap().0;
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 1,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let response = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = response.result.unwrap() else {
+            panic!("browse")
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].secret && rows[0].value.is_empty());
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        std::fs::rename(
+            b.join("fixture/crikey.toml"),
+            b.join("fixture/removed-manifest.toml"),
+        )
+        .unwrap();
+        worker.submit(Request::Poll).unwrap();
+        let failed = worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(failed.state, CompletionState::SchemaUnavailable);
+        assert!(!failed
+            .config
+            .unwrap()
+            .display_value(key)
+            .unwrap()
+            .contains("admitted-private-canary"));
+        std::fs::rename(
+            b.join("fixture/removed-manifest.toml"),
+            b.join("fixture/crikey.toml"),
+        )
+        .unwrap();
+        // An unrelated (or failed) package stop cannot reclassify B through A.
+        worker.retire_runtime_packages();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 2,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let response = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = response.result.unwrap() else {
+            panic!("pinned browse")
+        };
+        assert!(rows[0].secret && rows[0].value.is_empty());
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        provider.shutdown(180);
+        std::fs::remove_file(b.join("fixture/crikey.toml")).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 3,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let removed = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(removed.result, Err(SettingsFailure::Unsupported)));
+        assert!(removed.schema_revision > response.schema_revision);
+        let completion = worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.state, CompletionState::Authoritative);
+        assert!(!completion
+            .config
+            .unwrap()
+            .display_value(key)
+            .unwrap()
+            .contains("admitted-private-canary"));
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 4,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::Search { text: "token".into() },
+            })
+            .unwrap();
+        let projection = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, results } = projection.result.unwrap() else {
+            panic!("public Search")
+        };
+        assert!(rows
+            .iter()
+            .all(|row| !row.key.starts_with("plugins.native.schema-owner.")
+                && !row.value.contains("admitted-private-canary")));
+        assert!(results
+            .hits
+            .iter()
+            .all(|hit| !hit.key.starts_with("plugins.native.schema-owner.")));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 5,
+                expected_config: projection.config_revision,
+                expected_schema: projection.schema_revision,
+                operation: SettingsOperation::Edit {
+                    key: key.into(),
+                    target: SettingsTarget::PluginUser { plugin },
+                    draft: "must-not-write".into(),
+                },
+            })
+            .unwrap();
+        let refused = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(refused.result, Err(SettingsFailure::Unsupported)));
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+    }
+
+    #[test]
+    fn exact_installer_receipt_restores_configure_after_removed_owner_tombstone() {
+        use crikey_app::{DisabledPlugins, NativeDriver, NativeProvider, PipelineConfig, QueryPipeline};
+        use crikey_package_manager::{InstallSource, PluginInstaller, SignaturePolicy};
+        use crikey_platform::PluginKind;
+        use std::{num::NonZeroU64, time::Duration};
+        let scratch = Scratch::new();
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, scratch.0.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let source = scratch.0.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let executable = crate::native_fixture::write_native_payload(&source);
+        let declaration = |version: u8| {
+            format!(
+            "manifest-version = 1\n[plugin]\nid = \"receipt-owner\"\nname = \"Receipt owner\"\nversion = \"{version}.0.0\"\nruntime = \"native\"\nentrypoint = \"{executable}\"\n[[configuration.field]]\nname = \"token\"\ntype = \"string\"\nsecret = {}\n{}",
+            version < 3,
+            if version >= 2 { "\n[[configuration.field]]\nname = \"fresh\"\ntype = \"boolean\"\ndefault = false\n" } else { "" },
+        )
+        };
+        std::fs::write(source.join("crikey.toml"), declaration(1)).unwrap();
+        let mut installer =
+            PluginInstaller::new(&directories).with_signature_policy(SignaturePolicy::unchecked());
+        let installed = installer
+            .install(&InstallSource::Directory(source.clone()), &mut |_| Ok(()))
+            .unwrap();
+        let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+        let mut provider = NativeProvider::load(
+            &mut pipeline,
+            &[directories.plugin_dir(PluginKind::Native)],
+            &DisabledPlugins::default(),
+        );
+        let admitted = provider.take_configuration_packages();
+        let plugin = PluginId("native.receipt-owner".into());
+        assert_eq!(admitted.get(&plugin).unwrap().package, installed.root);
+        assert!(admitted.get(&plugin).unwrap().configuration.is_some());
+        let driver = NativeDriver::spawn(provider, pipeline, Box::new(|_| {}));
+        std::fs::write(
+            directories.config_dir().join("config.toml"),
+            "[plugins.native.receipt-owner.settings]\ntoken = \"receipt-private-canary\"\n",
+        )
+        .unwrap();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            (crate::resident_schema_roots(&directories, &[], &[]), admitted),
+            || {},
+        )
+        .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        driver
+            .control()
+            .request_stop(NonZeroU64::new(1).unwrap())
+            .unwrap()
+            .wait()
+            .unwrap();
+        worker.retire_runtime_packages();
+        // An ordinary in-place swap has no absent/tombstoned interval. The
+        // new schema still cannot become authority before its exact receipt.
+        std::fs::write(source.join("crikey.toml"), declaration(2)).unwrap();
+        let upgraded = installer
+            .install(&InstallSource::Directory(source.clone()), &mut |_| {
+                assert!(matches!(
+                    driver.control().admission().state(),
+                    crikey_app::runtime_control::PluginAdmission::Offline { .. }
+                ));
+                Ok(())
+            })
+            .unwrap();
+        let mut upgrade_model = crikey_ui::LauncherViewModel::new();
+        upgrade_model.activate();
+        let upgrade_view = upgrade_model.view().unwrap().0;
+        worker
+            .submit_settings(SettingsRequest {
+                view: upgrade_view,
+                request_id: 10,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let unaccepted = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(unaccepted.result, Err(SettingsFailure::StaleSchema)));
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::SchemaUnavailable
+        );
+        worker
+            .package_configuration()
+            .reconcile_package(&upgraded, true)
+            .unwrap();
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        worker
+            .submit_settings(SettingsRequest {
+                view: upgrade_view,
+                request_id: 11,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let accepted = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = accepted.result.unwrap() else {
+            panic!("accepted upgrade")
+        };
+        assert!(rows.iter().any(|row| row.key.ends_with(".fresh")));
+        assert!(rows
+            .iter()
+            .all(|row| !row.value.contains("receipt-private-canary")));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let removed = installer.remove(PluginKind::Native, "receipt-owner").unwrap();
+        worker
+            .package_configuration()
+            .reconcile_package(&removed, false)
+            .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut model = crikey_ui::LauncherViewModel::new();
+        model.activate();
+        let view = model.view().unwrap().0;
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 1,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let absent = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(absent.result, Err(SettingsFailure::Unsupported)));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::write(source.join("crikey.toml"), declaration(3)).unwrap();
+        let replaced = installer
+            .install(&InstallSource::Directory(source), &mut |_| {
+                assert!(matches!(
+                    driver.control().admission().state(),
+                    crikey_app::runtime_control::PluginAdmission::Offline { .. }
+                ));
+                Ok(())
+            })
+            .unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 2,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: plugin.clone(),
+                },
+            })
+            .unwrap();
+        let unconfirmed = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            matches!(unconfirmed.result, Err(SettingsFailure::Unsupported)),
+            "a newly present path cannot revive a tombstone without an exact mutation receipt"
+        );
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .package_configuration()
+            .reconcile_package(&replaced, true)
+            .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 3,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin { plugin },
+            })
+            .unwrap();
+        let response = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = response.result.unwrap() else {
+            panic!("replacement Configure")
+        };
+        assert!(response.schema_revision > absent.schema_revision);
+        assert!(rows
+            .iter()
+            .any(|row| row.key.ends_with(".fresh") && row.value == "false"));
+        assert!(rows
+            .iter()
+            .any(|row| row.key.ends_with(".token") && row.secret && row.value.is_empty()));
+        assert!(rows
+            .iter()
+            .all(|row| !row.value.contains("receipt-private-canary")));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 4,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::Search { text: "token".into() },
+            })
+            .unwrap();
+        let search = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, results } = search.result.unwrap() else {
+            panic!("replacement Search")
+        };
+        assert!(rows
+            .iter()
+            .all(|row| !row.value.contains("receipt-private-canary")));
+        assert!(results.hits.iter().all(|hit| !hit.key.ends_with(".token")));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.take_shutdown().unwrap().join().unwrap();
+
+        // Recreate both the store and authority: an in-memory sticky flag is
+        // not sufficient once the installed declaration is now public.
+        let mut next_provider = NativeProvider::load(
+            &mut QueryPipeline::new(PipelineConfig::default()),
+            &[directories.plugin_dir(PluginKind::Native)],
+            &DisabledPlugins::default(),
+        );
+        let next_sources = next_provider.take_configuration_packages();
+        next_provider.shutdown(0);
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            (crate::resident_schema_roots(&directories, &[], &[]), next_sources),
+            || {},
+        )
+        .unwrap();
+        let restarted = worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let key = "plugins.native.receipt-owner.settings.token";
+        assert_eq!(
+            restarted.config.as_ref().unwrap().get(key),
+            Some("receipt-private-canary")
+        );
+        assert!(restarted.config.as_ref().unwrap().is_secret(key));
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 5,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::BrowsePlugin {
+                    plugin: PluginId("native.receipt-owner".into()),
+                },
+            })
+            .unwrap();
+        let browse = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Search { rows, .. } = browse.result.unwrap() else {
+            panic!("restarted Configure")
+        };
+        assert!(rows
+            .iter()
+            .any(|row| row.key == key && row.secret && row.value.is_empty()));
+        assert!(rows
+            .iter()
+            .any(|row| row.key.ends_with(".fresh") && row.value == "false"));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 6,
+                expected_config: browse.config_revision,
+                expected_schema: browse.schema_revision,
+                operation: SettingsOperation::Edit {
+                    key: key.into(),
+                    target: SettingsTarget::PluginUser {
+                        plugin: PluginId("native.receipt-owner".into()),
+                    },
+                    draft: "explicit-new-public".into(),
+                },
+            })
+            .unwrap();
+        let edited = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let SettingsPayload::Saved { row } = edited.result.unwrap() else {
+            panic!("new public write")
+        };
+        assert!(!row.secret);
+        assert_eq!(row.value, "explicit-new-public");
+        let published = worker
+            .receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .config
+            .unwrap();
+        std::fs::write(
+            directories.config_dir().join("plugins/native.receipt-owner.toml"),
+            "[settings]\ntoken = \"receipt-private-canary\"\n",
+        )
+        .unwrap();
+        let restored = published.reload().unwrap();
+        assert_eq!(restored.get(key), Some("receipt-private-canary"));
+        assert!(restored.is_secret(key));
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 7,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::Search { text: "token".into() },
+            })
+            .unwrap();
+        let restored = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(restored.schema_revision > edited.schema_revision);
+        let SettingsPayload::Search { rows, results } = restored.result.unwrap() else {
+            panic!("restored Search")
+        };
+        assert!(rows
+            .iter()
+            .all(|row| !row.value.contains("receipt-private-canary")));
+        assert!(results.hits.iter().all(|hit| hit.key != key));
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.take_shutdown().unwrap().join().unwrap();
+        assert!(
+            std::fs::read_to_string(directories.config_dir().join("config.toml"))
+                .unwrap()
+                .contains("receipt-private-canary")
+        );
+        assert!(
+            !std::fs::read_to_string(directories.config_dir().join(".configuration-privacy.json"))
+                .unwrap()
+                .contains("receipt-private-canary")
+        );
+    }
+
+    #[test]
+    fn retained_private_replacement_validation_stays_redacted_through_worker_reload() {
+        use std::time::Duration;
+        let scratch = Scratch::new();
+        let environment = [
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "CRIKEY_CONFIG_DIR",
+            "CRIKEY_DATA_DIR",
+            "CRIKEY_CACHE_DIR",
+            "CRIKEY_STATE_DIR",
+        ]
+        .into_iter()
+        .fold(DirectoryEnvironment::new(), |env, key| {
+            env.set(key, scratch.0.as_os_str())
+        });
+        let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment).unwrap();
+        let root = scratch.0.join("metadata-packages");
+        let package = root.join("fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = |secret: bool, kind: &str| {
+            format!(
+            "manifest-version = 1\n[plugin]\nid = \"validation-owner\"\nname = \"Validation owner\"\nversion = \"1.0.0\"\nruntime = \"native\"\n[[configuration.field]]\nname = \"token\"\ntype = \"{kind}\"\nsecret = {secret}\n"
+        )
+        };
+        std::fs::write(package.join("crikey.toml"), manifest(true, "string")).unwrap();
+        std::fs::write(
+            directories.config_dir().join("config.toml"),
+            "[plugins.native.validation-owner.settings]\ntoken = \"worker-diagnostic-private-canary\"\n",
+        )
+        .unwrap();
+        let mut worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            vec![(crikey_platform::PluginKind::Native, root)],
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        // No running provider owns this metadata-only fixture. Its changed
+        // declaration invalidates the retained value, not its privacy history.
+        std::fs::write(package.join("crikey.toml"), manifest(false, "integer")).unwrap();
+        worker.submit(Request::Poll).unwrap();
+        let completion = worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.state, CompletionState::Authoritative);
+        assert!(completion
+            .report
+            .as_deref()
+            .is_none_or(|report| !report.contains("worker-diagnostic-private-canary")));
+        let config = completion.config.unwrap();
+        assert_eq!(config.get("plugins.native.validation-owner.settings.token"), None);
+        let mut reloaded = config.reload_unregistered().unwrap();
+        let owner = crikey_config::discover_package_schema(&package).unwrap().unwrap();
+        let errors = reloaded.replace_discovered_schemas(&[owner]);
+        assert!(errors
+            .iter()
+            .any(|error| matches!(error, ConfigError::Schema { violation, .. }
+            if violation.rule == crikey_plugin_model::RULE_TYPE)));
+        for error in &errors {
+            assert!(!error.to_string().contains("worker-diagnostic-private-canary"));
+            assert!(!format!("{error:?}").contains("worker-diagnostic-private-canary"));
+        }
+        assert!(errors
+            .iter()
+            .any(|error| error.to_string().contains(crikey_plugin_model::REDACTED)));
+        assert!(
+            std::fs::read_to_string(directories.config_dir().join("config.toml"))
+                .unwrap()
+                .contains("worker-diagnostic-private-canary")
+        );
+        worker.take_shutdown().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn settings_write_io_is_not_declaration_invalid() {
+        use std::time::Duration;
+        let scratch = Scratch::new();
+        let directories = StandardDirectories::resolve(
+            DirectoryConvention::current(),
+            &DirectoryEnvironment::new()
+                .set("HOME", &scratch.0)
+                .set("APPDATA", &scratch.0)
+                .set("LOCALAPPDATA", &scratch.0)
+                .set("CRIKEY_CONFIG_DIR", &scratch.0),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directories.config_dir().join(".configuration-writer.lock")).unwrap();
+        let worker = PreferenceWorker::spawn(
+            Arc::new(Mutex::new(CommandPreferencesStore::empty())),
+            Some(ConfigStore::load_with_policy(&directories, None).unwrap()),
+            directories.clone(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            || {},
+        )
+        .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut model = crikey_ui::LauncherViewModel::new();
+        model.activate();
+        let view = model.view().unwrap().0;
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 1,
+                expected_config: 0,
+                expected_schema: 0,
+                operation: SettingsOperation::Search { text: String::new() },
+            })
+            .unwrap();
+        let projection = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        worker.receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker
+            .submit_settings(SettingsRequest {
+                view,
+                request_id: 2,
+                expected_config: projection.config_revision,
+                expected_schema: projection.schema_revision,
+                operation: SettingsOperation::Edit {
+                    key: crikey_config::KEY_MAX_RESULTS.into(),
+                    target: SettingsTarget::UserGlobal,
+                    draft: "37".into(),
+                },
+            })
+            .unwrap();
+        let response = worker
+            .settings
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(response.result, Err(SettingsFailure::Write)));
+        assert_eq!(
+            worker
+                .receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .state,
+            CompletionState::Authoritative
+        );
+        assert_eq!(
+            ConfigStore::load_with_policy(&directories, None)
+                .unwrap()
+                .get(crikey_config::KEY_MAX_RESULTS),
+            None
+        );
     }
 
     #[test]

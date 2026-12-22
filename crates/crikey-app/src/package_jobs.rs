@@ -164,6 +164,12 @@ impl std::fmt::Debug for PackageOperation {
 /// implementation of this authority.
 pub trait PackageConfiguration: Send + Sync {
     fn load(&self) -> Result<ConfigStore, JobError>;
+    /// Reconcile the exact receipt of a successful installer mutation, then
+    /// return the effective store under the same serialized authority. Only
+    /// this accepted package identity may change schema ownership; unrelated
+    /// owners remain pinned. `installed` is false for a successful removal.
+    /// A refusal is post-mutation reconciliation failure, never an undone write.
+    fn reconcile_package(&self, package: &InstalledPlugin, installed: bool) -> Result<ConfigStore, JobError>;
     /// Fresh read, enabled-state persistence and effective reload must be one
     /// serialized resident-authority transaction shared with settings writes.
     /// Return only that transaction's effective store, retaining session inputs.
@@ -976,14 +982,16 @@ fn execute(
             let snapshots = load_indexes(context, &index(directories, &store)?, true)?;
             let mut report = String::new();
             for snapshot in snapshots {
-                let freshness = if matches!(
+                if matches!(
                     snapshot.freshness,
                     crikey_package_manager::Freshness::Stale { .. }
                 ) {
-                    "stale-cache"
-                } else {
-                    "current"
-                };
+                    return Err(JobError::new(
+                        "index-refresh",
+                        "Index refresh failed because a source is unavailable. A usable cached index remains available for search.",
+                    ));
+                }
+                let freshness = "current";
                 append(
                     &mut report,
                     &format!(
@@ -1185,6 +1193,7 @@ fn mutate(
     if let Some((id, runtime)) = expected_identity {
         installer = installer.with_expected_identity(id, runtime);
     }
+    let installed = source.is_some();
     let operation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(source) = source {
             installer.install_under_owned_lock(&access.lock, &source, &mut |id| {
@@ -1239,7 +1248,10 @@ fn mutate(
         context.shared.notify();
     }
     let actual = installer.list_bounded(INVENTORY_LIMIT);
-    let effective = config(configuration);
+    let effective = match &operation {
+        Ok(package) => configuration.reconcile_package(package, installed),
+        Err(_) => config(configuration),
+    };
     let reconciliation = lease.reconcile(actual.as_deref(), effective.as_ref());
     let disk_error = actual.err().map(package_error);
     let reconciliation = reconciliation.err().or(disk_error).or_else(|| effective.err());
@@ -2160,6 +2172,97 @@ mod tests {
     }
 
     #[test]
+    fn explicit_index_refresh_fails_offline_while_cached_search_stays_usable() {
+        let fixture = Fixture::new();
+        let key = crikey_package_manager::PackageSigningKey::from_hex(&"01".repeat(32))
+            .expect("fixture signing key");
+        let body = serde_json::json!({
+            "index-version": 1,
+            "generated-at": "2026-08-08T00:00:00Z",
+            "plugins": [{
+                "id": "clock",
+                "name": "Clock",
+                "version": "1.2.3",
+                "runtime": "python",
+                "summary": "cached clock",
+                "download-url": "https://example.test/clock.crikey-package",
+                "package-digest": "00".repeat(32),
+                "signer-fingerprint": key.public_key().fingerprint()
+            }]
+        })
+        .to_string();
+        let served = fixture.root.join("index.json");
+        std::fs::write(&served, &body).expect("served index");
+        std::fs::write(
+            fixture.root.join("index.json.sig"),
+            key.detached(body.as_bytes()).to_toml(),
+        )
+        .expect("served signature");
+        let mut trust = TrustStore::load(&fixture.directories).expect("trust store");
+        trust.add("fixture", key.public_key()).expect("trusted fixture");
+        trust.save().expect("persist trust");
+        let path = served.to_string_lossy().replace('\\', "/");
+        let url = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
+        let configuration = Arc::new(SessionConfiguration {
+            directories: fixture.directories.clone(),
+            overrides: Mutex::new(vec![
+                (KEY_INDEX_URLS.into(), url),
+                (KEY_INDEX_MAX_AGE_SECONDS.into(), "0".into()),
+            ]),
+            loads: AtomicUsize::new(0),
+        });
+        let (wake, wakes) = std::sync::mpsc::channel();
+        let mut jobs = PackageJobs::new(
+            fixture.directories.clone(),
+            Vec::new(),
+            None,
+            configuration,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .expect("package worker");
+        let first = jobs.submit(PackageOperation::UpdateIndex).expect("first refresh");
+        assert!(matches!(
+            terminal(&jobs, first, &wakes).outcome,
+            Some(JobOutcome::Completed { report, restart_required: false, .. })
+                if report.contains("entries=1 freshness=current")
+        ));
+        std::fs::remove_file(served).expect("source becomes unreachable");
+        let offline = jobs
+            .submit(PackageOperation::UpdateIndex)
+            .expect("offline refresh");
+        let outcome = terminal(&jobs, offline, &wakes)
+            .outcome
+            .expect("refresh terminal");
+        let JobOutcome::Failed {
+            error,
+            restart_required: false,
+            reconciliation: None,
+        } = outcome
+        else {
+            panic!("explicit refresh must fail rather than report cached success: {outcome:?}");
+        };
+        assert_eq!(error.code, "index-refresh");
+        assert!(error.detail.contains("usable cached index"));
+        assert!(error.detail.len() <= REPORT_BYTES / 2);
+        assert!(!error.detail.contains("file:"));
+        let search = jobs
+            .submit(PackageOperation::Search("clock".into()))
+            .expect("cached search");
+        assert!(matches!(
+            terminal(&jobs, search, &wakes).outcome,
+            Some(JobOutcome::Completed { rows: Some(rows), .. })
+                if rows.iter().any(|row| row.package_id == "clock")
+        ));
+        jobs.shutdown().expect("worker shutdown");
+    }
+
+    #[test]
     fn local_details_use_exact_fresh_inventory_without_indexes_or_plugin_execution() {
         let fixture = Fixture::new();
         let native_root = fixture.root.join("native-root");
@@ -2330,6 +2433,21 @@ mod tests {
         loads: AtomicUsize,
     }
     impl PackageConfiguration for SessionConfiguration {
+        fn reconcile_package(
+            &self,
+            package: &InstalledPlugin,
+            installed: bool,
+        ) -> Result<ConfigStore, JobError> {
+            assert!(package
+                .root
+                .starts_with(self.directories.plugin_dir(package.kind)));
+            assert_eq!(
+                package.root.exists(),
+                installed,
+                "receipt reflects committed disk state"
+            );
+            self.load()
+        }
         fn load(&self) -> Result<ConfigStore, JobError> {
             self.loads.fetch_add(1, Ordering::Relaxed);
             ConfigStore::load_with_overrides(
@@ -2366,6 +2484,13 @@ mod tests {
             persisted_failure: bool,
         }
         impl PackageConfiguration for Transaction {
+            fn reconcile_package(
+                &self,
+                package: &InstalledPlugin,
+                installed: bool,
+            ) -> Result<ConfigStore, JobError> {
+                self.inner.reconcile_package(package, installed)
+            }
             fn load(&self) -> Result<ConfigStore, JobError> {
                 let store = self.inner.load()?;
                 assert_eq!(
@@ -2511,6 +2636,147 @@ mod tests {
     }
 
     #[test]
+    fn committed_package_receipts_reconcile_exact_identity_and_refusal_stays_failed() {
+        struct ReceiptAuthority {
+            inner: SessionConfiguration,
+            receipts: Mutex<Vec<(InstalledPlugin, bool)>>,
+            refuse: std::sync::atomic::AtomicBool,
+        }
+        impl PackageConfiguration for ReceiptAuthority {
+            fn load(&self) -> Result<ConfigStore, JobError> {
+                self.inner.load()
+            }
+            fn reconcile_package(
+                &self,
+                package: &InstalledPlugin,
+                installed: bool,
+            ) -> Result<ConfigStore, JobError> {
+                let effective = self.inner.reconcile_package(package, installed)?;
+                self.receipts
+                    .lock()
+                    .expect("receipts")
+                    .push((package.clone(), installed));
+                if self.refuse.load(Ordering::Relaxed) {
+                    Err(JobError::new(
+                        "receipt-refused",
+                        "configuration rejected mutation receipt",
+                    ))
+                } else {
+                    Ok(effective)
+                }
+            }
+            fn set_plugin_enabled(&self, plugin: &PluginId, enabled: bool) -> Result<ConfigStore, JobError> {
+                self.inner.set_plugin_enabled(plugin, enabled)
+            }
+        }
+        let fixture = Fixture::new();
+        let authority = Arc::new(ReceiptAuthority {
+            inner: SessionConfiguration {
+                directories: fixture.directories.clone(),
+                overrides: Mutex::new(vec![(KEY_UNSIGNED_POLICY.into(), "allow".into())]),
+                loads: AtomicUsize::new(0),
+            },
+            receipts: Mutex::new(Vec::new()),
+            refuse: std::sync::atomic::AtomicBool::new(false),
+        });
+        let access = ResidentPackageAccess::new(
+            Arc::new(LauncherLock::acquire(&fixture.directories).expect("resident lock")),
+            Arc::new(EmptyOwner {
+                stops: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let (wake, wakes) = std::sync::mpsc::channel();
+        let configuration: Arc<dyn PackageConfiguration> = authority.clone();
+        let mut jobs = PackageJobs::new(
+            fixture.directories.clone(),
+            Vec::new(),
+            Some(access),
+            configuration,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .expect("package worker");
+
+        let missing = jobs
+            .submit(PackageOperation::Install(InstallSource::Directory(
+                fixture.root.join("missing"),
+            )))
+            .expect("missing source");
+        assert!(matches!(
+            terminal(&jobs, missing, &wakes).outcome,
+            Some(JobOutcome::Failed { .. })
+        ));
+        assert!(authority.receipts.lock().expect("receipts").is_empty());
+
+        let first = fixture.archive("first", "receipt", "1.0.0");
+        let install = jobs
+            .submit(PackageOperation::Install(InstallSource::Archive(first)))
+            .expect("install");
+        assert!(matches!(
+            terminal(&jobs, install, &wakes).outcome,
+            Some(JobOutcome::Completed {
+                restart_required: true,
+                ..
+            })
+        ));
+        let installed_root = fixture.directories.plugin_dir(PluginKind::Native).join("receipt");
+        assert_eq!(
+            std::fs::read_to_string(installed_root.join("bin/plugin")).expect("installed bytes"),
+            "1.0.0"
+        );
+
+        authority.refuse.store(true, Ordering::Relaxed);
+        let replacement = fixture.archive("replacement", "receipt", "2.0.0");
+        let replace = jobs
+            .submit(PackageOperation::Install(InstallSource::Archive(replacement)))
+            .expect("replace");
+        assert!(matches!(
+            terminal(&jobs, replace, &wakes).outcome,
+            Some(JobOutcome::Failed {
+                restart_required: true,
+                reconciliation: Some(error),
+                ..
+            }) if error.code == "receipt-refused"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(installed_root.join("bin/plugin")).expect("committed replacement"),
+            "2.0.0"
+        );
+
+        authority.refuse.store(false, Ordering::Relaxed);
+        let remove = jobs
+            .submit(PackageOperation::Remove {
+                kind: PluginKind::Native,
+                id: "receipt".into(),
+            })
+            .expect("remove");
+        assert!(matches!(
+            terminal(&jobs, remove, &wakes).outcome,
+            Some(JobOutcome::Completed {
+                restart_required: true,
+                ..
+            })
+        ));
+        assert!(!installed_root.exists());
+        let receipts = authority.receipts.lock().expect("receipts");
+        for ((package, installed), (version, expected_installed)) in
+            receipts
+                .iter()
+                .zip([("1.0.0", true), ("2.0.0", true), ("2.0.0", false)])
+        {
+            assert_eq!(package.id, "receipt");
+            assert_eq!(package.kind, PluginKind::Native);
+            assert_eq!(package.root, installed_root);
+            assert_eq!(package.version, version);
+            assert_eq!(*installed, expected_installed);
+        }
+        assert_eq!(receipts.len(), 3);
+        drop(receipts);
+        jobs.shutdown().expect("worker shutdown");
+    }
+
+    #[test]
     fn resident_session_policy_profile_and_indexes_survive_job_reloads() {
         let fixture = Fixture::new();
         let directories = &fixture.directories;
@@ -2625,6 +2891,16 @@ mod tests {
     fn unavailable_resident_configuration_does_not_fall_back_to_disk() {
         struct Unavailable;
         impl PackageConfiguration for Unavailable {
+            fn reconcile_package(
+                &self,
+                _package: &InstalledPlugin,
+                _installed: bool,
+            ) -> Result<ConfigStore, JobError> {
+                Err(JobError::new(
+                    "owner-unavailable",
+                    "resident configuration authority unavailable",
+                ))
+            }
             fn load(&self) -> Result<ConfigStore, JobError> {
                 Err(JobError::new(
                     "owner-unavailable",

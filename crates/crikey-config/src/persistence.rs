@@ -51,6 +51,10 @@ pub(crate) struct SourceState {
 }
 impl SourceState {
     pub(crate) fn read(path: &Path) -> Result<Self, ConfigError> {
+        let limit = (path
+            .file_name()
+            .is_some_and(|name| name == crate::privacy::FILE_NAME))
+        .then_some(crate::privacy::MAX_BYTES);
         let read = || -> std::io::Result<Self> {
             let metadata = match fs::metadata(path) {
                 Ok(metadata) => metadata,
@@ -67,6 +71,11 @@ impl SourceState {
                 }
                 Err(error) => return Err(error),
             };
+            if limit.is_some() && !metadata.is_file() {
+                return Err(std::io::Error::other(
+                    "configuration privacy is not a regular file",
+                ));
+            }
             let mut bytes = None;
             let mut entries = Vec::new();
             if metadata.is_dir() {
@@ -80,7 +89,16 @@ impl SourceState {
             } else {
                 let mut file = File::open(path)?;
                 let mut content = Vec::new();
-                file.read_to_end(&mut content)?;
+                if let Some(limit) = limit {
+                    (&mut file).take(limit as u64 + 1).read_to_end(&mut content)?;
+                    if content.len() > limit {
+                        return Err(std::io::Error::other(
+                            "configuration privacy exceeds its byte limit",
+                        ));
+                    }
+                } else {
+                    file.read_to_end(&mut content)?;
+                }
                 if file.metadata()?.modified().ok() != metadata.modified().ok() {
                     return Err(std::io::Error::other("configuration changed while reading"));
                 }
