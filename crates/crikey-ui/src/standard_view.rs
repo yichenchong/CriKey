@@ -36,11 +36,6 @@ impl LauncherViewModel {
         let source = self
             .standard_pointer_source
             .as_ref()
-            .filter(|source| {
-                self.standard
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(source, current))
-            })
             .map_or(0, |source| standard_surface_bytes(source));
         let deferred = self
             .standard_deferred_activation
@@ -66,9 +61,14 @@ impl LauncherViewModel {
     }
 
     fn reconcile_standard_activation(&mut self) {
+        // A second click can already be painted but not yet reduced when the
+        // terminal arrives. Keep its first-click authority until that packet,
+        // or a new user/lifecycle intent, consumes it.
+        let Some(executable) = self.standard_deferred_activation.take() else {
+            return;
+        };
         let source = self.standard_pointer_source.take();
-        let executable = self.standard_deferred_activation.take();
-        let (Some(source), Some(executable), Some(current)) = (source, executable, &self.standard) else {
+        let (Some(source), Some(current)) = (source, &self.standard) else {
             return;
         };
         if source.owner == current.owner
@@ -121,15 +121,6 @@ impl LauncherViewModel {
             .transient_bytes
             .saturating_sub(current.owner.0.capacity() + current.context.route.0.capacity())
             .saturating_add(candidate.owner.0.capacity() + candidate.context.route.0.capacity());
-        if self
-            .standard_pointer_source
-            .as_ref()
-            .is_some_and(|source| Arc::ptr_eq(source, current))
-        {
-            entry.transient_bytes = entry
-                .transient_bytes
-                .saturating_add(standard_surface_bytes(current));
-        }
         if navigation::retained_bytes(self.navigation_stack.iter().chain(std::iter::once(&entry)))
             > navigation::MAX_NAVIGATION_BYTES
         {
@@ -271,22 +262,69 @@ impl LauncherViewModel {
                     return Some(None);
                 }
                 let index = self.rows.iter().position(|row| matches!(&row.target, ActionTarget::Result { owner, item } if owner == &target.owner && item == &target.item))?;
-                if index == self.selected {
-                    return Some(None);
-                }
                 let pointer_source = matches!(
                     surface.descriptor.view,
                     StandardView::List(_) | StandardView::Grid(_)
                 )
-                .then(|| surface.clone());
+                .then(|| surface.descriptor.definition(target))
+                .flatten()
+                .map(|definition| {
+                    // Retain only the clicked executable definition, never
+                    // departed collection/detail pixels or other definitions.
+                    let descriptor = Arc::new(ViewDescriptor {
+                        title: String::new(),
+                        definitions: vec![definition.clone()].into(),
+                        view: StandardView::List(CollectionView {
+                            items: Arc::default(),
+                            sections: vec![],
+                            scopes: vec![],
+                            initial_selection: None,
+                            initial_scope: None,
+                        }),
+                    });
+                    Arc::new(StandardSurface {
+                        owner: surface.owner.clone(),
+                        producer: surface.producer,
+                        context: surface.context.clone(),
+                        admitted_descriptor: descriptor.clone(),
+                        descriptor,
+                    })
+                });
+                if index == self.selected {
+                    self.standard_pointer_source = pointer_source;
+                    if !self.within_navigation_budget() {
+                        self.clear_standard_activation();
+                    }
+                    return Some(None);
+                }
                 self.restoration_target = None;
                 self.select_standard(index, false);
                 self.standard_pointer_source = pointer_source;
+                if !self.within_navigation_budget() {
+                    self.clear_standard_activation();
+                }
                 Some(Some(self.standard_refresh_effect(ViewRefreshReason::Selection)))
             }
             UiCommand::StandardActivate { context, executable }
             | UiCommand::StandardDoubleClick { context, executable } => {
-                if context != &surface.context || executable.target.owner != surface.owner {
+                let painted_before_terminal = matches!(command, UiCommand::StandardDoubleClick { .. })
+                    && self.standard_pointer_source.as_ref().is_some_and(|source| {
+                        &source.context == context
+                            && source.owner == surface.owner
+                            && source.producer == surface.producer
+                            && source.context.session == surface.context.session
+                            && source.context.route == surface.context.route
+                            && source.context.revision < surface.context.revision
+                            && self.standard_selected_target().as_ref() == Some(&executable.target)
+                            && self.standard_selection_available()
+                            && unchanged_executable(&source.descriptor, &surface.descriptor, executable)
+                    });
+                if matches!(command, UiCommand::StandardDoubleClick { .. }) {
+                    self.standard_pointer_source = None;
+                }
+                if (context != &surface.context && !painted_before_terminal)
+                    || executable.target.owner != surface.owner
+                {
                     return Some(None);
                 }
                 // One deliberate pointer activation owns selection and execution.
@@ -301,7 +339,7 @@ impl LauncherViewModel {
                     self.restoration_target = None;
                     self.select_standard(index, false);
                 }
-                self.standard_ready_activation = None;
+                self.clear_standard_activation();
                 Some(self.activate_standard_executable(executable.clone()))
             }
             UiCommand::StandardLink { context, url } => {
@@ -327,6 +365,12 @@ impl LauncherViewModel {
                 Some(Some(self.standard_refresh_effect(ViewRefreshReason::Selection)))
             }
             UiCommand::SetQuery(query) => {
+                if query.len() > crikey_core::structured_arguments::MAX_TEXT_BYTES {
+                    self.set_navigation_notice("Query exceeds the 8 KiB text limit".into());
+                    return Some(None);
+                }
+                self.navigation_unavailable = None;
+                self.navigation_notice_token = None;
                 self.query = query.clone();
                 self.standard_follow_selection = false;
                 self.inline_arguments = None;
@@ -460,7 +504,10 @@ impl LauncherViewModel {
             self.navigation_scroll = LogicalScroll::default();
         }
         self.reopening = true;
-        self.navigation_unavailable = None;
+        if !restoring {
+            self.navigation_unavailable = None;
+            self.navigation_notice_token = None;
+        }
         let identity = NonZeroU64::new(self.view_id.0)?;
         let logical_view = restored_logical.unwrap_or(identity);
         self.page_reopen = Some(NavigationRoute::Standard {
@@ -900,13 +947,35 @@ fn executable_bytes(key: &ExecutableKey) -> usize {
 }
 
 /// Compare the frozen executable's item, action and schema, not just its IDs.
-fn unchanged_executable(old: &ViewDescriptor, new: &ViewDescriptor, key: &ExecutableKey) -> bool {
-    let (Some((old_policy, old_binding)), Some((new_policy, new_binding))) =
-        (old.executable(key), new.executable(key))
-    else {
+pub(crate) fn unchanged_executable(old: &ViewDescriptor, new: &ViewDescriptor, key: &ExecutableKey) -> bool {
+    let (Some(old), Some(new)) = (old.definition(&key.target), new.definition(&key.target)) else {
         return false;
     };
-    let (Some(old), Some(new)) = (old.definition(&key.target), new.definition(&key.target)) else {
+    unchanged_definition(old, new, key)
+}
+
+pub(crate) fn unchanged_definition(
+    old: &RouteItemDefinition,
+    new: &RouteItemDefinition,
+    key: &ExecutableKey,
+) -> bool {
+    let executable = |definition: &RouteItemDefinition| {
+        if definition.item.plugin_id != key.target.owner || definition.item.stable_id != key.target.item {
+            return None;
+        }
+        let policy = match &key.action {
+            Some(action) => definition.action(action)?.execution_policy,
+            None if definition.item.actions.is_empty() => definition.actionless_policy?,
+            None => return None,
+        };
+        Some(policy)
+    };
+    let (Some(old_policy), Some(new_policy), Some(old_binding), Some(new_binding)) = (
+        executable(old),
+        executable(new),
+        old.presentation(key.action.as_ref()),
+        new.presentation(key.action.as_ref()),
+    ) else {
         return false;
     };
     let a = &old.item;

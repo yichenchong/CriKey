@@ -1184,6 +1184,605 @@ fn modern_catalog_build_uses_and_releases_the_catalog_budget() {
     provider.shutdown(0);
 }
 
+fn wait_for_preview_observation<T>(mut observe: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = observe() {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preview observation did not arrive"
+        );
+        sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_send_backpressure_reaps_before_terminal_and_releases_query_and_preview() {
+    exercise_preview_send_backpressure(false);
+    exercise_preview_send_backpressure(true);
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "Linux-only transport regression uses pidfd syscalls, non-consuming pipe ioctls and WNOWAIT to signal and inspect only owned descriptors without stealing child status"
+)]
+fn exercise_preview_send_backpressure(prior_configuration: bool) {
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::AtomicBool;
+
+    require_modern_interpreter();
+    let scratch = Scratch::new("preview-send-deadline");
+    let root = scratch.subdir("plugins");
+    for id in ["blocked", "healthy"] {
+        write_modern_plugin(
+            &root,
+            id,
+            "plugin",
+            "Fixture",
+            r#"
+import os, fcntl
+from crikey_sdk import Item, Plugin, Preview
+class Fixture(Plugin):
+    def start(self):
+        assert fcntl.fcntl(0, fcntl.F_SETPIPE_SZ, 4096) < 128 * 1024
+    def suggest(self, query, context):
+        context.emit(Item(stable_id="selected", label=query.text + " " + str(os.getpid()),
+                          description="x" * (128 * 1024),
+                          target=str(os.getpid()), preview_deferred=True))
+    def preview(self, item, context):
+        return Preview(text="Healthy preview")
+"#,
+        );
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(id).join("crikey.toml"))
+            .unwrap()
+            .write_all(b"\n[performance]\nsuggest-hard-timeout-ms = 500\n")
+            .unwrap();
+    }
+    let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+    let mut provider = ModernProvider::load(
+        &mut pipeline,
+        &[root],
+        Some(scratch.subdir("index")),
+        scratch.join("cache"),
+        &DisabledPlugins::default(),
+    );
+    let initial = provider.drive_query(&mut pipeline, "selected", 1).unwrap();
+    let blocked = modern_plugin("blocked");
+    let healthy = modern_plugin("healthy");
+    let item: u32 = initial
+        .rows
+        .iter()
+        .find(|row| {
+            matches!(
+                &row.target,
+                crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+            )
+        })
+        .expect("real deferred result")
+        .label
+        .split_whitespace()
+        .last()
+        .unwrap()
+        .parse()
+        .expect("producer pid");
+    // Acquire the exact process handle and install bounded unwind rescue before
+    // stopping it. A recycled PID can never receive the rescue signal.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, item as libc::pid_t, 0u32) as libc::c_int };
+    assert!(raw >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    let process = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+    let rescue_process = Arc::clone(&process);
+    let (release, released) = std::sync::mpsc::channel();
+    let rescue = std::thread::spawn(move || {
+        if released.recv_timeout(Duration::from_secs(5)).is_err() {
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    rescue_process.as_raw_fd(),
+                    libc::SIGCONT,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                );
+            }
+        }
+    });
+    // Stop the SDK's reader thread too: it cannot consume a byte of preview.
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                process.as_raw_fd(),
+                libc::SIGSTOP,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        },
+        0
+    );
+    wait_for_preview_observation(|| {
+        fs::read_to_string(format!("/proc/{item}/status"))
+            .ok()
+            .filter(|status| {
+                status
+                    .lines()
+                    .any(|line| line.starts_with("State:") && line.contains('T'))
+            })
+    });
+    // A valid earlier complete-configuration write must also be covered by
+    // preview ingress: otherwise even the tiny synchronous reset hangs.
+    if prior_configuration {
+        let configuration = std::collections::BTreeMap::from([(
+            blocked.clone(),
+            std::collections::BTreeMap::from([("setting".into(), "x".repeat(128 * 1024))]),
+        )]);
+        assert!(provider.publish_configuration(&configuration).is_empty());
+        let stdin = fs::File::open(format!("/proc/{item}/fd/0")).unwrap();
+        let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0 && capacity < 128 * 1024);
+        wait_for_preview_observation(|| {
+            let mut available: libc::c_int = 0;
+            assert_eq!(
+                unsafe { libc::ioctl(stdin.as_raw_fd(), libc::FIONREAD, &mut available) },
+                0
+            );
+            (available == capacity).then_some(())
+        });
+    }
+    // The full preview exceeds the actual pipe capacity, and every child
+    // thread is stopped. Neither prior-write nor request write can drain.
+    let modern = ModernDriver::spawn(provider, pipeline, |_| {});
+    let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+    let native_provider =
+        crikey_app::NativeProvider::load(&mut native_pipeline, &[], &DisabledPlugins::default());
+    let native = crikey_app::NativeDriver::spawn(native_provider, native_pipeline, Box::new(|_| {}));
+    let (liveness_wake, liveness_wakes) = std::sync::mpsc::channel();
+    let (allow_terminal, terminal_allowed) = std::sync::mpsc::channel();
+    let terminal_allowed = Mutex::new(terminal_allowed);
+    let gate_once = Arc::new(AtomicBool::new(true));
+    let wake_gate = Arc::clone(&gate_once);
+    let mut service = crikey_app::PreviewService::new(&native, &modern, move || {
+        if wake_gate.swap(false, Ordering::AcqRel) {
+            let _ = liveness_wake.send(());
+            let _ = terminal_allowed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3));
+        }
+    });
+    let search = crikey_app::SearchService::new(crikey_app::App::new());
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(crikey_ui::UiCommand::SetQuery("selected".into()));
+    model.begin_generation(initial.generation);
+    model.publish(
+        initial.generation,
+        initial
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+                )
+            })
+            .cloned()
+            .collect(),
+        false,
+    );
+    let started = std::time::Instant::now();
+    service.synchronize(&mut model, &search);
+    model.frame(); // consume Loading before the gated lifecycle publication
+    liveness_wakes
+        .recv_timeout(Duration::from_secs(7))
+        .expect("producer liveness wake");
+    service.synchronize(&mut model, &search);
+    let transient = model.frame().and_then(|frame| frame.preview.status);
+    let _ = allow_terminal.send(());
+    assert!(
+        matches!(transient, Some(crikey_ui::PreviewStatus::Unavailable(_))),
+        "liveness must retire presentation before terminal delivery: {transient:?}"
+    );
+    let terminal = wait_for_preview_observation(|| {
+        service.synchronize(&mut model, &search);
+        match model.frame().and_then(|frame| frame.preview.status) {
+            Some(crikey_ui::PreviewStatus::Error(reason)) => Some(crikey_ui::PreviewStatus::Error(reason)),
+            Some(crikey_ui::PreviewStatus::Unavailable(_) | crikey_ui::PreviewStatus::Loading) | None => None,
+            state => panic!("expected classified transport timeout, got {state:?}"),
+        }
+    });
+    let elapsed = started.elapsed();
+    // WNOWAIT never steals the host worker's child status. ECHILD on this
+    // lifetime-qualified pidfd proves its original Child was already reaped.
+    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                process.as_raw_fd() as _,
+                &mut status,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        },
+        -1
+    );
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    let _ = release.send(());
+    rescue.join().unwrap();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "send acknowledgement exceeded the call deadline: {elapsed:?}"
+    );
+    assert!(
+        matches!(&terminal, crikey_ui::PreviewStatus::Error(reason)
+        if reason == &crikey_python_host::HostError::Timeout.to_string()),
+        "{terminal:?}"
+    );
+
+    let generations = crikey_core::GenerationTracker::new();
+    generations.advance();
+    let next = generations.advance();
+    modern.submit(next, "selected again", 2, Vec::new(), false, 0);
+    let outcome = wait_for_preview_observation(|| {
+        modern.take_outcome().filter(|frame| {
+            frame.generation == next
+                && !frame.pending_plugins
+                && frame.rows.iter().any(|row| {
+                    matches!(
+                        &row.target,
+                        crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                    )
+                })
+        })
+    });
+    model.apply(crikey_ui::UiCommand::SetQuery("selected again".into()));
+    model.begin_generation(next);
+    model.publish(
+        next,
+        outcome
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                )
+            })
+            .cloned()
+            .collect(),
+        false,
+    );
+    let content = wait_for_preview_observation(|| {
+        service.synchronize(&mut model, &search);
+        model.frame().and_then(|frame| match frame.preview.status {
+            Some(crikey_ui::PreviewStatus::Content(content)) => Some(content),
+            _ => None,
+        })
+    });
+    assert_eq!(
+        content.content.text,
+        Some(crikey_core::PreviewText::Plain("Healthy preview".into()))
+    );
+}
+
+#[test]
+fn successful_empty_preview_retires_on_real_idle_worker_death() {
+    use std::io::Write as _;
+
+    require_modern_interpreter();
+    let scratch = Scratch::new("empty-preview-retirement");
+    let root = scratch.subdir("plugins");
+    let marker = scratch.join("exit-now");
+    write_modern_plugin(
+        &root,
+        "empty",
+        "plugin",
+        "Fixture",
+        &format!(
+            r#"
+import os, pathlib, threading, time
+from crikey_sdk import Item, Plugin
+class Fixture(Plugin):
+    def suggest(self, query, context):
+        context.emit(Item(stable_id="selected", label="Empty", target="selected", preview_deferred=True))
+    def preview(self, item, context):
+        def exit_when_signalled():
+            while not pathlib.Path({marker:?}).exists():
+                time.sleep(0.001)
+            os._exit(21)
+        threading.Thread(target=exit_when_signalled, daemon=True).start()
+        return None
+"#,
+            marker = marker.to_str().unwrap()
+        ),
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("empty/crikey.toml"))
+        .unwrap()
+        .write_all(b"\n[permissions]\nprocess = true\n")
+        .unwrap();
+    let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+    let mut provider = ModernProvider::load(
+        &mut pipeline,
+        &[root],
+        Some(scratch.subdir("index")),
+        scratch.join("cache"),
+        &DisabledPlugins::default(),
+    );
+    let initial = provider.drive_query(&mut pipeline, "empty", 1).unwrap();
+    assert_eq!(initial.rows.len(), 1);
+    let modern = ModernDriver::spawn(provider, pipeline, |_| {});
+    let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+    let native_provider =
+        crikey_app::NativeProvider::load(&mut native_pipeline, &[], &DisabledPlugins::default());
+    let native = crikey_app::NativeDriver::spawn(native_provider, native_pipeline, Box::new(|_| {}));
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let mut service = crikey_app::PreviewService::new(&native, &modern, move || {
+        let _ = wake.send(());
+    });
+    let search = crikey_app::SearchService::new(crikey_app::App::new());
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(crikey_ui::UiCommand::SetQuery("empty".into()));
+    model.begin_generation(initial.generation);
+    model.publish(initial.generation, initial.rows.to_vec(), false);
+    let selection = model.preview_selection().unwrap();
+    wait_for_preview_observation(|| {
+        service.synchronize(&mut model, &search);
+        model.frame().filter(|frame| {
+            assert!(
+                frame.preview.link_target.is_none(),
+                "Empty cannot authorize links"
+            );
+            frame.preview.status == Some(crikey_ui::PreviewStatus::Empty)
+        })
+    });
+    while wakes.try_recv().is_ok() {}
+    fs::write(marker, "").unwrap();
+    // Only real lifecycle wakes drive reconciliation after the first paint.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        wakes
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("idle lifecycle wake");
+        service.synchronize(&mut model, &search);
+        assert_eq!(model.preview_selection(), Some(selection.clone()));
+        if let Some(frame) = model.frame() {
+            assert!(frame.preview.link_target.is_none());
+            if matches!(
+                frame.preview.status,
+                Some(crikey_ui::PreviewStatus::Unavailable(_))
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn real_modern_preview_over_shared_root_budget_is_rejected_without_link_authority() {
+    require_modern_interpreter();
+    let scratch = Scratch::new("preview-shared-budget");
+    let root = scratch.subdir("plugins");
+    write_modern_plugin(
+        &root,
+        "preview-budget",
+        "preview_budget",
+        "Budget",
+        r#"
+from pathlib import Path
+from crikey_sdk import Action, Item, Plugin, Preview, PreviewImage, PreviewValue
+class Budget(Plugin):
+    def build_catalog(self):
+        # Large retained catalog content uses the independent catalog budget,
+        # not a multi-megabyte publication under the 500ms suggest deadline.
+        # Ten individually valid entries stay below the catalog's 1MiB item
+        # cap and the complete 8MiB protocol frame cap.
+        return [Item(stable_id=f"large-{index}", label=f"Large row {index}",
+                     target=f"large-{index}",
+                     description="r" * ((8 * 1024 * 1024 - 96 * 1024) // 10),
+                     search_terms=["budget"], score_hint=10-index,
+                     preview_deferred=True,
+                     actions=[Action(action_id="open", label="Open",
+                                     execution_policy="plugin")])
+                for index in range(10)]
+    def suggest(self, query, context):
+        pass
+    def preview(self, item, context):
+        Path(__file__).with_name("preview-called").write_text(item.stable_id)
+        return Preview(image=PreviewImage(128, 128, bytes(128 * 128 * 4)),
+                       values=(PreviewValue("Link", "https://example.com/refused", "link"),))
+    def execute(self, item, action_id, argument):
+        witness = Path(__file__).with_name("ordinary-executed")
+        pending = witness.with_suffix(".pending")
+        pending.write_text(item.stable_id + ":" + action_id)
+        pending.replace(witness)
+"#,
+    );
+    let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+    let mut provider = ModernProvider::load(
+        &mut pipeline,
+        std::slice::from_ref(&root),
+        Some(scratch.subdir("index")),
+        scratch.join("cache"),
+        &DisabledPlugins::default(),
+    );
+    let plugin = modern_plugin("preview-budget");
+    assert!(
+        provider.plugins().contains(&plugin),
+        "{:?}",
+        provider.unavailable()
+    );
+    provider
+        .request_catalog_build(&plugin, 1, Generation::ZERO)
+        .expect("the real catalog build must be admitted");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let build = loop {
+        if let Some(result) = provider.take_catalog_results().into_iter().next() {
+            match result {
+                CatalogBuildResult::Complete(build) => break build,
+                other => panic!(
+                    "quota fixture catalog failed: {other:?}; dispatch failures: {:?}; pipeline errors: {:?}",
+                    provider.dispatch_failures(),
+                    pipeline.take_errors(),
+                ),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "quota fixture catalog did not complete; dispatch failures: {:?}; soft timeouts: {:?}; pipeline errors: {:?}",
+            provider.dispatch_failures(),
+            provider.soft_timeouts(),
+            pipeline.take_errors(),
+        );
+        sleep(Duration::from_millis(2));
+    };
+    assert_eq!(build.plugin, plugin);
+    assert_eq!(build.instance, 1);
+    // Keep suggestions under their unchanged normal deadline. They must not
+    // manufacture the catalog row or replace its producing worker.
+    let suggestions = provider
+        .drive_query(&mut pipeline, "budget", 0)
+        .expect("the ordinary small suggestion callback must complete");
+    assert!(
+        provider.dispatch_failures().is_empty(),
+        "quota fixture query failed: {:?}; soft timeouts: {:?}; pipeline errors: {:?}; intake: {:?}",
+        provider.dispatch_failures(),
+        provider.soft_timeouts(),
+        pipeline.take_errors(),
+        pipeline.intake_diagnostics(),
+    );
+    assert!(
+        suggestions.rows.is_empty(),
+        "only the accepted catalog supplies this row"
+    );
+    let mut search = crikey_app::SearchService::new(crikey_app::App::new());
+    search
+        .replace_catalog(&plugin, build.instance, build.items)
+        .expect("the worker-produced catalog must pass real root admission");
+    for stage in [
+        crikey_app::StartupStage::WindowAndHotkey,
+        crikey_app::StartupStage::PersistedCatalog,
+        crikey_app::StartupStage::AcceptQueries,
+    ] {
+        search.complete_stage(stage).unwrap();
+    }
+    let generation = search
+        .submit_query("budget")
+        .expect("root catalog query is accepted");
+    let rows = search.result_rows();
+    // navigation::row_retained_bytes charges each description's capacity.
+    // These genuine root rows leave less than 96KiB before row/identity/action
+    // overhead. transient_bytes charges both decoded pixels and their upload:
+    // this small 64KiB image adds at least 128KiB and exceeds the unchanged
+    // 8MiB quota without a large preview serialization under its normal deadline.
+    assert_eq!(
+        rows.len(), 10,
+        "worker catalog must reach current ranked root; hits: {:?}; dispatch failures: {:?}; soft timeouts: {:?}; pipeline errors: {:?}; intake: {:?}",
+        search.results().iter().map(|hit| (&hit.item.plugin_id, &hit.item.stable_id)).collect::<Vec<_>>(),
+        provider.dispatch_failures(),
+        provider.soft_timeouts(),
+        pipeline.take_errors(),
+        pipeline.intake_diagnostics(),
+    );
+    let retained_descriptions: usize = rows.iter().map(|row| row.description.capacity()).sum();
+    assert!(retained_descriptions >= 8 * 1024 * 1024 - 96 * 1024 - 10);
+    assert!(retained_descriptions < 8 * 1024 * 1024);
+    let row = &rows[0];
+    assert!(matches!(
+        &row.target,
+        crikey_ui::ActionTarget::Result { owner, item }
+            if owner == &plugin && item.0 == "large-0"
+    ));
+    assert!(rows
+        .iter()
+        .all(|row| row.description.len() == (8 * 1024 * 1024 - 96 * 1024) / 10));
+    assert_eq!(row.deferred_preview, Some(crikey_ui::PreviewSource::Catalog));
+    assert_eq!(row.default_action.as_ref().unwrap().action_id.0, "open");
+    let modern = ModernDriver::spawn(provider, pipeline, |_| {});
+    let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+    let native_provider =
+        crikey_app::NativeProvider::load(&mut native_pipeline, &[], &DisabledPlugins::default());
+    let native = crikey_app::NativeDriver::spawn(native_provider, native_pipeline, Box::new(|_| {}));
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let mut service = crikey_app::PreviewService::new(&native, &modern, move || {
+        let _ = wake.send(());
+    });
+    let mut router = PluginActionRouter::default();
+    router
+        .register_with_permissions(modern.permissions(), modern.action_executor())
+        .unwrap();
+    search.set_plugin_action_router(Arc::new(router));
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(crikey_ui::UiCommand::SetQuery("budget".into()));
+    model.begin_generation(generation);
+    model.publish(generation, rows, false);
+    let selection = model.preview_selection().unwrap();
+    service.synchronize(&mut model, &search);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let frame = model.frame().unwrap();
+        match frame.preview.status {
+            Some(crikey_ui::PreviewStatus::Unavailable(reason)) => {
+                assert!(reason.contains("resource limit"), "{reason}");
+                assert!(frame.preview.link_target.is_none());
+                assert_eq!(model.preview_selection().unwrap(), selection);
+                assert_eq!(frame.rows[frame.selected].label, "Large row 0");
+                assert_eq!(frame.query, "budget");
+                assert_eq!(
+                    fs::read_to_string(root.join("preview-budget/preview-called")).unwrap(),
+                    "large-0",
+                );
+                break;
+            }
+            Some(crikey_ui::PreviewStatus::Error(reason)) => {
+                panic!("real quota preview failed before shared-root admission: {reason}");
+            }
+            Some(crikey_ui::PreviewStatus::Content(_)) => {
+                panic!("the shared retained-root quota must reject this otherwise valid preview");
+            }
+            _ => {}
+        }
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("real preview must produce a bounded terminal");
+        wakes.recv_timeout(remaining).expect("worker completion wake");
+        service.synchronize(&mut model, &search);
+    }
+    let Some(crikey_ui::UiEffect::Execute { owner, item, action }) =
+        model.apply(crikey_ui::UiCommand::ExecuteDefault)
+    else {
+        panic!("preview quota refusal must leave the genuine root row executable");
+    };
+    assert_eq!(owner, plugin);
+    assert_eq!(item.0, "large-0");
+    assert_eq!(action.0, "open");
+    let _receipt = search.execute_owned(&owner, &item, &action).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match fs::read_to_string(root.join("preview-budget/ordinary-executed")) {
+            Ok(executed) => {
+                assert_eq!(executed, "large-0:open");
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot read ordinary execution witness: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exact root callback must still execute after preview quota refusal",
+        );
+        sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn catalog_only_deferred_preview_keeps_the_actual_producer_after_empty_suggest() {
     require_modern_interpreter();
@@ -1432,7 +2031,11 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 })
             });
             model.publish(generation, outcome.rows.to_vec(), false);
-            assert_eq!(model.preview_selection(), Some(selection.clone()));
+            let admitted_selection = model.preview_selection().unwrap();
+            assert_eq!(admitted_selection.view, selection.view);
+            assert_eq!(admitted_selection.target, selection.target);
+            assert_eq!(admitted_selection.generation, selection.generation);
+            let selection = admitted_selection;
             let link_target = wait_for(|| {
                 service.synchronize(&mut model, &search);
                 let frame = model.frame()?;
@@ -1494,7 +2097,10 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
             ) && frame.preview.link_target == link_target));
             model.publish(generation, outcome.rows.to_vec(), false);
             service.synchronize(&mut model, &search);
-            assert_eq!(model.preview_selection(), Some(selection));
+            let admitted_selection = model.preview_selection().unwrap();
+            assert_eq!(admitted_selection.view, selection.view);
+            assert_eq!(admitted_selection.target, selection.target);
+            assert_eq!(admitted_selection.generation, selection.generation);
             let metadata = model.frame().unwrap();
             assert!(
                 matches!(&metadata.preview.status, Some(crikey_ui::PreviewStatus::Content(content))

@@ -4,6 +4,170 @@ use crate::ActionTarget;
 use crikey_core::structured_arguments::{ExecutableKey, OwnedItem};
 use crikey_core::structured_view::{ActionMenuEntry, StandardView};
 
+// egui's multi-click counter is global, not an executable identity. Retain one
+// bounded first-click receipt, shared by list and raster tiles.
+#[derive(Clone)]
+struct PointerGesture {
+    owner: crikey_core::PluginId,
+    producer: u64,
+    context: crikey_core::structured_view::ViewExecutionContext,
+    definition: Arc<crikey_core::structured_view::RouteItemDefinition>,
+    executable: ExecutableKey,
+    view: Option<crate::ViewId>,
+    query: Arc<str>,
+    scope: Option<crate::ScopeIdentity>,
+    rect: egui::Rect,
+    time: f64,
+}
+
+fn gesture_id() -> egui::Id {
+    egui::Id::new("crikey-standard-pointer-gesture")
+}
+
+pub(super) fn clear_pointer_gesture(context: &egui::Context) {
+    context.data_mut(|data| data.remove::<PointerGesture>(gesture_id()));
+}
+
+pub(super) fn retire_pointer_gesture(context: &egui::Context, model: &ViewModel, inspect_input: bool) {
+    let expired = context
+        .data(|data| data.get_temp::<PointerGesture>(gesture_id()))
+        .is_some_and(|gesture| {
+            context.input(|input| input.time) - gesture.time >= 0.3
+                || gesture.view != model.view
+                || gesture.query.as_ref() != model.query
+                || gesture.scope.as_ref().map(|scope| (&scope.owner, &scope.id))
+                    != model
+                        .navigation
+                        .selected_scope
+                        .as_ref()
+                        .map(|scope| (&scope.owner, &scope.id))
+                || model.settings_open
+                || model.action_panel.is_some()
+                || model.navigation.inline_arguments.is_some()
+                || (inspect_input
+                    && context.input(|input| {
+                        let mut primary_presses = 0;
+                        input.events.iter().any(|event| match event {
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                ..
+                            } => {
+                                primary_presses += 1;
+                                primary_presses > 1 || !gesture.rect.contains(*pos)
+                            }
+                            egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::MouseWheel { .. } => true,
+                            _ => false,
+                        })
+                    }))
+                || model.navigation.standard.as_ref().is_none_or(|surface| {
+                    gesture.owner != surface.owner
+                        || gesture.producer != surface.producer
+                        || gesture.context.session != surface.context.session
+                        || gesture.context.route != surface.context.route
+                })
+        });
+    if expired {
+        clear_pointer_gesture(context);
+    }
+}
+
+pub(super) fn pointer_click(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    model: &ViewModel,
+    row: &ResultRow,
+    commands: &mut Vec<UiCommand>,
+) {
+    if !response.clicked_by(egui::PointerButton::Primary) {
+        return;
+    }
+    let Some(surface) = &model.navigation.standard else {
+        return;
+    };
+    let ActionTarget::Result { owner, item } = &row.target else {
+        return;
+    };
+    let executable = ExecutableKey {
+        target: OwnedItem {
+            owner: owner.clone(),
+            item: item.clone(),
+        },
+        action: row.default_action.as_ref().map(|action| action.action_id.clone()),
+    };
+    let first = ui.data_mut(|data| {
+        let first = data.get_temp::<PointerGesture>(gesture_id());
+        data.remove::<PointerGesture>(gesture_id());
+        first
+    });
+    let time = ui.input(|input| input.time);
+    if let Some(first) = first.filter(|first| {
+        time - first.time <= 0.3
+            && first.view == model.view
+            && first.query.as_ref() == model.query
+            && first.scope.as_ref().map(|scope| (&scope.owner, &scope.id))
+                == model
+                    .navigation
+                    .selected_scope
+                    .as_ref()
+                    .map(|scope| (&scope.owner, &scope.id))
+            && first.rect == response.rect
+            && first.executable == executable
+            && first.owner == surface.owner
+            && first.producer == surface.producer
+            && first.context.session == surface.context.session
+            && first.context.route == surface.context.route
+            && surface
+                .descriptor
+                .definition(&executable.target)
+                .is_some_and(|definition| {
+                    crate::standard_view::unchanged_definition(&first.definition, definition, &executable)
+                })
+    }) {
+        commands.push(UiCommand::StandardDoubleClick {
+            context: if model.navigation.standard_refresh_pending {
+                first.context.clone()
+            } else {
+                surface.context.clone()
+            },
+            executable,
+        });
+        return;
+    }
+    let Some(definition) = surface.descriptor.definition(&executable.target) else {
+        return;
+    };
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(300));
+    ui.data_mut(|data| {
+        data.insert_temp(
+            gesture_id(),
+            PointerGesture {
+                owner: surface.owner.clone(),
+                producer: surface.producer,
+                context: surface.context.clone(),
+                definition: Arc::new(definition.clone()),
+                executable: executable.clone(),
+                view: model.view,
+                query: Arc::from(model.query.as_str()),
+                scope: model.navigation.selected_scope.clone(),
+                rect: response.rect,
+                time,
+            },
+        )
+    });
+    if !model.navigation.standard_refresh_pending {
+        commands.push(UiCommand::StandardSelect {
+            context: surface.context.clone(),
+            target: executable.target,
+        });
+    }
+}
+
 pub(super) fn primary_command(model: &ViewModel) -> Option<UiCommand> {
     let surface = model.navigation.standard.as_ref()?;
     if model.navigation.standard_refresh_pending {
@@ -57,6 +221,19 @@ pub(super) fn draw(
     if pending && model.navigation.standard_pointer_source.is_none() {
         ui.label("Refreshing view…");
         return;
+    }
+    if matches!(
+        surface.descriptor.view,
+        StandardView::Grid(_) | StandardView::Detail(_)
+    ) {
+        if let Some(status) = model
+            .rows
+            .get(model.selected)
+            .and_then(|row| row.status.as_deref())
+        {
+            ui.add(egui::Label::new(egui::RichText::new(status).color(colors.warning)).truncate())
+                .on_hover_text(status);
+        }
     }
     let body_height = (ui.available_height()
         - STATUS_BLOCK_HEIGHT
@@ -208,39 +385,7 @@ pub(super) fn draw(
                                         Some(egui::Align::Min),
                                     );
                                 }
-                                if response.double_clicked() {
-                                    if let ActionTarget::Result { owner, item } = &row.target {
-                                        commands.push(UiCommand::StandardDoubleClick {
-                                            context: model
-                                                .navigation
-                                                .standard_pointer_source
-                                                .as_ref()
-                                                .unwrap_or(surface)
-                                                .context
-                                                .clone(),
-                                            executable: ExecutableKey {
-                                                target: OwnedItem {
-                                                    owner: owner.clone(),
-                                                    item: item.clone(),
-                                                },
-                                                action: row
-                                                    .default_action
-                                                    .as_ref()
-                                                    .map(|a| a.action_id.clone()),
-                                            },
-                                        });
-                                    }
-                                } else if response.clicked() && !pending {
-                                    if let ActionTarget::Result { owner, item } = &row.target {
-                                        commands.push(UiCommand::StandardSelect {
-                                            context: surface.context.clone(),
-                                            target: OwnedItem {
-                                                owner: owner.clone(),
-                                                item: item.clone(),
-                                            },
-                                        });
-                                    }
-                                }
+                                pointer_click(ui, &response, model, row, commands);
                                 if index == model.selected && keyboard_follow {
                                     response.scroll_to_me(None);
                                 }
@@ -251,7 +396,9 @@ pub(super) fn draw(
                 });
             if !restoring {
                 if let Some(scroll) = first_visible {
-                    commands.push(UiCommand::SetLogicalScroll(scroll));
+                    if let Some(view) = model.view {
+                        commands.push(UiCommand::SetLogicalScroll { view, scroll });
+                    }
                 }
             }
         }

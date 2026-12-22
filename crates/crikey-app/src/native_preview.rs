@@ -865,7 +865,11 @@ mod tests {
                     })
                 });
                 model.publish(generation, outcome.rows.to_vec(), false);
-                assert_eq!(model.preview_selection(), Some(selection.clone()));
+                let admitted_selection = model.preview_selection().unwrap();
+                assert_eq!(admitted_selection.view, selection.view);
+                assert_eq!(admitted_selection.target, selection.target);
+                assert_eq!(admitted_selection.generation, selection.generation);
+                let selection = admitted_selection;
                 let link_target = wait_for("rebound deferred preview", || {
                     service.synchronize(&mut model, &search);
                     model.frame().and_then(|frame| {
@@ -961,7 +965,10 @@ mod tests {
                     "old-frame links must retire before service sync"
                 );
                 service.synchronize(&mut model, &search);
-                assert_eq!(model.preview_selection(), Some(selection));
+                let admitted_selection = model.preview_selection().unwrap();
+                assert_eq!(admitted_selection.view, selection.view);
+                assert_eq!(admitted_selection.target, selection.target);
+                assert_eq!(admitted_selection.generation, selection.generation);
                 let metadata = model.frame().unwrap();
                 assert!(
                     matches!(&metadata.preview.status, Some(PreviewStatus::Content(content))

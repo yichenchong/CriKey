@@ -2348,14 +2348,17 @@ fn replacing_or_changing_a_web_surface_retires_its_pixels_and_caret() {
     assert!(replacement.web_caret_area.is_none());
     assert!(!model.update_web_frame(engine_frame(7, 4, &[4; 8])));
 
-    assert!(model.update_page(
-        Arc::new(PageFrame {
-            generation: 2,
-            title: "Display list now".to_owned(),
-            ..PageFrame::default()
-        }),
-        false,
-    ));
+    assert_eq!(
+        model.update_page(
+            Arc::new(PageFrame {
+                generation: 2,
+                title: "Display list now".to_owned(),
+                ..PageFrame::default()
+            }),
+            false,
+        ),
+        crikey_ui::PageUpdate::Published
+    );
     let display_list = model.page().expect("the page changed rendering model");
     assert!(display_list.web_surface_id.is_none());
     assert_eq!(display_list.web_generation, 0);
@@ -2991,10 +2994,10 @@ fn navigation_back_restores_owner_query_selection_and_logical_scroll() {
         false,
     );
     model.apply(UiCommand::SelectNext);
-    model.apply(UiCommand::SetLogicalScroll(crikey_ui::LogicalScroll {
-        row: 1,
-        offset: 7.0,
-    }));
+    model.apply(UiCommand::SetLogicalScroll {
+        view: model.view().unwrap().0,
+        scroll: crikey_ui::LogicalScroll { row: 1, offset: 7.0 },
+    });
     model.open_page(web_page_surface());
     assert!(model.open_settings(None));
     model.close_settings();
@@ -3274,10 +3277,10 @@ fn restored_scroll_survives_provider_waves_until_explicit_navigation_or_edit() {
     model.apply(UiCommand::SetQuery("rows".into()));
     model.begin_generation(Generation::from_raw(1));
     model.publish(Generation::from_raw(1), numbered_rows(40), false);
-    model.apply(UiCommand::SetLogicalScroll(crikey_ui::LogicalScroll {
-        row: 20,
-        offset: 3.0,
-    }));
+    model.apply(UiCommand::SetLogicalScroll {
+        view: model.view().unwrap().0,
+        scroll: crikey_ui::LogicalScroll { row: 20, offset: 3.0 },
+    });
     model.open_settings(None);
     model.close_settings();
     model.take_query_refresh().unwrap();
@@ -3705,7 +3708,10 @@ fn optional_and_required_command_back_restore_discovery_query_exact_selection_an
             );
             model.apply(UiCommand::SelectNext);
             let anchor = crikey_ui::LogicalScroll { row: 1, offset: 6.0 };
-            model.apply(UiCommand::SetLogicalScroll(anchor.clone()));
+            model.apply(UiCommand::SetLogicalScroll {
+                view: model.view().unwrap().0,
+                scroll: anchor.clone(),
+            });
             let before = model.navigation_restoration();
             assert_eq!(before.query, "command discovery");
             assert_eq!(before.selected, Some(selected.target.clone()));

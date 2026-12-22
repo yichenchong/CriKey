@@ -264,6 +264,7 @@ pub struct QueryPipeline {
     /// whichever provider owns this pipeline. Absent until a provider installs
     /// one, and absent forever for a pipeline with no plugin rows.
     icons: Option<Arc<PluginIconResolver>>,
+    root_publications: Vec<crate::command_composition::ProjectedRootPublication>,
 }
 
 impl QueryPipeline {
@@ -313,6 +314,7 @@ impl QueryPipeline {
             presentation_dirty: false,
             ordinary: HashMap::new(),
             icons: None,
+            root_publications: Vec::new(),
         }
     }
 
@@ -931,6 +933,29 @@ impl QueryPipeline {
         frame
     }
 
+    /// Called by the producing supervisor before materializing its admitted
+    /// rows. The returned row owns only its compact immutable membership.
+    pub(crate) fn set_root_publications(&mut self, publications: Vec<crate::RootPresentationSnapshot>) {
+        let suggestions = publications
+            .iter()
+            .filter(|snapshot| matches!(snapshot.source, crate::RootSource::Suggestion { .. }));
+        if suggestions.clone().count() == self.root_publications.len()
+            && suggestions.clone().all(|snapshot| {
+                self.root_publications.iter().any(|current| {
+                    current.owner == snapshot.owner
+                        && current.identity() == crate::root_publication_identity(&snapshot.source)
+                })
+            })
+        {
+            return;
+        }
+        self.root_publications = publications
+            .into_iter()
+            .filter(|snapshot| matches!(snapshot.source, crate::RootSource::Suggestion { .. }))
+            .map(crate::command_composition::ProjectedRootPublication::new)
+            .collect();
+    }
+
     pub fn present(&mut self, now: Millis) -> Option<ViewModel> {
         let (_, errors) = self.drain_intake(now);
         for error in errors {
@@ -945,7 +970,19 @@ impl QueryPipeline {
             let icons = self.icons.clone();
             self.rows = items
                 .into_iter()
-                .map(|item| result_row(item, icons.as_ref()))
+                .map(|item| {
+                    let publication = self
+                        .root_publications
+                        .iter()
+                        .find(|snapshot| snapshot.owner == item.plugin_id)
+                        .map(|snapshot| snapshot.row(&item.stable_id));
+                    let mut row = result_row(item, icons.as_ref());
+                    if let Some(publication) = publication {
+                        row.source.as_mut().expect("materialized item source").kind =
+                            crikey_ui::ResultSourceKind::Publication(publication);
+                    }
+                    row
+                })
                 .collect::<Vec<_>>()
                 .into();
             self.visible_generation = Some(self.generation);

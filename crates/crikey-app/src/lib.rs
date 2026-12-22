@@ -1808,7 +1808,15 @@ impl SearchService {
                     source: Some(crikey_ui::ResultSource {
                         owner: hit.item.plugin_id.clone(),
                         item: hit.item.stable_id.clone(),
-                        kind: crikey_ui::ResultSourceKind::Ordinary,
+                        kind: if hit.ephemeral {
+                            crikey_ui::ResultSourceKind::Ordinary
+                        } else {
+                            self.catalog_row_publication(&hit.item.plugin_id, &hit.item.stable_id)
+                                .map_or(
+                                    crikey_ui::ResultSourceKind::Ordinary,
+                                    crikey_ui::ResultSourceKind::Publication,
+                                )
+                        },
                     }),
                     command_state: None,
                     label: hit.item.label.clone(),

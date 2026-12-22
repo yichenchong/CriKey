@@ -267,6 +267,7 @@ pub fn create_launcher_context() -> egui::Context {
 /// must also be freed by a GPU consumer immediately; egui records their normal
 /// free deltas for consumers that resume by building another frame.
 pub fn release_launcher_textures(context: &egui::Context) -> Vec<egui::TextureId> {
+    standard_render::clear_pointer_gesture(context);
     let mut retired = Vec::new();
     if let Some(cache) = context.data(|data| data.get_temp::<Arc<Mutex<PageTextures>>>(page_textures_id())) {
         retired.extend(lock_recover(&cache).by_content.values().map(TextureHandle::id));
@@ -609,6 +610,7 @@ fn build_launcher_frame_with_transparency(
     .flatten();
     editor.prepare_input(context, &mut input, typed_input, outer_popup_target);
     let output = context.run(input, |context| {
+        standard_render::retire_pointer_gesture(context, model, first_pass);
         pass_commands.clear();
         draw_launcher(
             context,
@@ -1796,6 +1798,14 @@ where
             return false;
         };
         if let Some(graphics) = self.graphics.as_mut() {
+            standard_render::retire_pointer_gesture(&graphics.egui_context, &frame, false);
+            retire_replaced_inline_input(
+                self.frame
+                    .as_ref()
+                    .and_then(|frame| frame.navigation.inline_arguments.as_ref()),
+                frame.navigation.inline_arguments.as_ref(),
+                graphics.egui_state.egui_input_mut(),
+            );
             graphics
                 .typed_editor
                 .retire_unless(frame.navigation.inline_arguments.as_ref());
@@ -2415,6 +2425,11 @@ where
             let Some(graphics) = self.graphics.as_mut() else {
                 return;
             };
+            if matches!(&event, WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed)
+            {
+                command = prepare_native_key_command(&graphics.egui_context, command);
+            }
             let pointer_position_changed = matches!(
                 &event,
                 WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
@@ -3797,6 +3812,15 @@ mod shortcut_capture_tests {
     }
 }
 
+// Native semantic keys are not forwarded to egui, so they must retire a
+// renderer-owned first click before the synchronous host callback can publish.
+fn prepare_native_key_command(context: &egui::Context, command: Option<UiCommand>) -> Option<UiCommand> {
+    if command.is_some() {
+        standard_render::clear_pointer_gesture(context);
+    }
+    command
+}
+
 pub(super) fn translate_keyboard(
     logical_key: Key<&str>,
     state: ElementState,
@@ -3984,6 +4008,28 @@ fn canvas_fill(colors: theme::Palette, transparent: bool) -> egui::Color32 {
 /// short of where it thought it would.
 const BLOCK_GAP: f32 = theme::ITEM_SPACING_Y + theme::SPACE_3;
 
+/// Raw events belong to the editor shown when they entered the native queue.
+/// A synchronous host callback can replace it before the next egui pass.
+fn retire_replaced_inline_input(
+    previous: Option<&crate::InlineArguments>,
+    next: Option<&crate::InlineArguments>,
+    input: &mut RawInput,
+) {
+    if previous.is_some_and(|previous| {
+        next.is_none_or(|next| {
+            previous.revision != next.revision
+                || previous.view != next.view
+                || previous.generation != next.generation
+                || previous.fingerprint != next.fingerprint
+                || previous.executable != next.executable
+                || previous.source != next.source
+                || previous.command != next.command
+        })
+    }) {
+        input.events.clear();
+    }
+}
+
 /// Borrows the native editor and its move-only output for one egui pass.
 struct TypedInputPass<'a> {
     editor: &'a mut crate::typed_input::TypedEditor,
@@ -3994,6 +4040,223 @@ struct TypedInputPass<'a> {
 #[cfg(test)]
 mod scope_ingress_tests {
     use super::*;
+
+    #[test]
+    fn queued_password_paste_is_retired_before_replacement_public_command_accepts_input() {
+        use crikey_core::structured_arguments::{
+            ArgumentField, ArgumentSchema, ExecutableKey, FieldId, FieldKind, NonSecretValue, OwnedItem,
+            StructuredValue,
+        };
+        use crikey_core::{CommandRef, Generation, ItemId, PluginId};
+        fn text_position(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, needle)),
+                _ => None,
+            }
+        }
+        let owner = PluginId("typed.shortcuts".into());
+        let schema = |private| {
+            Arc::new(ArgumentSchema {
+                fields: vec![ArgumentField {
+                    id: FieldId("value".into()),
+                    label: "Value".into(),
+                    required: true,
+                    placeholder: None,
+                    validation_message: None,
+                    kind: if private {
+                        FieldKind::Password {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                        }
+                    } else {
+                        FieldKind::Text {
+                            min_bytes: 1,
+                            max_bytes: 64,
+                            default: None,
+                            multiline: false,
+                        }
+                    },
+                }],
+            })
+        };
+        let executable = |id: &str| ExecutableKey {
+            target: OwnedItem {
+                owner: owner.clone(),
+                item: ItemId(id.into()),
+            },
+            action: None,
+        };
+        let source = crate::PublicationIdentity::Catalog {
+            instance: 1,
+            generation: Generation::ZERO,
+            producer: 7,
+            publication: 1,
+        };
+        let mut state = crate::LauncherViewModel::new();
+        state.activate();
+        state.begin_generation(Generation::from_raw(1));
+        assert!(state.open_inline_arguments(
+            1,
+            executable("private"),
+            schema(true),
+            source.clone(),
+            Some((
+                CommandRef {
+                    provider_id: owner.clone(),
+                    command_id: "private".into()
+                },
+                1
+            ))
+        ));
+        let old = state.frame().unwrap();
+        let context = create_launcher_context();
+        let mut editor = crate::typed_input::TypedEditor::default();
+        let input = |events| RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 540.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        build_launcher_frame_with_transparency(
+            &context,
+            input(Vec::new()),
+            &old,
+            false,
+            false,
+            &mut editor,
+            &mut Vec::new(),
+        );
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-password", 1u64, "value"))));
+        let canary = "old-password-queued-canary";
+        let mut queued = input(vec![egui::Event::Paste(canary.into())]);
+        // The host drains an actual replacement typed-command transition while
+        // raw paste is still queued, before the next renderer input pass.
+        assert!(state.open_root_input(crate::RootInputScope::Clear));
+        state.begin_generation(Generation::from_raw(2));
+        assert!(state.open_inline_arguments(
+            2,
+            executable("public"),
+            schema(false),
+            source,
+            Some((
+                CommandRef {
+                    provider_id: owner,
+                    command_id: "public".into()
+                },
+                1
+            ))
+        ));
+        let replacement = state.frame().unwrap();
+        retire_replaced_inline_input(
+            old.navigation.inline_arguments.as_ref(),
+            replacement.navigation.inline_arguments.as_ref(),
+            &mut queued,
+        );
+        editor.retire_unless(replacement.navigation.inline_arguments.as_ref());
+        let mut submissions = Vec::new();
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            queued,
+            &replacement,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(submissions.is_empty());
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert!(state.inline_arguments().unwrap().draft.values.is_empty());
+        // Like NativeApplication, retain the accepted frame until the model
+        // publishes another one. frame() is an edge-triggered drain, not a getter:
+        // retiring a stale paste need not mutate the replacement model.
+        let mut view = state.frame().unwrap_or(replacement);
+        // Fresh input under the new owner still reaches the public draft and Run.
+        context.memory_mut(|memory| memory.request_focus(egui::Id::new(("inline-text", 2u64, "value"))));
+        let fresh = "fresh public value";
+        let frame = build_launcher_frame_with_transparency(
+            &context,
+            input(vec![egui::Event::Text(fresh.into())]),
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert!(!frame
+            .output
+            .shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, canary).is_some()));
+        for command in frame.commands {
+            state.apply(command);
+        }
+        assert_eq!(
+            state
+                .inline_arguments()
+                .unwrap()
+                .draft
+                .values
+                .get(&FieldId("value".into())),
+            Some(&NonSecretValue::Text(fresh.into()))
+        );
+        let run = frame
+            .output
+            .shapes
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, "Run command"))
+            .unwrap();
+        let mut enter = input(vec![
+            egui::Event::PointerMoved(run),
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: run,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        // A newly published draft is the same editor but a different frame.
+        // Its raw Run click must survive the real accepted-frame helper.
+        let current = state.frame().expect("fresh public draft publishes a frame");
+        retire_replaced_inline_input(
+            view.navigation.inline_arguments.as_ref(),
+            current.navigation.inline_arguments.as_ref(),
+            &mut enter,
+        );
+        view = current;
+        build_launcher_frame_with_transparency(
+            &context,
+            enter,
+            &view,
+            false,
+            false,
+            &mut editor,
+            &mut submissions,
+        );
+        assert_eq!(submissions.len(), 1);
+        assert!(matches!(
+            submissions[0].values.0.get(&FieldId("value".into())),
+            Some(StructuredValue::NonSecret(NonSecretValue::Text(value))) if value.as_str() == fresh
+        ));
+    }
 
     #[test]
     fn native_scoped_password_paste_keeps_batch_start_ownership_when_mouse_opens_scope() {
@@ -4789,7 +5052,9 @@ fn draw_query(
                             && model.page.is_none()
                             && model.action_panel.is_none()
                             && model.navigation.inline_arguments.is_none()
-                            && !(model.navigation.can_go_back && model.navigation.unavailable.is_some()),
+                            && !(model.navigation.can_go_back
+                                && model.navigation.unavailable.is_some()
+                                && model.navigation.standard.is_none()),
                     )
                     .lock_focus(true),
             );
@@ -4809,7 +5074,9 @@ fn draw_query(
                 || model.preview.focused
                 || model.action_panel.is_some()
                 || model.navigation.inline_arguments.is_some()
-                || (model.navigation.can_go_back && model.navigation.unavailable.is_some())
+                || (model.navigation.can_go_back
+                    && model.navigation.unavailable.is_some()
+                    && model.navigation.standard.is_none())
             {
                 if response.has_focus() {
                     response.surrender_focus();
@@ -4959,39 +5226,9 @@ fn draw_results(
                     ui.add_sized([ui.available_width(), 24.0], egui::Label::new(&header.label));
                 }
                 let response = draw_result_row(ui, row, model, index == model.selected, commands, colors);
-                let response = if let Some(surface) = &model.navigation.standard {
+                let response = if model.navigation.standard.is_some() {
                     let response = response.interact(egui::Sense::click());
-                    if let crate::ActionTarget::Result { owner, item } = &row.target {
-                        if response.double_clicked() {
-                            commands.push(UiCommand::StandardDoubleClick {
-                                context: model
-                                    .navigation
-                                    .standard_pointer_source
-                                    .as_ref()
-                                    .unwrap_or(surface)
-                                    .context
-                                    .clone(),
-                                executable: crikey_core::structured_arguments::ExecutableKey {
-                                    target: crikey_core::structured_arguments::OwnedItem {
-                                        owner: owner.clone(),
-                                        item: item.clone(),
-                                    },
-                                    action: row
-                                        .default_action
-                                        .as_ref()
-                                        .map(|action| action.action_id.clone()),
-                                },
-                            });
-                        } else if response.clicked() && !model.navigation.standard_refresh_pending {
-                            commands.push(UiCommand::StandardSelect {
-                                context: surface.context.clone(),
-                                target: crikey_core::structured_arguments::OwnedItem {
-                                    owner: owner.clone(),
-                                    item: item.clone(),
-                                },
-                            });
-                        }
-                    }
+                    standard_render::pointer_click(ui, &response, model, row, commands);
                     response
                 } else {
                     response
@@ -5038,7 +5275,9 @@ fn draw_results(
             }
             if !restoring {
                 if let Some(scroll) = first_visible {
-                    commands.push(UiCommand::SetLogicalScroll(scroll));
+                    if let Some(view) = model.view {
+                        commands.push(UiCommand::SetLogicalScroll { view, scroll });
+                    }
                 }
             }
 
@@ -10519,6 +10758,125 @@ mod popup_keyboard_tests {
     use super::*;
     use crikey_core::structured_view::*;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn native_semantic_down_retires_standard_first_click_before_host_refresh() {
+        for grid in [false, true] {
+            let mut descriptor = (*crate::standard_view::tests::descriptor(2)).clone();
+            let StandardView::Grid(mut layout) = descriptor.view else {
+                unreachable!()
+            };
+            layout.columns = 1;
+            descriptor.view = if grid {
+                StandardView::Grid(layout)
+            } else {
+                StandardView::List(layout.collection)
+            };
+            let descriptor = Arc::new(descriptor);
+            let owner = descriptor.definitions[0].item.plugin_id.clone();
+            let mut model = crate::LauncherViewModel::new();
+            model.activate();
+            let request = model
+                .open_standard_route(
+                    owner.clone(),
+                    7,
+                    StructuredRouteOutcome::Push(RouteId("native-key".into())),
+                )
+                .unwrap();
+            let mut context = ViewExecutionContext {
+                route: request.route,
+                session: request.session,
+                revision: NonZeroU64::new(11).unwrap(),
+            };
+            assert!(model.publish_standard_view(
+                owner.clone(),
+                7,
+                ViewReply {
+                    context: context.clone(),
+                    descriptor: descriptor.clone(),
+                }
+            ));
+            let renderer = create_launcher_context();
+            let raw = |time, events| egui::RawInput {
+                time: Some(time),
+                events,
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = model.frame().unwrap();
+            let paint = build_launcher_frame(&renderer, raw(1.0, vec![]), &frame);
+            let a = paint
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == "Item 0").then(|| text.pos + egui::vec2(3.0, 3.0))
+                })
+                .expect("first item painted");
+            let click = || {
+                vec![
+                    egui::Event::PointerMoved(a),
+                    egui::Event::PointerButton {
+                        pos: a,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: a,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let first = build_launcher_frame(&renderer, raw(1.05, click()), &frame);
+            for command in first.commands {
+                model.apply(command);
+            }
+            if let Some(next) = model.frame() {
+                frame = next;
+            }
+            // Exercise the real native translation/semantic-dispatch seam.
+            // No raw egui Key is injected: the window path consumes this key.
+            let down = prepare_native_key_command(
+                &renderer,
+                translate_keyboard(
+                    Key::Named(NamedKey::ArrowDown),
+                    ElementState::Pressed,
+                    ModifiersState::empty(),
+                    Some(&frame),
+                    false,
+                ),
+            )
+            .expect("native Down translates");
+            assert!(matches!(
+                model.apply(down),
+                Some(crate::UiEffect::RefreshStandard(_))
+            ));
+            context.revision = NonZeroU64::new(12).unwrap();
+            assert!(model.publish_standard_view(owner, 7, ViewReply { context, descriptor }));
+            frame = model.frame().unwrap();
+            let third = build_launcher_frame(&renderer, raw(1.15, click()), &frame);
+            let effects: Vec<_> = third
+                .commands
+                .into_iter()
+                .filter_map(|command| model.apply(command))
+                .collect();
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crate::UiEffect::ExecuteStandard { .. })));
+            assert_eq!(model.standard_host_state().selected.unwrap().item.0, "item-0");
+            assert!(model.take_standard_activation().is_none());
+        }
+    }
 
     #[test]
     fn native_menu_escape_closes_popup_before_back_and_right_stays_on_route() {

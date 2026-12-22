@@ -97,7 +97,9 @@ pub struct PreviewService {
     // A semantic rebind can retain the UI selection revision. Its cancelled
     // request still occupies admission until terminal, but cannot paint again.
     active_retired: bool,
-    presented: Option<(PreviewIdentity, usize, Arc<crikey_ui::PreparedPreview>)>,
+    // Both successful outcomes depend on their producer. Only content carries
+    // link authority; Empty retains just the origin for idle retirement.
+    presented: Option<(PreviewIdentity, usize, Option<Arc<crikey_ui::PreparedPreview>>)>,
     metadata: Option<Arc<PreviewContent>>,
     terminal: Arc<std::sync::Mutex<Option<PreviewUpdate>>>,
     publish: PreviewPublish,
@@ -301,7 +303,7 @@ impl PreviewService {
             }
         }
         // Retirement is a lifecycle event, not necessarily a terminal reply.
-        // Revalidate retained content on every wake, even with no new selection.
+        // Revalidate retained successes on every wake, even with no new selection.
         if self.presented.as_ref().is_some_and(|(identity, endpoint, _)| {
             self.endpoints[*endpoint].incarnation(&identity.plugin) != Some(identity.incarnation)
                 || !self.selected.as_ref().is_some_and(|selection| {
@@ -366,10 +368,7 @@ impl PreviewService {
                         PreviewStatus::Unavailable("Preview owner unavailable".into())
                     } else {
                         match update.state {
-                            PreviewState::Content(content) => {
-                                self.presented = Some((identity.clone(), endpoint, Arc::clone(&content)));
-                                PreviewStatus::Content(content)
-                            }
+                            PreviewState::Content(content) => PreviewStatus::Content(content),
                             PreviewState::Empty => PreviewStatus::Empty,
                             PreviewState::Unavailable(reason) => PreviewStatus::Unavailable(reason),
                             PreviewState::Error(reason) => PreviewStatus::Error(reason),
@@ -377,8 +376,22 @@ impl PreviewService {
                             PreviewState::Loading => PreviewStatus::Loading,
                         }
                     };
-                    model.publish_preview(self.selected.as_ref().unwrap(), state);
-                    if self.presented.is_some() {
+                    self.presented = None;
+                    let retained = match &state {
+                        PreviewStatus::Content(content) => Some(Some(Arc::clone(content))),
+                        PreviewStatus::Empty => Some(None),
+                        _ => None,
+                    };
+                    if model.publish_preview(self.selected.as_ref().unwrap(), state) {
+                        if let Some(content) = retained {
+                            self.presented = Some((identity.clone(), endpoint, content));
+                        }
+                    }
+                    if self
+                        .presented
+                        .as_ref()
+                        .is_some_and(|(_, _, content)| content.is_some())
+                    {
                         model.set_preview_link_target(crikey_ui::PreviewLinkTarget {
                             selection: self.selected.as_ref().unwrap().clone(),
                             plugin: identity.plugin,
@@ -477,6 +490,7 @@ impl PreviewService {
     ) -> Result<(), String> {
         crikey_core::preview::validate_preview_link(url).map_err(|error| error.to_string())?;
         let (identity, endpoint, content) = self.presented.as_ref().ok_or("Preview link has retired")?;
+        let content = content.as_ref().ok_or("Preview link has retired")?;
         if self.selected.as_ref() != Some(&target.selection)
             || target.plugin != identity.plugin
             || target.incarnation != identity.incarnation
@@ -597,11 +611,11 @@ fn catalog_source<'a>(
     if selection.source.owner != selection.plugin || selection.source.item != selection.item {
         return Err(());
     }
-    match selection.source.kind {
-        crikey_ui::ResultSourceKind::Ordinary => Ok(None),
+    match &selection.source.kind {
+        crikey_ui::ResultSourceKind::Ordinary | crikey_ui::ResultSourceKind::Publication(_) => Ok(None),
         crikey_ui::ResultSourceKind::Standard { .. } => Err(()),
         crikey_ui::ResultSourceKind::DeclaredCatalog { epoch } => search
-            .declared_catalog_source(&selection.plugin, epoch)
+            .declared_catalog_source(&selection.plugin, *epoch)
             .map(Some)
             .ok_or(()),
     }
@@ -748,6 +762,50 @@ mod tests {
             retired_request: None,
         };
         (service, model, endpoint, identity)
+    }
+
+    #[test]
+    fn rejected_preview_drops_exact_terminal_allocation_and_link_target() {
+        let (mut service, mut model, _, identity) = active_preview();
+        let mut row = model.selected_preview_row().unwrap().clone();
+        // Legal root payload below the wire limit, but adding a 1-MiB image's
+        // CPU allocation and render pixels crosses the shared 8-MiB budget.
+        row.description = "r".repeat(6 * 1024 * 1024 + 256 * 1024);
+        model.publish(identity.query, vec![row], false);
+        assert_eq!(model.preview_selection().as_ref(), service.selected.as_ref());
+        let content = Arc::new(crikey_ui::PreparedPreview {
+            content: Arc::new(PreviewContent {
+                text: None,
+                image: Some(crikey_core::PreviewImage {
+                    width: 512,
+                    height: 512,
+                    rgba: vec![255; 512 * 512 * 4],
+                }),
+                values: vec![crikey_core::PreviewValue {
+                    label: "Link".into(),
+                    value: "https://example.com/refused".into(),
+                    kind: crikey_core::PreviewValueKind::Link,
+                }],
+            }),
+            blocks: Arc::default(),
+        });
+        let weak = Arc::downgrade(&content);
+        (service.publish)(PreviewUpdate {
+            identity,
+            state: PreviewState::Content(content),
+        });
+        service.synchronize(&mut model, &crate::SearchService::new(crate::App::new()));
+        let frame = model.frame().unwrap();
+        assert!(matches!(
+            frame.preview.status,
+            Some(PreviewStatus::Unavailable(_))
+        ));
+        assert!(frame.preview.link_target.is_none());
+        assert!(service.presented.is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "the exact rejected terminal Arc must be released"
+        );
     }
 
     #[test]

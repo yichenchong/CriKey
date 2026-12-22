@@ -4349,7 +4349,7 @@ fn direct_primary_refusal_is_painted_before_actions_are_ever_opened() {
                         );
                         activations += 1;
                     }
-                    UiCommand::SetLogicalScroll(_) => {}
+                    UiCommand::SetLogicalScroll { .. } => {}
                     command => panic!("unexpected direct activation command: {command:?}"),
                 }
                 assert_eq!(launcher.apply(command), None);
@@ -4863,7 +4863,7 @@ fn explicit_destructive_presentation_and_shortcuts_are_visible_without_dispatch(
         frame
             .commands
             .iter()
-            .all(|command| matches!(command, UiCommand::SetLogicalScroll(_))),
+            .all(|command| matches!(command, UiCommand::SetLogicalScroll { .. })),
         "presentation is not authorization or activation"
     );
 }
@@ -5250,7 +5250,7 @@ fn back_keeps_the_wheeled_anchor_across_later_provider_publication() {
         .commands
         .iter()
         .find_map(|command| {
-            if let UiCommand::SetLogicalScroll(scroll) = command {
+            if let UiCommand::SetLogicalScroll { scroll, .. } = command {
                 Some(scroll.clone())
             } else {
                 None
@@ -7107,6 +7107,527 @@ fn ordered_action_oversized_utf8_query_refuses_submission_before_any_callback() 
             }
             assert_eq!(effects, vec![ordered_execution("run")]);
         }
+    }
+}
+
+fn route_target(index: usize) -> crikey_core::structured_arguments::OwnedItem {
+    crikey_core::structured_arguments::OwnedItem {
+        owner: PluginId("renderer-route".into()),
+        item: ItemId(format!("route-{index}")),
+    }
+}
+
+fn renderer_route(grid: bool, count: usize) -> Arc<crikey_core::structured_view::ViewDescriptor> {
+    use crikey_core::structured_view::*;
+    let collection = CollectionView {
+        items: (0..count)
+            .map(|index| crikey_core::result_presentation::ItemPresentation {
+                target: route_target(index),
+                section: None,
+                scopes: vec![],
+                image: grid.then(|| {
+                    Arc::new(crikey_core::PreviewImage {
+                        width: 2,
+                        height: 2,
+                        rgba: vec![180; 16],
+                    })
+                }),
+            })
+            .collect(),
+        sections: vec![],
+        scopes: vec![],
+        initial_selection: (count > 0).then(|| route_target(0)),
+        initial_scope: None,
+    };
+    Arc::new(ViewDescriptor {
+        title: "Renderer route".into(),
+        definitions: (0..count)
+            .map(|index| RouteItemDefinition {
+                item: crikey_core::Item {
+                    stable_id: route_target(index).item,
+                    plugin_id: route_target(index).owner,
+                    category: crikey_core::Category::Application,
+                    label: format!("Route item {index}"),
+                    description: String::new(),
+                    target: format!("executable-{index}"),
+                    search_terms: vec![],
+                    icon_reference: None,
+                    argument_policy: crikey_core::ArgumentPolicy::Forbidden,
+                    hit_policy: crikey_core::HitPolicy::Ignored,
+                    score_hint: 0,
+                    metadata: Default::default(),
+                    actions: vec![],
+                },
+                actionless_policy: Some(crikey_core::ExecutionPolicy::Plugin),
+                primary_action: None,
+                action_sections: vec![ActionSection {
+                    id: "ordinary".into(),
+                    label: "Ordinary".into(),
+                    entries: vec![ActionMenuEntry::Action(ExecutablePresentation {
+                        action: None,
+                        schema: None,
+                        shortcut: None,
+                        destructive: false,
+                    })],
+                }],
+            })
+            .collect(),
+        view: if grid {
+            StandardView::Grid(GridView {
+                collection,
+                columns: 2,
+            })
+        } else {
+            StandardView::List(collection)
+        },
+    })
+}
+
+fn open_renderer_route(
+    state: &mut LauncherViewModel,
+    route: &str,
+    descriptor: Arc<crikey_core::structured_view::ViewDescriptor>,
+) -> crikey_core::structured_view::ViewExecutionContext {
+    use crikey_core::structured_view::*;
+    let request = state
+        .open_standard_route(
+            route_target(0).owner,
+            7,
+            StructuredRouteOutcome::Push(RouteId(route.into())),
+        )
+        .unwrap();
+    let context = ViewExecutionContext {
+        route: request.route,
+        session: request.session,
+        revision: std::num::NonZeroU64::new(11).unwrap(),
+    };
+    assert!(state.publish_standard_view(
+        route_target(0).owner,
+        7,
+        ViewReply {
+            context: context.clone(),
+            descriptor,
+        }
+    ));
+    context
+}
+
+fn consume_route_frame(
+    state: &mut LauncherViewModel,
+    frame: crikey_ui::NativeUiFrame,
+) -> Vec<crikey_ui::UiEffect> {
+    frame
+        .commands
+        .into_iter()
+        .filter_map(|command| state.apply(command))
+        .collect()
+}
+
+#[test]
+fn standard_pointer_clicks_bind_exact_list_and_raster_grid_executables() {
+    use crikey_core::structured_view::ViewReply;
+    for grid in [false, true] {
+        // Selected and unselected first targets; refresh may finish between
+        // clicks or remain pending until the deliberate second click.
+        for first in [0, 1] {
+            // Terminal before second paint, after packet admission, or exactly
+            // between pending paint and ordered host command consumption.
+            for finish_refresh in [0, 1, 2] {
+                let mut state = LauncherViewModel::new();
+                state.activate();
+                let mut context = open_renderer_route(&mut state, "clicks", renderer_route(grid, 3));
+                let mut frames = Frames::new();
+                let mut view = state.frame().unwrap();
+                let painted = frames.settle(&view);
+                let point = position_of(&painted, &format!("Route item {first}")) + egui::vec2(3.0, 3.0);
+                let frame = frames.draw(&view, click_at(point));
+                let effects = consume_route_frame(&mut state, frame);
+                assert!(!effects
+                    .iter()
+                    .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+                if finish_refresh == 1 {
+                    context.revision = std::num::NonZeroU64::new(12).unwrap();
+                    assert!(state.publish_standard_view(
+                        route_target(0).owner,
+                        7,
+                        ViewReply {
+                            context: context.clone(),
+                            descriptor: renderer_route(grid, 3),
+                        }
+                    ));
+                }
+                if let Some(next) = state.frame() {
+                    view = next;
+                }
+                let frame = frames.draw(&view, click_at(point));
+                if finish_refresh == 2 {
+                    context.revision = std::num::NonZeroU64::new(12).unwrap();
+                    assert!(state.publish_standard_view(
+                        route_target(0).owner,
+                        7,
+                        ViewReply {
+                            context: context.clone(),
+                            descriptor: renderer_route(grid, 3),
+                        }
+                    ));
+                }
+                let mut effects = consume_route_frame(&mut state, frame);
+                if first != 0 && finish_refresh == 0 {
+                    context.revision = std::num::NonZeroU64::new(12).unwrap();
+                    assert!(state.publish_standard_view(
+                        route_target(0).owner,
+                        7,
+                        ViewReply {
+                            context,
+                            descriptor: renderer_route(grid, 3),
+                        }
+                    ));
+                    effects.extend(state.take_standard_activation());
+                }
+                let targets: Vec<_> = effects
+                    .iter()
+                    .filter_map(|effect| match effect {
+                        crikey_ui::UiEffect::ExecuteStandard { executable, .. } => Some(&executable.target),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    targets,
+                    vec![&route_target(first)],
+                    "grid={grid}, first={first}, refreshed={finish_refresh}"
+                );
+                assert!(state.take_standard_activation().is_none());
+            }
+        }
+
+        for reorder in [false, true] {
+            let mut state = LauncherViewModel::new();
+            state.activate();
+            let mut context = open_renderer_route(&mut state, "cross-target", renderer_route(grid, 3));
+            let mut frames = Frames::new();
+            let mut view = state.frame().unwrap();
+            let paint = frames.settle(&view);
+            let a = position_of(&paint, "Route item 0") + egui::vec2(3.0, 3.0);
+            let b = position_of(&paint, "Route item 1") + egui::vec2(3.0, 3.0);
+            let first = frames.draw(&view, click_at(if reorder { b } else { a }));
+            let effects = consume_route_frame(&mut state, first);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+            if reorder {
+                assert!(effects
+                    .iter()
+                    .any(|effect| matches!(effect, crikey_ui::UiEffect::RefreshStandard(_))));
+                let mut descriptor = (*renderer_route(grid, 3)).clone();
+                let collection = match &mut descriptor.view {
+                    crikey_core::structured_view::StandardView::List(collection) => collection,
+                    crikey_core::structured_view::StandardView::Grid(grid) => &mut grid.collection,
+                    _ => unreachable!(),
+                };
+                Arc::make_mut(&mut collection.items).swap(1, 2);
+                context.revision = std::num::NonZeroU64::new(12).unwrap();
+                assert!(state.publish_standard_view(
+                    route_target(0).owner,
+                    7,
+                    ViewReply {
+                        context,
+                        descriptor: Arc::new(descriptor),
+                    }
+                ));
+                // Install the new hit geometry without consuming the gesture.
+                if let Some(next) = state.frame() {
+                    view = next;
+                }
+                let _ = frames.draw(&view, vec![]);
+            }
+            let second = frames.draw(&view, click_at(b));
+            let effects = consume_route_frame(&mut state, second);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+            assert_eq!(
+                state.standard_host_state().selected,
+                Some(route_target(if reorder { 2 } else { 1 }))
+            );
+            assert!(state.take_standard_activation().is_none());
+        }
+    }
+}
+
+#[test]
+fn standard_pointer_painted_pending_packet_rejects_changed_terminal_before_consumption() {
+    use crikey_core::structured_view::ViewReply;
+    for grid in [false, true] {
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        let mut context = open_renderer_route(&mut state, "changed", renderer_route(grid, 3));
+        let mut frames = Frames::new();
+        let mut view = state.frame().unwrap();
+        let paint = frames.settle(&view);
+        let a = position_of(&paint, "Route item 1") + egui::vec2(3.0, 3.0);
+        let first = frames.draw(&view, click_at(a));
+        consume_route_frame(&mut state, first);
+        view = state.frame().unwrap();
+        assert!(view.navigation.standard_refresh_pending);
+        let second = frames.draw(&view, click_at(a));
+        assert!(second
+            .commands
+            .iter()
+            .any(|command| matches!(command, UiCommand::StandardDoubleClick { .. })));
+        let mut changed = (*renderer_route(grid, 3)).clone();
+        Arc::make_mut(&mut changed.definitions)[1].item.target = "different-executable".into();
+        context.revision = std::num::NonZeroU64::new(12).unwrap();
+        assert!(state.publish_standard_view(
+            route_target(0).owner,
+            7,
+            ViewReply {
+                context,
+                descriptor: Arc::new(changed),
+            }
+        ));
+        let effects = consume_route_frame(&mut state, second);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+        assert!(state.take_standard_activation().is_none());
+    }
+}
+
+#[test]
+fn standard_pointer_intervening_query_click_or_key_retires_first_click() {
+    use crikey_core::structured_view::ViewReply;
+    for grid in [false, true] {
+        for keyboard in [false, true] {
+            let mut state = LauncherViewModel::new();
+            state.activate();
+            let mut context = open_renderer_route(&mut state, "interrupt", renderer_route(grid, 3));
+            let mut view = state.frame().unwrap();
+            let mut frames = Frames::new();
+            let paint = frames.settle(&view);
+            let a = position_of(&paint, "Route item 0") + egui::vec2(3.0, 3.0);
+            let query = position_of(&paint, "Search apps, files, and actions") + egui::vec2(3.0, 3.0);
+            let first = frames.draw(&view, click_at(a));
+            consume_route_frame(&mut state, first);
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let intervening = frames.draw(
+                &view,
+                if keyboard {
+                    vec![key_press(egui::Key::ArrowDown, egui::Modifiers::NONE)]
+                } else {
+                    click_at(query)
+                },
+            );
+            consume_route_frame(&mut state, intervening);
+            if keyboard {
+                context.revision = std::num::NonZeroU64::new(12).unwrap();
+                assert!(state.publish_standard_view(
+                    route_target(0).owner,
+                    7,
+                    ViewReply {
+                        context,
+                        descriptor: renderer_route(grid, 3),
+                    }
+                ));
+            }
+            if let Some(next) = state.frame() {
+                view = next;
+            }
+            let third = frames.draw(&view, click_at(a));
+            let effects = consume_route_frame(&mut state, third);
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+            assert!(state.take_standard_activation().is_none());
+        }
+    }
+}
+
+#[test]
+fn standard_pointer_hide_releases_route_pixels_and_retires_click_without_repaint() {
+    let descriptor = renderer_route(true, 3);
+    let descriptor_weak = Arc::downgrade(&descriptor);
+    let crikey_core::structured_view::StandardView::Grid(grid) = &descriptor.view else {
+        unreachable!()
+    };
+    let image_weak = Arc::downgrade(grid.collection.items[0].image.as_ref().unwrap());
+    let mut state = LauncherViewModel::new();
+    state.activate();
+    open_renderer_route(&mut state, "hide", descriptor);
+    let view = state.frame().unwrap();
+    let mut frames = Frames::new();
+    let paint = frames.settle(&view);
+    let a = position_of(&paint, "Route item 0") + egui::vec2(3.0, 3.0);
+    let first = frames.draw(&view, click_at(a));
+    consume_route_frame(&mut state, first);
+    state.dismiss();
+    drop(view);
+    // This is the exact resource-release seam called by GraphicsState::hide;
+    // no hidden paint, expiry timer or subsequent show may be needed.
+    crikey_ui::release_launcher_textures(&frames.context);
+    assert!(descriptor_weak.upgrade().is_none());
+    assert!(image_weak.upgrade().is_none());
+
+    state.activate();
+    open_renderer_route(&mut state, "hide", renderer_route(true, 3));
+    let view = state.frame().unwrap();
+    let first_after_hide = frames.draw(&view, click_at(a));
+    let effects = consume_route_frame(&mut state, first_after_hide);
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, crikey_ui::UiEffect::ExecuteStandard { .. })));
+}
+
+#[test]
+fn standard_grid_and_detail_show_bounded_selected_failure_and_allow_retry() {
+    use crikey_core::structured_view::*;
+    for detail in [false, true] {
+        let mut descriptor = (*renderer_route(true, 2)).clone();
+        if detail {
+            descriptor.view = StandardView::Detail(
+                DetailView::prepare(crikey_core::PreviewContent::default(), Some(route_target(0))).unwrap(),
+            );
+        }
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        let context = open_renderer_route(&mut state, "failure", Arc::new(descriptor));
+        assert!(matches!(
+            state.apply(UiCommand::ExecuteDefault),
+            Some(crikey_ui::UiEffect::ExecuteStandard { .. })
+        ));
+        assert!(state.set_selected_status(format!("Callback refused: {}", "界".repeat(4096))));
+        let view = state.frame().unwrap();
+        let status = view.rows[view.selected].status.as_ref().unwrap();
+        assert!(status.len() <= crikey_ui::action_panel::MAX_ACTION_TEXT_BYTES);
+        let mut frames = Frames::new();
+        let paint = frames.settle(&view);
+        assert!(painted(&paint, "Callback refused:"));
+        assert_eq!(state.standard_surface().unwrap().context, context);
+        assert!(matches!(
+            state.apply(UiCommand::ExecuteDefault),
+            Some(crikey_ui::UiEffect::ExecuteStandard { .. })
+        ));
+    }
+}
+
+#[test]
+fn standard_overlong_multibyte_query_remains_editable() {
+    use crikey_core::structured_view::ViewRefreshReason;
+    for grid in [false, true] {
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        let context = open_renderer_route(&mut state, "query", renderer_route(grid, 3));
+        let mut view = state.frame().unwrap();
+        let mut frames = Frames::new();
+        let _ = frames.settle(&view);
+        let oversized = frames.draw(&view, vec![egui::Event::Paste("界".repeat(2731))]);
+        let effects = consume_route_frame(&mut state, oversized);
+        assert!(effects.is_empty(), "invalid text must not reach route transport");
+        view = state.frame().unwrap();
+        assert_eq!(view.query, "");
+        assert_eq!(state.standard_surface().unwrap().context, context);
+        assert_eq!(state.standard_host_state().selected, Some(route_target(0)));
+        let refused = frames.draw(&view, vec![]);
+        assert!(painted(&refused, "8 KiB text limit"));
+        let valid = frames.draw(&view, vec![egui::Event::Text("valid".into())]);
+        let effects = consume_route_frame(&mut state, valid);
+        assert_eq!(effects.len(), 1);
+        assert!(matches!(
+            effects[0],
+            crikey_ui::UiEffect::RefreshStandard(ViewRefreshReason::Query)
+        ));
+        let request = state.standard_refresh_request(ViewRefreshReason::Query).unwrap();
+        assert_eq!(request.query, "valid");
+    }
+}
+
+#[test]
+fn standard_pointer_back_rejects_late_departed_viewport_before_reopen_reply() {
+    use crikey_core::structured_view::*;
+    for grid in [false, true] {
+        let mut state = LauncherViewModel::new();
+        state.activate();
+        open_renderer_route(&mut state, "A", renderer_route(grid, 80));
+        let mut frames = Frames::new();
+        let mut a = state.frame().unwrap();
+        let _ = frames.settle_model(&mut state, &mut a);
+        let wheel = frames.draw(&a, wheel_over_list());
+        consume_route_frame(&mut state, wheel);
+        if let Some(next) = state.frame() {
+            a = next;
+        }
+        let _ = frames.settle_model(&mut state, &mut a);
+        let saved = state.navigation_restoration().scroll;
+        assert!(saved.row > 0);
+        open_renderer_route(&mut state, "B", renderer_route(grid, 80));
+        let mut b = state.frame().unwrap();
+        let _ = frames.settle_model(&mut state, &mut b);
+        let mut to_top = wheel_over_list();
+        if let egui::Event::MouseWheel { delta, .. } = &mut to_top[1] {
+            delta.y = 10000.0;
+        }
+        let wheel = frames.draw(&b, to_top);
+        consume_route_frame(&mut state, wheel);
+        if let Some(next) = state.frame() {
+            b = next;
+        }
+        let paint = frames.settle_model(&mut state, &mut b);
+        let b_scroll = state.navigation_restoration().scroll;
+        assert_ne!(saved, b_scroll);
+        let back = position_of(&paint, "Back  Esc") + egui::vec2(4.0, 4.0);
+        let clicked = frames.draw(&b, click_at(back));
+        let back_index = clicked
+            .commands
+            .iter()
+            .position(|command| matches!(command, UiCommand::Back))
+            .unwrap();
+        let measurement_index = clicked
+            .commands
+            .iter()
+            .position(|command| matches!(command, UiCommand::SetLogicalScroll { .. }))
+            .unwrap();
+        assert!(back_index < measurement_index);
+        consume_route_frame(&mut state, clicked);
+        assert_eq!(state.navigation_restoration().scroll, saved);
+        let Some(crikey_ui::NavigationRoute::Standard {
+            owner,
+            producer,
+            route,
+            ..
+        }) = state.take_page_reopen()
+        else {
+            panic!("Back did not request direct reopen");
+        };
+        let request = state
+            .open_standard_route(owner.clone(), producer, StructuredRouteOutcome::Replace(route))
+            .unwrap();
+        // Hold the reopen reply while one more old B paint reports its viewport.
+        let late = frames.draw(&b, vec![]);
+        consume_route_frame(&mut state, late);
+        assert_eq!(state.navigation_restoration().scroll, saved);
+        assert!(state.publish_standard_view(
+            owner,
+            producer,
+            ViewReply {
+                context: ViewExecutionContext {
+                    route: request.route,
+                    session: request.session,
+                    revision: std::num::NonZeroU64::new(21).unwrap(),
+                },
+                descriptor: renderer_route(grid, 80),
+            }
+        ));
+        let anchor = state
+            .standard_refresh_request(ViewRefreshReason::Explicit)
+            .unwrap()
+            .scroll
+            .unwrap();
+        assert_eq!(anchor.item, route_target(saved.row));
+        assert_eq!(anchor.row_offset, saved.offset as u32);
+        let mut restored = state.frame().unwrap();
+        let _ = frames.settle_model(&mut state, &mut restored);
+        assert_eq!(state.navigation_restoration().scroll.row, saved.row);
     }
 }
 

@@ -70,7 +70,7 @@ pub struct NavigationPresentation {
     pub standard_route: bool,
     pub standard_refresh_pending: bool,
     pub standard: Option<Arc<crate::standard_view::StandardSurface>>,
-    /// Original shared pointer-selection source; no per-frame route/descriptor copy.
+    /// Shared compact first-click definition; no departed raster or per-frame copy.
     pub standard_pointer_source: Option<Arc<crate::standard_view::StandardSurface>>,
     pub scopes: Arc<[crate::ScopeChoice]>,
     pub selected_scope: Option<crate::ScopeIdentity>,
@@ -94,6 +94,7 @@ pub(crate) struct Entry {
     pub state: NavigationRestoration,
     pub descriptor: Option<Arc<crikey_core::structured_view::ViewDescriptor>>,
     pub admitted_descriptor: Option<Arc<crikey_core::structured_view::ViewDescriptor>>,
+    pub gesture_descriptor: Option<Arc<crikey_core::structured_view::ViewDescriptor>>,
     pub render_standard: bool,
     pub transient_bytes: usize,
     pub transient_pixels: usize,
@@ -114,7 +115,12 @@ pub(crate) fn retained_bytes<'a>(entries: impl Iterator<Item = &'a Entry>) -> us
     for entry in entries {
         renderer_bytes = entry.transient_bytes;
         renderer_pixels = entry.transient_pixels;
-        for descriptor in entry.descriptor.iter().chain(entry.admitted_descriptor.iter()) {
+        for descriptor in entry
+            .descriptor
+            .iter()
+            .chain(entry.admitted_descriptor.iter())
+            .chain(entry.gesture_descriptor.iter())
+        {
             match typed.charge_shared(descriptor, 2 * std::mem::size_of::<usize>(), 0) {
                 Ok(true) if typed.include_view(descriptor).is_err() => return usize::MAX,
                 Err(_) => return usize::MAX,
@@ -230,6 +236,31 @@ pub(crate) fn retained_bytes<'a>(entries: impl Iterator<Item = &'a Entry>) -> us
         bytes += std::mem::size_of_val(entry.rows.as_ref()) + 2 * std::mem::size_of::<usize>();
         for row in entry.rows.iter() {
             bytes = bytes.saturating_add(row_retained_bytes(row, &mut allocations));
+            if let Some(crate::ResultSource {
+                kind: crate::ResultSourceKind::Publication(publication),
+                ..
+            }) = &row.source
+            {
+                if let Some(section) = &publication.section {
+                    let section_bytes = 2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of_val(section.as_ref())
+                        + section.id.0.capacity()
+                        + section.label.capacity();
+                    if typed.charge_shared(section, section_bytes, 0).is_err() {
+                        return usize::MAX;
+                    }
+                }
+                let scope_bytes = 2 * std::mem::size_of::<usize>()
+                    + std::mem::size_of_val(publication.scopes.as_ref())
+                    + publication
+                        .scopes
+                        .iter()
+                        .map(|scope| scope.0.capacity())
+                        .sum::<usize>();
+                if typed.charge_shared(&publication.scopes, scope_bytes, 0).is_err() {
+                    return usize::MAX;
+                }
+            }
         }
     }
     if typed.charge(renderer_bytes, renderer_pixels).is_err() {

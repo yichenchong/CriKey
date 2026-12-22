@@ -509,6 +509,14 @@ impl WorkerLink {
     }
 
     fn enqueue_frame(&self, frame: &Value) -> io::Result<Receiver<Result<(), String>>> {
+        self.enqueue_frame_inner(frame, None)
+    }
+
+    fn enqueue_frame_inner(
+        &self,
+        frame: &Value,
+        deadline: Option<Instant>,
+    ) -> io::Result<Receiver<Result<(), String>>> {
         let mut size = protocol::FrameSize::default();
         serde_json::to_writer(&mut size, frame).map_err(io::Error::other)?;
         size.write_all(b"\n")?;
@@ -519,17 +527,25 @@ impl WorkerLink {
             frame.get("kind").and_then(Value::as_str),
             Some("set_cancel" | "shutdown" | "background_refuse" | "background_cancel")
         ) {
-            self.enqueue_bytes_unfenced(encoded)
+            self.enqueue_bytes_unfenced(encoded, deadline)
         } else {
-            self.enqueue_bytes(encoded)
+            self.enqueue_bytes_with_deadline(encoded, deadline)
         }
     }
 
-    fn enqueue_bytes(&self, mut encoded: Vec<u8>) -> io::Result<Receiver<Result<(), String>>> {
+    fn enqueue_bytes(&self, encoded: Vec<u8>) -> io::Result<Receiver<Result<(), String>>> {
+        self.enqueue_bytes_with_deadline(encoded, None)
+    }
+
+    fn enqueue_bytes_with_deadline(
+        &self,
+        mut encoded: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Receiver<Result<(), String>>> {
         let admission = self.callback_admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut result = None;
         let mut send = || {
-            let queued = self.enqueue_bytes_unfenced(std::mem::take(&mut encoded));
+            let queued = self.enqueue_bytes_unfenced(std::mem::take(&mut encoded), deadline);
             let ok = queued.is_ok();
             result = Some(queued);
             ok
@@ -551,7 +567,11 @@ impl WorkerLink {
         })
     }
 
-    fn enqueue_bytes_unfenced(&self, mut encoded: Vec<u8>) -> io::Result<Receiver<Result<(), String>>> {
+    fn enqueue_bytes_unfenced(
+        &self,
+        mut encoded: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Receiver<Result<(), String>>> {
         let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
         let sender = {
             let guard = self.stdin.lock().unwrap_or_else(|error| error.into_inner());
@@ -564,14 +584,26 @@ impl WorkerLink {
                 "the modern worker's standard input is already closed",
             ));
         };
-        sender
-            .try_send(StdinRequest {
-                bytes: encoded,
-                completion: completion_sender,
-            })
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::WouldBlock, "the stdin writer queue is unavailable")
-            })?;
+        let request = StdinRequest {
+            bytes: encoded,
+            completion: completion_sender,
+        };
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "preview send deadline expired",
+            ));
+        }
+        // All callers share bounded admission, including shutdown controls
+        // and source-validated typed payloads. StdinRequest wipes refused bytes.
+        sender.try_send(request).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "the stdin writer queue is full")
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "the stdin writer stopped")
+            }
+        })?;
         Ok(completion_receiver)
     }
 
@@ -1167,6 +1199,8 @@ pub struct ModernWorker {
     job: Option<crikey_native_host::ContainedChildJob>,
     incarnation: u64,
     reaped: Option<ExitStatus>,
+    // Preview admission cannot be released while its exact child still exists.
+    preview_call: bool,
     hard_stopped: bool,
     preview_supported: bool,
     commands_supported: bool,
@@ -1322,6 +1356,7 @@ impl ModernWorker {
             job: None,
             incarnation,
             reaped: None,
+            preview_call: false,
             hard_stopped: false,
             preview_supported: false,
             commands_supported: false,
@@ -1613,9 +1648,43 @@ impl ModernWorker {
 
     /// Blocking worker operation. Call only from a supervised background thread.
     /// Identity is opaque to the plugin and must be echoed without modification.
-    /// Cancellation is latched: the supervisor resets `cancel_handle()` before
-    /// installing its cancellation watcher, avoiding a lost cancel at admission.
+    /// Includes cancellation reset, outbound frames and reply in one deadline.
     pub fn preview(&mut self, item: &Item, identity: &Value) -> Result<Value, HostError> {
+        self.preview_with_cancel(item, identity, &AtomicBool::new(false))
+    }
+
+    /// Preview ingress with latched cancellation. Reset is ordered before the
+    /// request and cancellation forwarding; none of those writes waits outside
+    /// the original call deadline.
+    pub fn preview_with_cancel(
+        &mut self,
+        item: &Item,
+        identity: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, HostError> {
+        self.preview_call = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.preview_inner(item, identity, cancelled)
+        }));
+        self.preview_call = false;
+        match result {
+            Ok(result) => result,
+            Err(panic) => {
+                // The caller must transfer this exact owner into checked
+                // retirement even when unwinding interrupts the callback.
+                self.alive = false;
+                self.link.close_stdin();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn preview_inner(
+        &mut self,
+        item: &Item,
+        identity: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, HostError> {
         if !self.preview_supported {
             return Ok(serde_json::json!({"status":"unsupported","identity":identity}));
         }
@@ -1629,13 +1698,15 @@ impl ModernWorker {
             .map_err(|_| HostError::Protocol("preview request counter exhausted".into()))?
             .checked_add(1)
             .ok_or_else(|| HostError::Protocol("preview request counter exhausted".into()))?;
+        let deadline = deadline_after_millis(self.options.call_timeout_ms);
+        let mut cancel_sent = false;
+        self.write_preview_until(&encode_set_cancel(false), deadline, None, &mut cancel_sent)?;
         let request = serde_json::json!({
             "id":id, "kind":"preview", "identity":identity,
             "item":protocol::encode_item(item),
         });
-        let sent = self.link.write_frame(&request);
-        self.checked_callback_io(sent)?;
-        let line = self.recv_frame(self.options.call_timeout_ms)?;
+        self.write_preview_until(&request, deadline, Some(cancelled), &mut cancel_sent)?;
+        let line = self.recv_frame_until_cancel(deadline, Some(cancelled), &mut cancel_sent)?;
         let frame = self.expect_frame(&line, id, "preview_result")?;
         if frame.get("identity") != Some(identity)
             || protocol::decode_log(&frame).is_none()
@@ -1703,6 +1774,88 @@ impl ModernWorker {
             }
             _ => Err(self.protocol_error(&line)),
         }
+    }
+
+    fn write_preview_until(
+        &mut self,
+        request: &Value,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        cancel_sent: &mut bool,
+    ) -> Result<(), HostError> {
+        if Instant::now() >= deadline {
+            self.fail_and_reap();
+            return Err(HostError::Timeout);
+        }
+        let completion = match self.link.enqueue_frame_inner(request, Some(deadline)) {
+            Ok(completion) => completion,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(HostError::AdmissionClosed);
+            }
+            Err(error) => {
+                self.fail_and_reap();
+                return Err(
+                    if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                        HostError::Timeout
+                    } else {
+                        self.crashed()
+                    },
+                );
+            }
+        };
+        loop {
+            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.fail_and_reap();
+                return Err(HostError::Timeout);
+            }
+            let wait = if cancelled.is_some() {
+                remaining.min(Duration::from_millis(2))
+            } else {
+                remaining
+            };
+            match completion.recv_timeout(wait) {
+                Ok(Ok(())) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+                    self.fail_and_reap();
+                    return Err(self.crashed());
+                }
+            }
+        }
+    }
+
+    fn forward_preview_cancel(&self, cancelled: Option<&AtomicBool>, sent: &mut bool, deadline: Instant) {
+        if !*sent && cancelled.is_some_and(|token| token.load(Ordering::Acquire)) && Instant::now() < deadline
+        {
+            // Ordered after reset and request. Retry only queue admission on a
+            // later bounded receive tick; never block waiting on this control.
+            *sent = self
+                .link
+                .enqueue_frame_inner(&encode_set_cancel(true), Some(deadline))
+                .is_ok();
+        }
+    }
+
+    /// Observes existing checked cleanup without waiting or reaping the leader.
+    /// Only whole-tree settlement and all canonical pipe-thread joins permit
+    /// release. The owner runs `shutdown_checked` away from its supervisor.
+    pub fn poll_preview_settled(&mut self) -> io::Result<bool> {
+        if self.cleanup_failed || self.link.cleanup_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("preview physical settlement failed"));
+        }
+        let writer = self
+            .link
+            .stdin_thread
+            .try_lock()
+            .map_err(|_| io::Error::other("preview writer ownership unavailable"))?;
+        Ok(self.child.is_none()
+            && self.reaped.is_some()
+            && self.tree_settled
+            && self.stdout_thread.is_none()
+            && self.stderr_thread.is_none()
+            && writer.is_none())
     }
 
     /// Delivers the latest complete configuration state to the plugin (spec 21.4).
@@ -2455,14 +2608,30 @@ impl ModernWorker {
     /// host. A single `deadline` shared across every frame of one call is what
     /// makes a whole `suggest`/`build_catalog` bounded, not just each frame.
     fn recv_frame_until(&mut self, deadline: Instant) -> Result<Arc<Map<String, Value>>, HostError> {
+        let mut cancel_sent = false;
+        self.recv_frame_until_cancel(deadline, None, &mut cancel_sent)
+    }
+
+    fn recv_frame_until_cancel(
+        &mut self,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        cancel_sent: &mut bool,
+    ) -> Result<Arc<Map<String, Value>>, HostError> {
         loop {
+            self.forward_preview_cancel(cancelled, cancel_sent, deadline);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.fail_and_reap();
                 return Err(HostError::Timeout);
             }
 
-            match self.frames.recv_timeout(remaining) {
+            let wait = if cancelled.is_some() {
+                remaining.min(Duration::from_millis(2))
+            } else {
+                remaining
+            };
+            match self.frames.recv_timeout(wait) {
                 Ok(StdoutEvent::Frame(mut line, sanitized)) => {
                     if !sanitized && self.link.sensitive.load(Ordering::Acquire) {
                         let frame = Arc::get_mut(&mut line).expect("reader transfers exclusive frame");
@@ -2540,6 +2709,12 @@ impl ModernWorker {
     /// finish so a crash diagnostic is complete.
     fn fail_and_reap(&mut self) {
         self.alive = false;
+        if self.preview_call {
+            // Callback admission is closed now; the supervisor transfers this
+            // exact owner and permit to off-supervisor checked cleanup.
+            self.link.close_stdin();
+            return;
+        }
         let _ = self.reap();
         self.drain_stderr();
     }
@@ -2671,17 +2846,22 @@ impl ModernWorker {
         self.alive = false;
         if self.child.is_some() && self.reaped.is_none() {
             let id = self.link.next_id();
-            let _ = self.link.queue_frame(&encode_shutdown(id));
+            let shutdown_queued = self.link.queue_frame(&encode_shutdown(id)).is_ok();
             self.link.close_stdin();
-            let deadline = Instant::now() + Duration::from_millis(self.options.shutdown_timeout_ms);
-            while self
-                .child
-                .as_ref()
-                .is_some_and(|child| matches!(child_exited(child), Ok(false)))
-                && Instant::now() < deadline
-            {
-                while self.frames.try_recv().is_ok() {}
-                thread::sleep(REAP_POLL_INTERVAL);
+            // An unsent shutdown cannot earn a cooperative-response grace.
+            // Failed previews already closed stdin; terminate their owned
+            // tree promptly, then retain the existing checked pipe joins.
+            if shutdown_queued {
+                let deadline = Instant::now() + Duration::from_millis(self.options.shutdown_timeout_ms);
+                while self
+                    .child
+                    .as_ref()
+                    .is_some_and(|child| matches!(child_exited(child), Ok(false)))
+                    && Instant::now() < deadline
+                {
+                    while self.frames.try_recv().is_ok() {}
+                    thread::sleep(REAP_POLL_INTERVAL);
+                }
             }
         }
         self.reap();
@@ -3049,6 +3229,7 @@ mod tests {
                 reaped: None,
                 hard_stopped: false,
                 preview_supported: false,
+                preview_call: false,
                 commands_supported: false,
                 typed_supported: true,
                 presentation_supported: false,
