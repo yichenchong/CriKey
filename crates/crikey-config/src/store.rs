@@ -1308,8 +1308,20 @@ impl ConfigStore {
         // Preserve the published store's original sources, except the privacy
         // source legitimately advanced by our own pre-value revocations above.
         for (path, expected) in &self.revision.sources {
-            if path != &privacy_path && crate::persistence::SourceState::read(path)? != *expected {
+            if path == &privacy_path {
+                continue;
+            }
+            if crate::persistence::SourceState::read(path)? != *expected {
                 return Err(ConfigError::Conflict);
+            }
+            // An original-only profile must remain fenced through staging,
+            // not merely pass this earlier check. Never overwrite fresh input.
+            if let Some(actual) = validation.revision.sources.get(path) {
+                if actual != expected {
+                    return Err(ConfigError::Conflict);
+                }
+            } else {
+                validation.revision.sources.insert(path.clone(), expected.clone());
             }
         }
         for revision in validated_sources {
@@ -1965,7 +1977,7 @@ mod tests {
     #[test]
     fn checked_sources_and_private_revocation_share_one_original_source_fence() {
         use crikey_platform::DirectoryEnvironment;
-        for change in ["none", "metadata", "extra", "late-nest"] {
+        for change in ["none", "metadata", "extra", "late-nest", "post-stage-original"] {
             let root = tempfile::tempdir().unwrap();
             let environment = [
                 "HOME",
@@ -1985,12 +1997,23 @@ mod tests {
             let profile = root.path().join("profiles/incoming.toml");
             std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
             std::fs::write(&profile, "[launcher]\nshow-hints = true\n").unwrap();
+            let old_profile = root.path().join("profiles/old.toml");
+            let overrides = if change == "post-stage-original" {
+                std::fs::write(&old_profile, "[launcher]\nshow-hints = false\n").unwrap();
+                vec![(KEY_PROFILE.to_owned(), "old".to_owned())]
+            } else {
+                Vec::new()
+            };
             std::fs::write(
                 root.path().join(USER_CONFIG_FILE),
-                "[plugins.modern.example.settings]\nvalue = \"old-private\"\n",
+                if change == "post-stage-original" {
+                    "[launcher]\nprofile = \"incoming\"\n[plugins.modern.example.settings]\nvalue = \"old-private\"\n"
+                } else {
+                    "[plugins.modern.example.settings]\nvalue = \"old-private\"\n"
+                },
             )
             .unwrap();
-            let mut store = ConfigStore::load_with_policy(&directories, None).unwrap();
+            let mut store = ConfigStore::load_with_overrides(&directories, None, &overrides).unwrap();
             let mut owner = crate::DiscoveredSchema {
                 plugin: PluginId("modern.example".into()),
                 package: root.path().join("package"),
@@ -2010,12 +2033,22 @@ mod tests {
                 // Both tables are valid TOML; their flattened prefix conflict
                 // is refused only after private revocation, before value write.
                 "\"plugins.modern.example\" = \"prefix-conflict\"\n[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
+            } else if change == "post-stage-original" {
+                "[launcher]\nprofile = \"incoming\"\n[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
             } else {
                 "[plugins.\"modern.example\".settings]\nvalue = \"canonical-public\"\n"
             };
             std::fs::write(store.config_path(), alias).unwrap();
             let mut store = store.reload().unwrap();
             assert!(store.is_secret(key));
+            if change == "post-stage-original" {
+                assert_eq!(store.get(KEY_SHOW_HINTS), Some("false"));
+                store.clear_session_override(KEY_PROFILE);
+                let fresh = store.reload().unwrap();
+                assert_eq!(fresh.get(KEY_SHOW_HINTS), Some("true"));
+                assert!(store.revision.sources.contains_key(&old_profile));
+                assert!(!fresh.revision.sources.contains_key(&old_profile));
+            }
             let (projection, _) = store
                 .project_user_global_candidates(KEY_PROFILE, "incoming")
                 .unwrap();
@@ -2033,7 +2066,26 @@ mod tests {
                 "extra" => std::fs::write(&profile, "[launcher]\nshow-hints = false\n").unwrap(),
                 _ => {}
             }
+            let staging_hook = if change == "post-stage-original" {
+                let old_profile = old_profile.clone();
+                Some(crate::persistence::test_hooks::after_staging(
+                    store.config_path(),
+                    move || {
+                        // This is after every early source check and the durable
+                        // alias-witness revocation, but before final replacement.
+                        std::fs::write(old_profile, "[launcher]\nshow-hints = true\n").unwrap();
+                    },
+                ))
+            } else {
+                None
+            };
             let result = store.commit_user_global_checked(KEY_SHOW_HINTS, "false", &expected, &[extra]);
+            if let Some(hook) = &staging_hook {
+                assert!(
+                    hook.fired(),
+                    "the real value writer must reach its post-staging boundary"
+                );
+            }
             match change {
                 "none" => {
                     result.unwrap();
@@ -2052,7 +2104,7 @@ mod tests {
             }
             let durable = crate::privacy::Privacy::decode(&std::fs::read(&privacy_path).unwrap()).unwrap();
             assert!(durable.was_private(key));
-            if matches!(change, "none" | "late-nest") {
+            if matches!(change, "none" | "late-nest" | "post-stage-original") {
                 assert!(
                     durable.is_private(
                         key,

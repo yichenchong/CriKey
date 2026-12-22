@@ -14,6 +14,65 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::{
+        cell::RefCell,
+        marker::PhantomData,
+        path::{Path, PathBuf},
+        rc::Rc,
+    };
+
+    struct Hook {
+        target: PathBuf,
+        action: Option<Box<dyn FnOnce()>>,
+    }
+    std::thread_local! {
+        static POST_STAGING: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Scoped to this test thread and exact write target; never a production API.
+    pub(crate) struct PostStaging {
+        _same_thread: PhantomData<Rc<()>>,
+    }
+    impl PostStaging {
+        pub(crate) fn fired(&self) -> bool {
+            POST_STAGING.with(|slot| slot.borrow().as_ref().is_some_and(|hook| hook.action.is_none()))
+        }
+    }
+    impl Drop for PostStaging {
+        fn drop(&mut self) {
+            POST_STAGING.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    pub(crate) fn after_staging(target: &Path, action: impl FnOnce() + 'static) -> PostStaging {
+        POST_STAGING.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none(), "one scoped atomic hook per test thread");
+            *slot = Some(Hook {
+                target: target.to_path_buf(),
+                action: Some(Box::new(action)),
+            });
+        });
+        PostStaging {
+            _same_thread: PhantomData,
+        }
+    }
+    pub(super) fn run(target: &Path) {
+        let action = POST_STAGING.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .filter(|hook| hook.target.as_path() == target)
+                .and_then(|hook| hook.action.take())
+        });
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
 /// Exact source contents/identity, session overrides and registered discovered
 /// owner/schema declarations, not a process counter. Debug reveals no values.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -181,6 +240,8 @@ pub(crate) fn atomic_write_in(
         path: path.to_path_buf(),
         source,
     })?;
+    #[cfg(test)]
+    test_hooks::run(path);
     expected.check()?;
     staging.persist(path).map_err(|error| ConfigError::Write {
         path: path.to_path_buf(),
