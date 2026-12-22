@@ -3368,6 +3368,7 @@ mod preview_origin_tests {
             let actions = ModernActionEndpoint {
                 sender: action_sender,
                 completions: Arc::new(Mutex::new(VecDeque::new())),
+                action_wake: crate::plugin_action::CompletionWake::default(),
                 gates: endpoint.gates.clone(),
                 preview: Arc::clone(&endpoint),
                 items: Arc::clone(&provider.action_items),
@@ -3451,6 +3452,7 @@ mod preview_origin_tests {
             let outcome = provider.execute_action_request(queued_action);
             enqueue_modern_completion(
                 &actions.completions,
+                &actions.action_wake,
                 PluginActionCompletion {
                     request_id: request_id.clone(),
                     plugin: owner.clone(),
