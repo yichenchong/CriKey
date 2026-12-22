@@ -1259,7 +1259,12 @@ class Fixture(Plugin):
     let item: u32 = initial
         .rows
         .iter()
-        .find(|row| row.plugin == blocked)
+        .find(|row| {
+            matches!(
+                &row.target,
+                crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+            )
+        })
         .expect("real deferred result")
         .label
         .split_whitespace()
@@ -1360,7 +1365,12 @@ class Fixture(Plugin):
         initial
             .rows
             .iter()
-            .filter(|row| row.plugin == blocked)
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &blocked && item.0 == "selected"
+                )
+            })
             .cloned()
             .collect(),
         false,
@@ -1422,7 +1432,12 @@ class Fixture(Plugin):
         modern.take_outcome().filter(|frame| {
             frame.generation == next
                 && !frame.pending_plugins
-                && frame.rows.iter().any(|row| row.plugin == healthy)
+                && frame.rows.iter().any(|row| {
+                    matches!(
+                        &row.target,
+                        crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                    )
+                })
         })
     });
     model.apply(crikey_ui::UiCommand::SetQuery("selected again".into()));
@@ -1432,7 +1447,12 @@ class Fixture(Plugin):
         outcome
             .rows
             .iter()
-            .filter(|row| row.plugin == healthy)
+            .filter(|row| {
+                matches!(
+                    &row.target,
+                    crikey_ui::ActionTarget::Result { owner, item } if owner == &healthy && item.0 == "selected"
+                )
+            })
             .cloned()
             .collect(),
         false,
@@ -1618,8 +1638,16 @@ fn catalog_only_deferred_preview_keeps_the_actual_producer_after_empty_suggest()
     model.publish(
         frame.generation,
         vec![crikey_ui::ResultRow {
-            plugin: item.plugin_id,
-            item: item.stable_id,
+            target: crikey_ui::ActionTarget::Result {
+                owner: item.plugin_id.clone(),
+                item: item.stable_id.clone(),
+            },
+            source: Some(crikey_ui::ResultSource {
+                owner: item.plugin_id,
+                item: item.stable_id,
+                kind: crikey_ui::ResultSourceKind::Ordinary,
+            }),
+            command_state: None,
             label: item.label,
             description: item.description,
             icon_reference: None,
@@ -1777,7 +1805,11 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 modern.take_outcome().filter(|frame| {
                     frame.generation == generation
                         && !frame.pending_plugins
-                        && frame.rows.iter().any(|row| row.item == item.stable_id)
+                        && frame.rows.iter().any(|row| {
+                            row.source
+                                .as_ref()
+                                .is_some_and(|source| source.owner == owner && source.item == item.stable_id)
+                        })
                 })
             });
             model.publish(generation, outcome.rows.to_vec(), false);
@@ -1827,10 +1859,12 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 modern.take_outcome().filter(|frame| {
                     frame.generation == generation
                         && !frame.pending_plugins
-                        && frame
-                            .rows
-                            .iter()
-                            .any(|row| row.item == item.stable_id && row.deferred_preview.is_none())
+                        && frame.rows.iter().any(|row| {
+                            row.source
+                                .as_ref()
+                                .is_some_and(|source| source.owner == owner && source.item == item.stable_id)
+                                && row.deferred_preview.is_none()
+                        })
                 })
             });
             // The producer cache has changed, but this row is not admitted yet.
@@ -1987,7 +2021,7 @@ fn modern_action_submission_is_nonblocking_and_budgeted() {
     assert_eq!(completion.request_id, first);
     assert_eq!(completion.plugin, action_plugin);
     assert_eq!(completion.item_id, item.stable_id);
-    assert_eq!(completion.action_id, ActionId("open".to_owned()));
+    assert_eq!(completion.action_id, Some(ActionId("open".to_owned())));
     assert_eq!(completion.outcome.unwrap(), crikey_app::ActionEffect::Completed);
     assert!(
         endpoint.poll_plugin_actions().is_empty(),
