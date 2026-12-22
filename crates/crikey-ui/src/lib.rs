@@ -390,6 +390,14 @@ pub const WEB_POINTER_BUTTON_LEFT: u32 = 1;
 pub const WEB_POINTER_BUTTON_MIDDLE: u32 = 2;
 pub const WEB_POINTER_BUTTON_RIGHT: u32 = 3;
 
+/// A frame refusal only retires runtime resources when it is terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageUpdate {
+    Ignored,
+    Published,
+    ResourceRefused,
+}
+
 /// The plugin-owned page the launcher is showing, if any (spec 6.3, 32).
 ///
 /// A page either carries a display list the host draws, or declares a web
@@ -728,7 +736,10 @@ pub enum UiCommand {
         registry_revision: u64,
     },
     Back,
-    SetLogicalScroll(LogicalScroll),
+    SetLogicalScroll {
+        view: ViewId,
+        scroll: LogicalScroll,
+    },
     RecallQuery,
     ClearQueryHistory,
     /// Apply this editor prefix and host key atomically in the composition root.
@@ -921,6 +932,13 @@ pub enum UiEffect {
     Quit,
 }
 
+/// Logical scope retention when covering a surface with explicit root input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootInputScope {
+    Clear,
+    PreserveIfRoot,
+}
+
 /// Logical launcher surface, independent of any query or engine generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
@@ -1089,6 +1107,8 @@ pub struct LauncherViewModel {
     navigation_unavailable: Option<String>,
     navigation_notice_revision: u64,
     navigation_notice_token: Option<NavigationNoticeToken>,
+    /// A rejected child surface must not prevent reopening its valid parent.
+    navigation_return_notice: bool,
     page_reopen: Option<NavigationRoute>,
     reopening: bool,
     resume_delay: std::time::Duration,
@@ -1171,6 +1191,7 @@ impl LauncherViewModel {
             navigation_unavailable: None,
             navigation_notice_revision: 0,
             navigation_notice_token: None,
+            navigation_return_notice: false,
             page_reopen: None,
             reopening: false,
             resume_delay: std::time::Duration::ZERO,
@@ -1262,16 +1283,22 @@ impl LauncherViewModel {
         false
     }
     /// Explicit command input is another root entry in the same bounded P3 stack.
-    pub fn open_root_input(&mut self) -> bool {
+    pub fn open_root_input(&mut self, scope: RootInputScope) -> bool {
         self.activate();
-        if self.view().is_none() {
+        let Some((_, kind)) = self.view() else {
             return false;
-        }
+        };
+        // This is retained logical selection, not a new scope admission. An
+        // unavailable root scope must remain selected rather than becoming All.
+        let root_scope = (scope == RootInputScope::PreserveIfRoot && kind == ViewKind::RootList)
+            .then(|| self.navigation_scope.clone())
+            .flatten();
         if (!self.query.is_empty()
             || self.inline_arguments.is_some()
             || self.navigation_scope.is_some()
             || self.settings_open
             || self.page.is_some()
+            || self.standard.is_some()
             || self.page_reopen.is_some())
             && !self.push_navigation()
         {
@@ -1283,7 +1310,10 @@ impl LauncherViewModel {
         self.reopening = false;
         self.settings_open = false;
         self.settings_focus = None;
-        self.navigation_scope = None;
+        self.navigation_scope = root_scope;
+        self.standard = None;
+        self.set_standard_refresh_pending(false);
+        self.inline_arguments = None;
         self.navigation_title = Arc::from("Command input");
         self.navigation_unavailable = None;
         self.navigation_notice_token = None;
@@ -1518,6 +1548,10 @@ impl LauncherViewModel {
                 .standard
                 .as_ref()
                 .map(|surface| surface.admitted_descriptor.clone()),
+            gesture_descriptor: self
+                .standard_pointer_source
+                .as_ref()
+                .map(|source| source.descriptor.clone()),
             panel: self.action_panel.clone(),
             render_standard: self.standard.is_some()
                 && (!self.standard_refresh_pending || self.standard_pointer_source.is_some()),
@@ -1550,6 +1584,7 @@ impl LauncherViewModel {
         entry.panel = None;
         entry.render_standard = false;
         entry.admitted_descriptor = None;
+        entry.gesture_descriptor = None;
         self.navigation_stack.push(entry);
         self.inline_arguments = None;
         self.navigation_unavailable = None;
@@ -1559,6 +1594,7 @@ impl LauncherViewModel {
     }
 
     fn restore_entry(&mut self, entry: navigation::Entry) {
+        self.navigation_return_notice = false;
         self.page = None;
         self.standard = None;
         self.settings_open = false;
@@ -1610,10 +1646,14 @@ impl LauncherViewModel {
 
     /// Drain after closing the old surface. The descriptor has no engine state.
     pub fn take_page_reopen(&mut self) -> Option<NavigationRoute> {
-        if !self.visible || self.navigation_unavailable.is_some() || self.reopening {
+        if !self.visible
+            || (self.navigation_unavailable.is_some() && !self.navigation_return_notice)
+            || self.reopening
+        {
             return None;
         }
         let route = self.page_reopen.take()?;
+        self.navigation_return_notice = false;
         if matches!(route, NavigationRoute::Standard { .. }) {
             self.page_reopen = Some(route.clone());
         }
@@ -1698,6 +1738,7 @@ impl LauncherViewModel {
 
     /// Publishes a notice whose source may later retire only this exact notice.
     pub fn publish_navigation_notice(&mut self, mut message: String) -> Option<NavigationNoticeToken> {
+        self.navigation_return_notice = false;
         let mut end = message.len().min(action_panel::MAX_ACTION_TEXT_BYTES);
         while !message.is_char_boundary(end) {
             end -= 1;
@@ -2133,14 +2174,18 @@ impl LauncherViewModel {
         if !matches!(
             command,
             UiCommand::StandardDoubleClick { .. }
-                | UiCommand::SetLogicalScroll(_)
+                | UiCommand::SetLogicalScroll { .. }
                 | UiCommand::PointerActivity
         ) {
             self.clear_standard_activation();
         }
-        if matches!(command, UiCommand::PointerActivity) {
-            self.standard_deferred_activation = None;
-            self.standard_ready_activation = None;
+        if matches!(command, UiCommand::PointerActivity)
+            && (self.standard_deferred_activation.is_some() || self.standard_ready_activation.is_some())
+        {
+            // Before the second packet, its physical press must preserve the
+            // first click. After a pair is queued, another press supersedes the
+            // whole gesture, including its old-context admission receipt.
+            self.clear_standard_activation();
         }
         if let Some(effect) = self.apply_standard_command(&command) {
             return effect;
@@ -2319,8 +2364,11 @@ impl LauncherViewModel {
                 self.pop_navigation();
                 had_page.then_some(UiEffect::ClosePage)
             }
-            UiCommand::SetLogicalScroll(scroll) => {
-                if scroll.offset.is_finite() && scroll.offset >= 0.0 {
+            UiCommand::SetLogicalScroll { view, scroll } => {
+                if self.view().is_some_and(|(current, _)| current == view)
+                    && scroll.offset.is_finite()
+                    && scroll.offset >= 0.0
+                {
                     self.navigation_scroll = scroll;
                 }
                 None
@@ -3085,18 +3133,18 @@ impl LauncherViewModel {
     /// and drawing it would walk the page backwards -- generations are
     /// monotonic per page precisely so that this is decidable here rather than
     /// left to whichever renderer notices.
-    pub fn update_page(&mut self, frame: Arc<PageFrame>, stale: bool) -> bool {
+    pub fn update_page(&mut self, frame: Arc<PageFrame>, stale: bool) -> PageUpdate {
         let Some(page) = self.page.as_mut() else {
-            return false;
+            return PageUpdate::Ignored;
         };
         if frame.generation < page.frame.generation {
-            return false;
+            return PageUpdate::Ignored;
         }
         // Redrawing the identical display list at the identical staleness is
         // not a change, so a page that answers a poll with the frame it
         // already published costs no repaint.
         if page.stale == stale && Arc::ptr_eq(&page.frame, &frame) {
-            return false;
+            return PageUpdate::Ignored;
         }
 
         let changed_rendering_model = page.frame.web.is_some() != frame.web.is_some();
@@ -3119,10 +3167,11 @@ impl LauncherViewModel {
         if !self.within_navigation_budget() {
             self.close_page();
             self.set_navigation_notice("Page exceeds the shared navigation resource limit".into());
-            return false;
+            self.navigation_return_notice = self.page_reopen.is_some();
+            return PageUpdate::ResourceRefused;
         }
         self.dirty = true;
-        true
+        PageUpdate::Published
     }
 
     /// Attaches an admitted, launcher-generated engine surface to the current

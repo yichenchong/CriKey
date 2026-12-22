@@ -1185,6 +1185,222 @@ fn modern_catalog_build_uses_and_releases_the_catalog_budget() {
 }
 
 #[test]
+fn real_modern_preview_over_shared_root_budget_is_rejected_without_link_authority() {
+    require_modern_interpreter();
+    let scratch = Scratch::new("preview-shared-budget");
+    let root = scratch.subdir("plugins");
+    write_modern_plugin(
+        &root,
+        "preview-budget",
+        "preview_budget",
+        "Budget",
+        r#"
+from pathlib import Path
+from crikey_sdk import Action, Item, Plugin, Preview, PreviewImage, PreviewValue
+class Budget(Plugin):
+    def build_catalog(self):
+        # Large retained catalog content uses the independent catalog budget,
+        # not a multi-megabyte publication under the 500ms suggest deadline.
+        # Ten individually valid entries stay below the catalog's 1MiB item
+        # cap and the complete 8MiB protocol frame cap.
+        return [Item(stable_id=f"large-{index}", label=f"Large row {index}",
+                     target=f"large-{index}",
+                     description="r" * ((8 * 1024 * 1024 - 96 * 1024) // 10),
+                     search_terms=["budget"], score_hint=10-index,
+                     preview_deferred=True,
+                     actions=[Action(action_id="open", label="Open",
+                                     execution_policy="plugin")])
+                for index in range(10)]
+    def suggest(self, query, context):
+        pass
+    def preview(self, item, context):
+        Path(__file__).with_name("preview-called").write_text(item.stable_id)
+        return Preview(image=PreviewImage(128, 128, bytes(128 * 128 * 4)),
+                       values=(PreviewValue("Link", "https://example.com/refused", "link"),))
+    def execute(self, item, action_id, argument):
+        Path(__file__).with_name("ordinary-executed").write_text(
+            item.stable_id + ":" + action_id)
+"#,
+    );
+    let mut pipeline = QueryPipeline::new(PipelineConfig::default());
+    let mut provider = ModernProvider::load(
+        &mut pipeline,
+        std::slice::from_ref(&root),
+        Some(scratch.subdir("index")),
+        scratch.join("cache"),
+        &DisabledPlugins::default(),
+    );
+    let plugin = modern_plugin("preview-budget");
+    assert!(
+        provider.plugins().contains(&plugin),
+        "{:?}",
+        provider.unavailable()
+    );
+    provider
+        .request_catalog_build(&plugin, 1, Generation::ZERO)
+        .expect("the real catalog build must be admitted");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let build = loop {
+        if let Some(result) = provider.take_catalog_results().into_iter().next() {
+            match result {
+                CatalogBuildResult::Complete(build) => break build,
+                other => panic!(
+                    "quota fixture catalog failed: {other:?}; dispatch failures: {:?}; pipeline errors: {:?}",
+                    provider.dispatch_failures(),
+                    pipeline.take_errors(),
+                ),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "quota fixture catalog did not complete; dispatch failures: {:?}; soft timeouts: {:?}; pipeline errors: {:?}",
+            provider.dispatch_failures(),
+            provider.soft_timeouts(),
+            pipeline.take_errors(),
+        );
+        sleep(Duration::from_millis(2));
+    };
+    assert_eq!(build.plugin, plugin);
+    assert_eq!(build.instance, 1);
+    // Keep suggestions under their unchanged normal deadline. They must not
+    // manufacture the catalog row or replace its producing worker.
+    let suggestions = provider
+        .drive_query(&mut pipeline, "budget", 0)
+        .expect("the ordinary small suggestion callback must complete");
+    assert!(
+        provider.dispatch_failures().is_empty(),
+        "quota fixture query failed: {:?}; soft timeouts: {:?}; pipeline errors: {:?}; intake: {:?}",
+        provider.dispatch_failures(),
+        provider.soft_timeouts(),
+        pipeline.take_errors(),
+        pipeline.intake_diagnostics(),
+    );
+    assert!(
+        suggestions.rows.is_empty(),
+        "only the accepted catalog supplies this row"
+    );
+    let mut search = crikey_app::SearchService::new(crikey_app::App::new());
+    search
+        .replace_catalog(&plugin, build.instance, build.items)
+        .expect("the worker-produced catalog must pass real root admission");
+    for stage in [
+        crikey_app::StartupStage::WindowAndHotkey,
+        crikey_app::StartupStage::PersistedCatalog,
+        crikey_app::StartupStage::AcceptQueries,
+    ] {
+        search.complete_stage(stage).unwrap();
+    }
+    let generation = search
+        .submit_query("budget")
+        .expect("root catalog query is accepted");
+    let rows = search.result_rows();
+    // navigation::row_retained_bytes charges each description's capacity.
+    // These genuine root rows leave less than 96KiB before row/identity/action
+    // overhead. transient_bytes charges both decoded pixels and their upload:
+    // this small 64KiB image adds at least 128KiB and exceeds the unchanged
+    // 8MiB quota without a large preview serialization under its normal deadline.
+    assert_eq!(
+        rows.len(), 10,
+        "worker catalog must reach current ranked root; hits: {:?}; dispatch failures: {:?}; soft timeouts: {:?}; pipeline errors: {:?}; intake: {:?}",
+        search.results().iter().map(|hit| (&hit.item.plugin_id, &hit.item.stable_id)).collect::<Vec<_>>(),
+        provider.dispatch_failures(),
+        provider.soft_timeouts(),
+        pipeline.take_errors(),
+        pipeline.intake_diagnostics(),
+    );
+    let retained_descriptions: usize = rows.iter().map(|row| row.description.capacity()).sum();
+    assert!(retained_descriptions >= 8 * 1024 * 1024 - 96 * 1024 - 10);
+    assert!(retained_descriptions < 8 * 1024 * 1024);
+    let row = &rows[0];
+    assert!(matches!(
+        &row.target,
+        crikey_ui::ActionTarget::Result { owner, item }
+            if owner == &plugin && item.0 == "large-0"
+    ));
+    assert!(rows
+        .iter()
+        .all(|row| row.description.len() == (8 * 1024 * 1024 - 96 * 1024) / 10));
+    assert_eq!(row.deferred_preview, Some(crikey_ui::PreviewSource::Catalog));
+    assert_eq!(row.default_action.as_ref().unwrap().action_id.0, "open");
+    let modern = ModernDriver::spawn(provider, pipeline, |_| {});
+    let mut native_pipeline = QueryPipeline::new(PipelineConfig::default());
+    let native_provider =
+        crikey_app::NativeProvider::load(&mut native_pipeline, &[], &DisabledPlugins::default());
+    let native = crikey_app::NativeDriver::spawn(native_provider, native_pipeline, Box::new(|_| {}));
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let mut service = crikey_app::PreviewService::new(&native, &modern, move || {
+        let _ = wake.send(());
+    });
+    let mut router = PluginActionRouter::default();
+    router
+        .register_with_permissions(modern.permissions(), modern.action_executor())
+        .unwrap();
+    search.set_plugin_action_router(Arc::new(router));
+    let mut model = crikey_ui::LauncherViewModel::new();
+    model.activate();
+    model.apply(crikey_ui::UiCommand::SetQuery("budget".into()));
+    model.begin_generation(generation);
+    model.publish(generation, rows, false);
+    let selection = model.preview_selection().unwrap();
+    service.synchronize(&mut model, &search);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let frame = model.frame().unwrap();
+        match frame.preview.status {
+            Some(crikey_ui::PreviewStatus::Unavailable(reason)) => {
+                assert!(reason.contains("resource limit"), "{reason}");
+                assert!(frame.preview.link_target.is_none());
+                assert_eq!(model.preview_selection().unwrap(), selection);
+                assert_eq!(frame.rows[frame.selected].label, "Large row 0");
+                assert_eq!(frame.query, "budget");
+                assert_eq!(
+                    fs::read_to_string(root.join("preview-budget/preview-called")).unwrap(),
+                    "large-0",
+                );
+                break;
+            }
+            Some(crikey_ui::PreviewStatus::Error(reason)) => {
+                panic!("real quota preview failed before shared-root admission: {reason}");
+            }
+            Some(crikey_ui::PreviewStatus::Content(_)) => {
+                panic!("the shared retained-root quota must reject this otherwise valid preview");
+            }
+            _ => {}
+        }
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("real preview must produce a bounded terminal");
+        wakes.recv_timeout(remaining).expect("worker completion wake");
+        service.synchronize(&mut model, &search);
+    }
+    let Some(crikey_ui::UiEffect::Execute { owner, item, action }) =
+        model.apply(crikey_ui::UiCommand::ExecuteDefault)
+    else {
+        panic!("preview quota refusal must leave the genuine root row executable");
+    };
+    assert_eq!(owner, plugin);
+    assert_eq!(item.0, "large-0");
+    assert_eq!(action.0, "open");
+    let _receipt = search.execute_owned(&owner, &item, &action).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match fs::read_to_string(root.join("preview-budget/ordinary-executed")) {
+            Ok(executed) => {
+                assert_eq!(executed, "large-0:open");
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot read ordinary execution witness: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exact root callback must still execute after preview quota refusal",
+        );
+        sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
 fn catalog_only_deferred_preview_keeps_the_actual_producer_after_empty_suggest() {
     require_modern_interpreter();
     let scratch = Scratch::new("catalog-preview-origin");

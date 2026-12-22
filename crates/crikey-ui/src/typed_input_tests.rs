@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LauncherViewModel, NavigationRestoration, PublicationIdentity, UiCommand};
+use crate::{LauncherViewModel, NavigationRestoration, PublicationIdentity, RootInputScope, UiCommand};
 use crikey_core::structured_arguments::{
     ArgumentField, DropdownOption, ExecutableKey, FieldId, OptionId, OwnedItem, SubmissionFailureCode,
     SubmissionFieldCode, SubmissionFieldFailure, ValidationCode, MAX_TEXT_BYTES,
@@ -1306,6 +1306,7 @@ fn mixed_p3_budget_charges_shared_drafts_once_and_native_editor_separately() {
             rows: Arc::default(),
             descriptor: None,
             admitted_descriptor: None,
+            gesture_descriptor: None,
             transient_bytes: 0,
             transient_pixels: 0,
             panel: None,
@@ -1439,7 +1440,7 @@ fn shortcut_root_uses_the_existing_p3_stack_and_restores_a_nonsecret_draft() {
         draft: [(FieldId("text".into()), NonSecretValue::Text("draft".into()))].into(),
     });
     let original = model.inline_arguments().unwrap().clone();
-    assert!(model.open_root_input());
+    assert!(model.open_root_input(RootInputScope::Clear));
     assert!(model.inline_arguments().is_none());
     assert!(model.selected_scope().is_none());
     model.apply(UiCommand::SetQuery("second command".into()));
@@ -1455,7 +1456,12 @@ fn shortcut_root_uses_the_existing_p3_stack_and_restores_a_nonsecret_draft() {
 
 #[test]
 fn blank_scoped_roots_survive_shortcut_input_including_unavailable_scopes() {
-    for available in [true, false] {
+    for (available, policy) in [
+        (true, RootInputScope::Clear),
+        (false, RootInputScope::Clear),
+        (true, RootInputScope::PreserveIfRoot),
+        (false, RootInputScope::PreserveIfRoot),
+    ] {
         let mut model = LauncherViewModel::new();
         model.activate();
         let scope = crate::ScopeIdentity {
@@ -1486,8 +1492,11 @@ fn blank_scoped_roots_survive_shortcut_input_including_unavailable_scopes() {
             Vec::new(),
             Vec::new(),
         );
-        assert!(model.open_root_input());
-        assert!(model.selected_scope().is_none());
+        assert!(model.open_root_input(policy));
+        assert_eq!(
+            model.selected_scope(),
+            (policy == RootInputScope::PreserveIfRoot).then_some(&scope)
+        );
         assert!(model.frame().unwrap().navigation.can_go_back);
         model.apply(UiCommand::Back);
         assert_eq!(model.selected_scope(), Some(&scope));
@@ -1582,7 +1591,7 @@ fn back_source_refusal_retires_only_its_notice_when_current_typed_input_complete
     for unrelated_notice in [None, Some("Unrelated provider failure")] {
         let mut model = model(password_schema());
         let original = model.inline_arguments().unwrap().clone();
-        assert!(model.open_root_input());
+        assert!(model.open_root_input(RootInputScope::Clear));
         model.apply(UiCommand::SetQuery("another command".into()));
         model.begin_generation(Generation::from_raw(2));
         model.apply(UiCommand::Back);

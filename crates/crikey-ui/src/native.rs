@@ -267,6 +267,7 @@ pub fn create_launcher_context() -> egui::Context {
 /// must also be freed by a GPU consumer immediately; egui records their normal
 /// free deltas for consumers that resume by building another frame.
 pub fn release_launcher_textures(context: &egui::Context) -> Vec<egui::TextureId> {
+    standard_render::clear_pointer_gesture(context);
     let mut retired = Vec::new();
     if let Some(cache) = context.data(|data| data.get_temp::<Arc<Mutex<PageTextures>>>(page_textures_id())) {
         retired.extend(lock_recover(&cache).by_content.values().map(TextureHandle::id));
@@ -550,6 +551,7 @@ fn build_launcher_frame_with_transparency(
     .flatten();
     editor.prepare_input(context, &mut input, typed_input, outer_popup_target);
     let output = context.run(input, |context| {
+        standard_render::retire_pointer_gesture(context, model, first_pass);
         pass_commands.clear();
         draw_launcher(
             context,
@@ -1726,6 +1728,7 @@ where
             return false;
         };
         if let Some(graphics) = self.graphics.as_mut() {
+            standard_render::retire_pointer_gesture(&graphics.egui_context, &frame, false);
             graphics
                 .typed_editor
                 .retire_unless(frame.navigation.inline_arguments.as_ref());
@@ -2335,6 +2338,11 @@ where
             let Some(graphics) = self.graphics.as_mut() else {
                 return;
             };
+            if matches!(&event, WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed)
+            {
+                command = prepare_native_key_command(&graphics.egui_context, command);
+            }
             let pointer_position_changed = matches!(
                 &event,
                 WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
@@ -3568,6 +3576,15 @@ mod shortcut_capture_tests {
     }
 }
 
+// Native semantic keys are not forwarded to egui, so they must retire a
+// renderer-owned first click before the synchronous host callback can publish.
+fn prepare_native_key_command(context: &egui::Context, command: Option<UiCommand>) -> Option<UiCommand> {
+    if command.is_some() {
+        standard_render::clear_pointer_gesture(context);
+    }
+    command
+}
+
 pub(super) fn translate_keyboard(
     logical_key: Key<&str>,
     state: ElementState,
@@ -4551,7 +4568,9 @@ fn draw_query(
                             && model.page.is_none()
                             && model.action_panel.is_none()
                             && model.navigation.inline_arguments.is_none()
-                            && !(model.navigation.can_go_back && model.navigation.unavailable.is_some()),
+                            && !(model.navigation.can_go_back
+                                && model.navigation.unavailable.is_some()
+                                && model.navigation.standard.is_none()),
                     )
                     .lock_focus(true),
             );
@@ -4571,7 +4590,9 @@ fn draw_query(
                 || model.preview.focused
                 || model.action_panel.is_some()
                 || model.navigation.inline_arguments.is_some()
-                || (model.navigation.can_go_back && model.navigation.unavailable.is_some())
+                || (model.navigation.can_go_back
+                    && model.navigation.unavailable.is_some()
+                    && model.navigation.standard.is_none())
             {
                 if response.has_focus() {
                     response.surrender_focus();
@@ -4721,39 +4742,9 @@ fn draw_results(
                     ui.add_sized([ui.available_width(), 24.0], egui::Label::new(&header.label));
                 }
                 let response = draw_result_row(ui, row, model, index == model.selected, commands, colors);
-                let response = if let Some(surface) = &model.navigation.standard {
+                let response = if model.navigation.standard.is_some() {
                     let response = response.interact(egui::Sense::click());
-                    if let crate::ActionTarget::Result { owner, item } = &row.target {
-                        if response.double_clicked() {
-                            commands.push(UiCommand::StandardDoubleClick {
-                                context: model
-                                    .navigation
-                                    .standard_pointer_source
-                                    .as_ref()
-                                    .unwrap_or(surface)
-                                    .context
-                                    .clone(),
-                                executable: crikey_core::structured_arguments::ExecutableKey {
-                                    target: crikey_core::structured_arguments::OwnedItem {
-                                        owner: owner.clone(),
-                                        item: item.clone(),
-                                    },
-                                    action: row
-                                        .default_action
-                                        .as_ref()
-                                        .map(|action| action.action_id.clone()),
-                                },
-                            });
-                        } else if response.clicked() && !model.navigation.standard_refresh_pending {
-                            commands.push(UiCommand::StandardSelect {
-                                context: surface.context.clone(),
-                                target: crikey_core::structured_arguments::OwnedItem {
-                                    owner: owner.clone(),
-                                    item: item.clone(),
-                                },
-                            });
-                        }
-                    }
+                    standard_render::pointer_click(ui, &response, model, row, commands);
                     response
                 } else {
                     response
@@ -4800,7 +4791,9 @@ fn draw_results(
             }
             if !restoring {
                 if let Some(scroll) = first_visible {
-                    commands.push(UiCommand::SetLogicalScroll(scroll));
+                    if let Some(view) = model.view {
+                        commands.push(UiCommand::SetLogicalScroll { view, scroll });
+                    }
                 }
             }
 
@@ -10189,6 +10182,125 @@ mod popup_keyboard_tests {
     use super::*;
     use crikey_core::structured_view::*;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn native_semantic_down_retires_standard_first_click_before_host_refresh() {
+        for grid in [false, true] {
+            let mut descriptor = (*crate::standard_view::tests::descriptor(2)).clone();
+            let StandardView::Grid(mut layout) = descriptor.view else {
+                unreachable!()
+            };
+            layout.columns = 1;
+            descriptor.view = if grid {
+                StandardView::Grid(layout)
+            } else {
+                StandardView::List(layout.collection)
+            };
+            let descriptor = Arc::new(descriptor);
+            let owner = descriptor.definitions[0].item.plugin_id.clone();
+            let mut model = crate::LauncherViewModel::new();
+            model.activate();
+            let request = model
+                .open_standard_route(
+                    owner.clone(),
+                    7,
+                    StructuredRouteOutcome::Push(RouteId("native-key".into())),
+                )
+                .unwrap();
+            let mut context = ViewExecutionContext {
+                route: request.route,
+                session: request.session,
+                revision: NonZeroU64::new(11).unwrap(),
+            };
+            assert!(model.publish_standard_view(
+                owner.clone(),
+                7,
+                ViewReply {
+                    context: context.clone(),
+                    descriptor: descriptor.clone(),
+                }
+            ));
+            let renderer = create_launcher_context();
+            let raw = |time, events| egui::RawInput {
+                time: Some(time),
+                events,
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = model.frame().unwrap();
+            let paint = build_launcher_frame(&renderer, raw(1.0, vec![]), &frame);
+            let a = paint
+                .output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == "Item 0").then(|| text.pos + egui::vec2(3.0, 3.0))
+                })
+                .expect("first item painted");
+            let click = || {
+                vec![
+                    egui::Event::PointerMoved(a),
+                    egui::Event::PointerButton {
+                        pos: a,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: a,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let first = build_launcher_frame(&renderer, raw(1.05, click()), &frame);
+            for command in first.commands {
+                model.apply(command);
+            }
+            if let Some(next) = model.frame() {
+                frame = next;
+            }
+            // Exercise the real native translation/semantic-dispatch seam.
+            // No raw egui Key is injected: the window path consumes this key.
+            let down = prepare_native_key_command(
+                &renderer,
+                translate_keyboard(
+                    Key::Named(NamedKey::ArrowDown),
+                    ElementState::Pressed,
+                    ModifiersState::empty(),
+                    Some(&frame),
+                    false,
+                ),
+            )
+            .expect("native Down translates");
+            assert!(matches!(
+                model.apply(down),
+                Some(crate::UiEffect::RefreshStandard(_))
+            ));
+            context.revision = NonZeroU64::new(12).unwrap();
+            assert!(model.publish_standard_view(owner, 7, ViewReply { context, descriptor }));
+            frame = model.frame().unwrap();
+            let third = build_launcher_frame(&renderer, raw(1.15, click()), &frame);
+            let effects: Vec<_> = third
+                .commands
+                .into_iter()
+                .filter_map(|command| model.apply(command))
+                .collect();
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, crate::UiEffect::ExecuteStandard { .. })));
+            assert_eq!(model.standard_host_state().selected.unwrap().item.0, "item-0");
+            assert!(model.take_standard_activation().is_none());
+        }
+    }
 
     #[test]
     fn native_menu_escape_closes_popup_before_back_and_right_stays_on_route() {
