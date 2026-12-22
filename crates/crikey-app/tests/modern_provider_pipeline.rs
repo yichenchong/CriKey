@@ -1871,7 +1871,7 @@ fn modern_catalog_preview_declaration_rebinds_without_selection_or_worker_change
                 panic!("preview refusal must not disable ordinary execution")
             };
             assert!(matches!(
-                search.execute_owned(&owner, &item, &action).unwrap(),
+                search.execute_owned(&owner, &item, &action).unwrap().submission,
                 crikey_app::ActionSubmission::Completed
             ));
             wait_for(|| {

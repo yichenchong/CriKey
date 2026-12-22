@@ -831,12 +831,12 @@ mod tests {
             icon: None,
             category: String::new(),
             plugin_name: String::new(),
-            deferred_preview: None,
             highlights: Vec::new(),
             argument_hint: None,
             status: None,
             default_action: Some(action("open", "Open")),
             alternate_actions: vec![action("copy", "Copy"), action("remove", "Delete permanently")],
+            deferred_preview: None,
         }
     }
 

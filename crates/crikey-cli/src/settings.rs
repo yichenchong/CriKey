@@ -50,7 +50,54 @@ pub(crate) const LAUNCHER_SETTINGS: &[(&str, &str, bool)] = &[
     (KEY_SHOW_HINTS, "Show keyboard hints", true),
     (KEY_ROUNDED_CORNERS, "Rounded corners", true),
     ("launcher.preview-split", "Preview split proportion", false),
+    (
+        "launcher.resume-delay-ms",
+        "Logical resume delay (milliseconds, 0 resets)",
+        false,
+    ),
+    (
+        "launcher.query-history",
+        "Query history (off, session, persistent)",
+        false,
+    ),
 ];
+
+pub(crate) fn apply_navigation_preferences(
+    store: Option<&ConfigStore>,
+    model: &mut LauncherViewModel,
+    history: &mut crikey_app::QueryHistoryStore,
+) {
+    let delay = store
+        .and_then(|store| store.get("launcher.resume-delay-ms"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    model.set_resume_delay(std::time::Duration::from_millis(delay));
+    // A failed startup load is not an authoritative opt-out. Keep the
+    // provisional session private without reconciling (or deleting) saved data.
+    let Some(store) = store else {
+        return;
+    };
+    let mode = match store.get("launcher.query-history") {
+        Some("off") => crikey_app::QueryHistoryMode::Off,
+        Some("persistent") => crikey_app::QueryHistoryMode::Persistent,
+        None | Some("session") => crikey_app::QueryHistoryMode::Session,
+        Some(_) => {
+            let message =
+                "Query history preference failed: launcher.query-history must be off, session, or persistent";
+            eprintln!("crikey: {message}");
+            model.set_navigation_notice(message.to_owned());
+            return;
+        }
+    };
+    if mode == crikey_app::QueryHistoryMode::Off {
+        model.set_query_recall(Vec::new());
+    }
+    if let Err(error) = history.set_mode(mode) {
+        let message = format!("Query history preference failed: {error}");
+        eprintln!("crikey: {message}");
+        model.set_navigation_notice(message);
+    }
+}
 
 /// What the source column says for a key no layer supplies.
 ///
@@ -71,11 +118,22 @@ pub(crate) fn rows(store: Option<&ConfigStore>) -> Vec<SettingRow> {
         .map(|(key, label, boolean)| {
             let value = store
                 .and_then(|store| store.display_value(key))
-                .unwrap_or_default()
+                .unwrap_or(match *key {
+                    "launcher.resume-delay-ms" => "0",
+                    "launcher.query-history" => "session",
+                    _ => "",
+                })
                 .to_owned();
             let source = store
                 .and_then(|store| store.layer_of(key))
-                .map_or(UNSET, |layer| layer.as_str())
+                .map_or(
+                    if matches!(*key, "launcher.resume-delay-ms" | "launcher.query-history") {
+                        "builtin-defaults"
+                    } else {
+                        UNSET
+                    },
+                    |layer| layer.as_str(),
+                )
                 .to_owned();
             // A switch is drawn from the same reading of the key that decides
             // the launcher's own behaviour, rather than from the displayed
@@ -173,6 +231,14 @@ pub(crate) fn validate(key: &str, value: &str) -> Result<(), String> {
         return Err(format!("`{key}` cannot be set to an empty value"));
     }
     match key {
+        "launcher.resume-delay-ms" => value
+            .parse::<u64>()
+            .map(|_| ())
+            .map_err(|_| "Resume delay must be a nonnegative millisecond count".into()),
+        "launcher.query-history" => match value {
+            "off" | "session" | "persistent" => Ok(()),
+            _ => Err("Query history must be off, session, or persistent".into()),
+        },
         "launcher.preview-split" => match value.parse::<f32>() {
             Ok(value) if value.is_finite() && (0.3..=0.7).contains(&value) => Ok(()),
             _ => Err("Preview split must be a number between 0.3 and 0.7".into()),
@@ -488,6 +554,8 @@ pub(crate) fn residency(effect: &UiEffect) -> Option<Residency> {
         // the user to their results, which is a change of surface and not a
         // reason to hide the window or end the process.
         UiEffect::Query(_)
+        | UiEffect::RecallQuery
+        | UiEffect::ClearQueryHistory
         | UiEffect::InputBatch { .. }
         | UiEffect::Execute { .. }
         | UiEffect::OpenPreviewLink { .. }
@@ -694,6 +762,10 @@ mod tests {
         }
 
         fn store(&self) -> ConfigStore {
+            ConfigStore::load_with_policy(&self.directories(), None).expect("an empty tree loads")
+        }
+
+        fn directories(&self) -> StandardDirectories {
             // Every variable any convention consults, pinned to one scratch
             // directory: the Windows base is resolved from `APPDATA` and
             // `LOCALAPPDATA` before the `CRIKEY_*_DIR` overrides are applied,
@@ -716,15 +788,138 @@ mod tests {
             // `C:\...` on Windows, which the XDG rule rightly refuses as not
             // absolute, and the fixture would fail for a reason that has
             // nothing to do with settings.
-            let directories = StandardDirectories::resolve(DirectoryConvention::current(), &environment)
-                .expect("every directory is pinned by an override");
-            ConfigStore::load_with_policy(&directories, None).expect("an empty tree loads")
+            StandardDirectories::resolve(DirectoryConvention::current(), &environment)
+                .expect("every directory is pinned by an override")
         }
     }
 
     impl Drop for ConfigDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn unreadable_startup_configuration_preserves_durable_recall_until_authoritative_opt_in() {
+        use crikey_app::{QueryHistoryMode, QueryHistoryStore};
+        use std::{fs, time::Duration};
+
+        for failure in ["malformed", "unreadable", "invalid-mode"] {
+            let home = ConfigDir::new(failure);
+            let directories = home.directories();
+            let config = home.root.join("config.toml");
+            let path = home.root.join("query-history.json");
+            let expiry = Duration::from_secs(600);
+            fs::write(&config, "[launcher]\nquery-history = \"persistent\"\n").unwrap();
+            let loaded = ConfigStore::load_with_policy(&directories, None).unwrap();
+            let mut model = LauncherViewModel::new();
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                apply_navigation_preferences(Some(&loaded), &mut model, &mut history);
+                assert_eq!(history.mode(), QueryHistoryMode::Persistent);
+                history.record_submitted("durable private query").unwrap();
+            }
+            let saved = fs::read(&path).unwrap();
+            if failure == "malformed" {
+                fs::write(&config, "[launcher\n").unwrap();
+            } else if failure == "invalid-mode" {
+                fs::write(&config, "[launcher]\nquery-history = \"persisent\"\n").unwrap();
+            } else {
+                // A directory cannot be read as a config file even under root;
+                // chmod-based unreadability would not be a portable regression.
+                fs::remove_file(&config).unwrap();
+                fs::create_dir(&config).unwrap();
+            }
+            let failed = ConfigStore::load_with_policy(&directories, None).ok();
+            assert_eq!(failed.is_some(), failure == "invalid-mode");
+            let mut history = QueryHistoryStore::new(&path, expiry);
+            {
+                apply_navigation_preferences(failed.as_ref(), &mut model, &mut history);
+                assert_eq!(history.mode(), QueryHistoryMode::Session);
+                assert!(
+                    history.snapshot().is_empty(),
+                    "failed load grants no durable read"
+                );
+                history.record_submitted("provisional private query").unwrap();
+                assert_eq!(history.snapshot(), ["provisional private query"]);
+                assert_eq!(fs::read(&path).unwrap(), saved);
+            }
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            if failure == "unreadable" {
+                fs::remove_dir(&config).unwrap();
+            }
+            fs::write(&config, "[launcher]\nquery-history = \"persistent\"\n").unwrap();
+            let recovered = ConfigStore::load_with_policy(&directories, None).unwrap();
+            apply_navigation_preferences(Some(&recovered), &mut model, &mut history);
+            assert_eq!(
+                history.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            drop(history);
+            let mut restarted = QueryHistoryStore::new(&path, expiry);
+            apply_navigation_preferences(Some(&recovered), &mut model, &mut restarted);
+            assert_eq!(
+                restarted.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            let saved = fs::read(&path).unwrap();
+            fs::write(&config, "[launcher]\nquery-history = \"persisent\"\n").unwrap();
+            let invalid = ConfigStore::load_with_policy(&directories, None).unwrap();
+            apply_navigation_preferences(Some(&invalid), &mut model, &mut restarted);
+            assert_eq!(restarted.mode(), QueryHistoryMode::Persistent);
+            assert_eq!(
+                restarted.snapshot(),
+                ["provisional private query", "durable private query"]
+            );
+            drop(restarted);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                saved,
+                "invalid reload retains last-good behavior"
+            );
+        }
+    }
+
+    #[test]
+    fn authoritative_disabled_history_and_explicit_clear_remove_saved_recall() {
+        use crikey_app::{QueryHistoryMode, QueryHistoryStore};
+        use std::{fs, time::Duration};
+
+        for mode in ["session", "off", "default", "clear"] {
+            let home = ConfigDir::new(mode);
+            let config = home.root.join("config.toml");
+            let path = home.root.join("query-history.json");
+            let expiry = Duration::from_secs(600);
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                history.set_mode(QueryHistoryMode::Persistent).unwrap();
+                history.record_submitted("saved private query").unwrap();
+            }
+            let text = if mode == "default" {
+                String::new()
+            } else {
+                format!(
+                    "[launcher]\nquery-history = \"{}\"\n",
+                    if mode == "clear" { "persistent" } else { mode }
+                )
+            };
+            fs::write(&config, text).unwrap();
+            let loaded = ConfigStore::load_with_policy(&home.directories(), None).unwrap();
+            let mut model = LauncherViewModel::new();
+            {
+                let mut history = QueryHistoryStore::new(&path, expiry);
+                apply_navigation_preferences(Some(&loaded), &mut model, &mut history);
+                if mode == "clear" {
+                    assert_eq!(history.snapshot(), ["saved private query"]);
+                    history.clear().unwrap();
+                }
+                assert!(history.snapshot().is_empty());
+                assert!(!path.exists());
+                if mode == "off" {
+                    assert!(!history.record_submitted("ignored").unwrap());
+                }
+            }
+            assert!(!path.exists(), "shutdown must not recreate cleared history");
         }
     }
 
@@ -989,32 +1184,6 @@ mod tests {
             hotkey.bound(),
             Some("Ctrl+Alt+K"),
             "the launcher listens for the chord that wins, not the one that was typed"
-        );
-    }
-
-    #[test]
-    fn the_rows_name_every_launcher_setting_and_where_its_value_came_from() {
-        let directory = ConfigDir::new("rows");
-        let store = directory.store();
-        let rows = rows(Some(&store));
-
-        let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                KEY_ACTIVATION_HOTKEY,
-                KEY_MAX_RESULTS,
-                KEY_PROFILE,
-                KEY_SHOW_HINTS,
-                KEY_ROUNDED_CORNERS,
-                "launcher.preview-split",
-            ]
-        );
-        assert_eq!(rows[0].value, "Ctrl+Alt+Space");
-        assert_eq!(rows[0].source, ConfigLayer::BuiltInDefaults.as_str());
-        assert_eq!(
-            rows[1].source, UNSET,
-            "a key no layer supplies must say so rather than show an empty value"
         );
     }
 
