@@ -2480,13 +2480,26 @@ impl ModernProvider {
 
             let requested: BTreeSet<PluginId> =
                 requests.iter().map(|request| request.plugin.clone()).collect();
-            let (mut suggestions, newly_dead) = self.collect_suggestions(query, generation, &requested);
+            let CollectedSuggestions {
+                by_plugin: mut suggestions,
+                terminal,
+                dead_plugins: newly_dead,
+            } = self.collect_suggestions(query, generation, &requested);
             for request in requests {
-                if newly_dead.contains(&request.plugin) {
+                if terminal.get(&request.plugin) == Some(&BatchState::Cancelled) {
+                    let _ = pipeline.cancel_request(&request.plugin, request.generation, at);
+                    continue;
+                }
+                if newly_dead.contains(&request.plugin)
+                    || terminal.get(&request.plugin) == Some(&BatchState::Failed)
+                {
                     let _ = pipeline.fail_request(&request.plugin, request.generation, at);
                     continue;
                 }
-                let items = suggestions.remove(&request.plugin).unwrap_or_default();
+                let Some(items) = suggestions.remove(&request.plugin) else {
+                    let _ = pipeline.fail_request(&request.plugin, request.generation, at);
+                    continue;
+                };
                 let _ = pipeline.deliver(
                     ResultBatch {
                         generation: request.generation,
@@ -2556,7 +2569,7 @@ impl ModernProvider {
         query: &str,
         generation: Generation,
         requested: &BTreeSet<PluginId>,
-    ) -> (BTreeMap<PluginId, Vec<Item>>, BTreeSet<PluginId>) {
+    ) -> CollectedSuggestions {
         let request = SuggestRequest {
             generation: generation.get(),
             text: query.to_owned(),
@@ -2572,6 +2585,7 @@ impl ModernProvider {
             .collect();
 
         let mut by_plugin: BTreeMap<PluginId, Vec<Item>> = BTreeMap::new();
+        let mut terminal = BTreeMap::new();
         let mut dead_plugins = BTreeSet::new();
 
         for (plugin, key, soft_timeout) in targets {
@@ -2594,7 +2608,9 @@ impl ModernProvider {
                 continue;
             }
             if matches!(self.pool.workers.get(&key), Some(WorkerLifecycle::CatalogBusy)) {
-                by_plugin.insert(plugin, Vec::new());
+                // This applicable callback was refused, not successfully empty.
+                // Keep worker liveness separate so a fresh query can recover.
+                terminal.insert(plugin, BatchState::Failed);
                 continue;
             }
             if self.pool.never_started(&key) {
@@ -2621,6 +2637,7 @@ impl ModernProvider {
                 .map(|worker| worker.is_alive())
                 .unwrap_or(false);
             if !alive {
+                dead_plugins.insert(plugin.clone());
                 let reason = "the modern worker is no longer alive".to_owned();
                 self.pool.fail(&key, reason.clone());
                 self.pool.record_dispatch_failure(plugin.clone(), reason);
@@ -2684,7 +2701,11 @@ impl ModernProvider {
                         .map(|error| error.message)
                         .filter(|message| !message.is_empty())
                         .unwrap_or_else(|| "the modern plugin reported a failure".to_owned());
+                    terminal.insert(plugin.clone(), BatchState::Failed);
                     self.pool.record_dispatch_failure(plugin, reason);
+                }
+                Ok(suggestions) if suggestions.state == WorkerBatchState::Cancelled => {
+                    terminal.insert(plugin, BatchState::Cancelled);
                 }
                 Ok(suggestions) => {
                     let mut items = suggestions.items;
@@ -2720,8 +2741,19 @@ impl ModernProvider {
             }
         }
 
-        (by_plugin, dead_plugins)
+        CollectedSuggestions {
+            by_plugin,
+            terminal,
+            dead_plugins,
+        }
     }
+}
+
+/// Terminal request outcomes do not imply that a usable worker must be retired.
+struct CollectedSuggestions {
+    by_plugin: BTreeMap<PluginId, Vec<Item>>,
+    terminal: BTreeMap<PluginId, BatchState>,
+    dead_plugins: BTreeSet<PluginId>,
 }
 
 /// One query handed to the modern supervisor thread, tagged with the search
